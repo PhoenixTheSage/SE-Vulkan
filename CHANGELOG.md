@@ -1,5 +1,10 @@
 # SE-Vulkan changelog
 
+## Unreleased
+
+- Give skinned characters bone motion vectors through Anomaly GBuffer velocity owners, matching DX11: each skinned draw binds last frame's bone palette (t16) so limbs and held tools no longer ghost under temporal upscalers.
+- Cover skinned characters in the native object-motion replay used without an Anomaly velocity owner (native FSR, DLSS, frame generation). They previously had no motion vectors there at all; the replay now re-skins them with this frame's and last frame's bone palettes.
+
 ## 1.7.0 — 2026-11-03
 
 - Add shared Advanced settings for startup scheduling and GPU scene options. Default optimized paths on, preserve environment overrides and show pending restart notices.

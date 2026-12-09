@@ -200,7 +200,7 @@ struct StockGBuffer {
     Buffer frame{}, projection{}, objects{}; VkDeviceSize object_stride{}; uint32_t object_capacity{};
     SevkGBufferStats stats{}; bool initialized{};
 };
-struct WorldPipeline { VkPipeline handle{}; uint32_t object_bytes{},type{}; bool indirect_safe{};VkPipeline stock_cascade{},stock_spot{}; uint32_t row0=0xFFFFFFFFu,row1=0xFFFFFFFFu,row2=0xFFFFFFFFu; bool velocity{}; };
+struct WorldPipeline { VkPipeline handle{}; uint32_t object_bytes{},type{}; bool indirect_safe{};VkPipeline stock_cascade{},stock_spot{}; uint32_t row0=0xFFFFFFFFu,row1=0xFFFFFFFFu,row2=0xFFFFFFFFu,bones=0xFFFFFFFFu; bool velocity{}; };
 struct PassGpuState {
     native_pass::Scene scene;bool ready{};
     struct Pipeline{VkPipeline back{},no_cull{};bool velocity{};};std::array<Pipeline,28> pipelines{};
@@ -403,8 +403,8 @@ struct WorldState {ModelState models;
     std::vector<VkVertexInputAttributeDescription> fullscreen_attributes; VkFormat compose_format{};
     std::array<WorldSlot,2> slots{}; std::array<Image,4> gbuffer{}; Image hdr{},shadows{},motion{};
     uint32_t motion_w{},motion_h{}; bool motion_sampled{},motion_have_signature{}; uint64_t motion_signature{};
-    VkPipeline motion_pipe[4]{}; VkPipelineLayout motion_layout{}; VkDescriptorSetLayout motion_set_layout{};
-    VkDescriptorPool motion_pool{}; VkDescriptorSet motion_sets[2]{};
+    VkPipeline motion_pipe[5]{}; VkPipelineLayout motion_layout{}; VkDescriptorSetLayout motion_set_layout{},motion_palette_layout{};
+    VkDescriptorPool motion_pool{}; VkDescriptorSet motion_sets[2]{},motion_palette_sets[2]{}; Buffer motion_palettes[2]{}; uint32_t motion_palette_stride{};
     struct AttachTarget { Image image{};uint64_t produced_epoch{}; uint32_t format=0xFFFFFFFFu,w{},h{}; bool sampled{},live{},declared{}; VkPipeline pipe[4]{},indexed_pipe[5]{}; };
     AttachTarget attach[3]{}; VkPipelineLayout attach_layout{}; VkDescriptorSetLayout attach_set_layout{}; VkDescriptorPool attach_pool{}; VkDescriptorSet attach_sets[2]{};
     VkPipelineLayout attach_indexed_layout{};VkDescriptorSetLayout attach_indexed_inputs{};VkDescriptorPool attach_indexed_pool{};VkDescriptorSet attach_indexed_sets[2]{},motion_indexed_sets[2]{};
@@ -438,7 +438,8 @@ struct GpuOwnerSlot {Buffer ranges{},work{},readback{};std::vector<GpuOwnerRow> 
 struct GpuOwnerState {PostStage reduction{};GpuOwnerSlot slots[2];std::vector<std::pair<uint64_t,GpuOwnerSlot>> retired;bool enabled{};};
 struct GBufferVelocityConstants {float view_proj[16],prev_view_proj[16],size[2],inv_size[2];uint32_t prev_count,has_history,has_prev_world,bone_count;float rows[3][4];uint32_t instance_base,probe_mode;float padding[2],camera_delta[3],tail;};
 static_assert(sizeof(GBufferVelocityConstants)==240,"AnomalyVelocity cbuffer layout");
-struct GBufferVelocityState {VkDescriptorSetLayout empty{},layout{};VkPipelineLayout pipeline_layout{};Buffer constants[2]{},probe{},prev_world{},prev_bones{};VkDescriptorSet set{},gpu_set{};uint32_t stride{},cursor{},capacity{},gpu_offset{},attachments{};bool frame{},history{},indexed_prepared{},indexed_ready{},camera_valid{};double camera[3]{};float camera_delta[3]{};};
+constexpr uint32_t kSkinPaletteBones=60,kSkinPaletteBytes=kSkinPaletteBones*64;
+struct GBufferVelocityState {VkDescriptorSetLayout empty{},layout{};VkPipelineLayout pipeline_layout{};Buffer constants[2]{},probe{},prev_world{},prev_bones{},palettes[2]{};VkDescriptorSet set{},gpu_set{};uint32_t stride{},cursor{},capacity{},gpu_offset{},attachments{},palette_stride{},palette_cursor{},palette_capacity{};bool frame{},history{},indexed_prepared{},indexed_ready{},camera_valid{};double camera[3]{};float camera_delta[3]{};};
 struct HbaoState {SevkHbaoConfig config{};PostImage depth{},normal{},aoz[2]{};Image quarter_depth{},quarter_ao{};VkImageView depth_views[16]{},ao_views[16]{};Buffer constants[2]{};VkSampler border{};uint32_t width{},height{};bool initialized{},jitter_provided{};float jitter[64]{};};
 struct ProbeCube {Image image;std::vector<VkImageView> views;};
 struct ProbeState {uint64_t atmosphere_id{};float atmosphere_intensity{},atmosphere_desaturation{},sun_direction[3]{};Buffer atmosphere[2][6]{},atmosphere_view[2][6]{};VkDescriptorSetLayout material_layout{};VkPipelineLayout material_pipeline_layout{};PostStage stages[4]{};ProbeCube original[2],filtered[2],final[2];Image depth[6]{};Buffer frame[2][6]{},projection[2][6]{},forward_projection[2][6]{},constants[2][6]{};SevkProbeConfig config{};SevkProbeStats stats{sizeof(SevkProbeStats),SEVK_ABI_VERSION};uint32_t resolution{},mips{},skip_levels{},face{},stage{},work_face{},blend_kind{};bool initialized{},ready{};};

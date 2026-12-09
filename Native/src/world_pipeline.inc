@@ -117,6 +117,16 @@ void reflect_motion_rows(const SpvReflectShaderModule& vr, uint32_t& row0, uint3
     }} walk{row0,row1,row2};
     for(uint32_t i=0;i<vr.descriptor_binding_count;++i)if(vr.descriptor_bindings[i].binding==2 && vr.descriptor_bindings[i].descriptor_type==SPV_REFLECT_DESCRIPTOR_TYPE_UNIFORM_BUFFER)walk.go(vr.descriptor_bindings[i].block,0);
 }
+// Skinned streams carry Keen's 60-bone palette in the Object block (object_.bone_matrix), already
+// remapped through the submesh bone mapping; GBuffer velocity reads last frame's copy from it.
+uint32_t reflect_bone_palette(const SpvReflectShaderModule& vr){
+    struct Walk{uint32_t found=0xFFFFFFFFu;void go(const SpvReflectBlockVariable& v,uint32_t base){
+        uint32_t at=base+v.offset;if(v.name&&std::strstr(v.name,"bone_matrix")&&v.size>=kSkinPaletteBytes)found=at;
+        for(uint32_t i=0;i<v.member_count&&v.members;++i)go(v.members[i],at);
+    }} walk;
+    for(uint32_t i=0;i<vr.descriptor_binding_count;++i)if(vr.descriptor_bindings[i].binding==2&&vr.descriptor_bindings[i].descriptor_type==SPV_REFLECT_DESCRIPTOR_TYPE_UNIFORM_BUFFER)walk.go(vr.descriptor_bindings[i].block,0);
+    return walk.found;
+}
 uint32_t reflect_distance_fade(const SpvReflectShaderModule& shader){
     struct Walk{uint32_t found=UINT32_MAX;void go(const SpvReflectBlockVariable& variable,uint32_t base){
         uint32_t at=base+variable.offset;if(variable.name && std::strcmp(variable.name,"DistanceFade")==0)found=at;
@@ -192,7 +202,7 @@ WorldPipeline build_world_pipeline(uint32_t id,const void* vertex,uint64_t vb,co
         bool shadow=source_id>=32 && source_id<64;const VkFormat highlight_format=VK_FORMAT_R16G16B16A16_SFLOAT;const VkFormat probe_formats[]{stock_probe_format,stock_probe_format};auto pipeline=world_graphics(vs,"__vertex_shader",ps,"__pixel_shader",highlight?highlights.pipeline_layout:probe?probes.material_pipeline_layout:velocity?gbuffer_velocity.pipeline_layout:world.material_pipeline_layout,bindings,attributes,highlight?&highlight_format:probe?probe_formats:shadow?nullptr:velocity?velocity_formats.data():stock_formats.data(),highlight?1:probe?2:shadow?0:velocity?velocity_count:3,true,shadow,false,false,blend,highlight||world_cutout(id)||decal,VK_NULL_HANDLE,false,false,false,false,decal?VK_CULL_MODE_BACK_BIT:VK_CULL_MODE_NONE,decal?VK_FRONT_FACE_CLOCKWISE:VK_FRONT_FACE_COUNTER_CLOCKWISE,VK_COMPARE_OP_GREATER_OR_EQUAL,false,!voxel&&!highlight);
         bool indirect_safe=type>=2;
         for(uint32_t i=0;i<vr.input_variable_count;++i)if(vr.input_variables[i]->decoration_flags&SPV_REFLECT_DECORATION_BUILT_IN)indirect_safe=false;
-        auto& p=candidate;p={pipeline,object_bytes,type,indirect_safe&&!velocity};p.velocity=velocity;p.row0=p.row1=p.row2=0xFFFFFFFFu;reflect_motion_rows(vr,p.row0,p.row1,p.row2);
+        auto& p=candidate;p={pipeline,object_bytes,type,indirect_safe&&!velocity};p.velocity=velocity;p.row0=p.row1=p.row2=0xFFFFFFFFu;reflect_motion_rows(vr,p.row0,p.row1,p.row2);if(type==1)p.bones=reflect_bone_palette(vr);
         if(shadow && shadow_depth_bias_clamp){
             p.stock_cascade=world_graphics(vs,"__vertex_shader",ps,"__pixel_shader",world.material_pipeline_layout,bindings,attributes,nullptr,0,true,true,false,false,0,false,VK_NULL_HANDLE,false,false,true,true,VK_CULL_MODE_NONE,VK_FRONT_FACE_COUNTER_CLOCKWISE,VK_COMPARE_OP_GREATER_OR_EQUAL,false,!voxel);
             p.stock_spot=world_graphics(vs,"__vertex_shader",ps,"__pixel_shader",world.material_pipeline_layout,bindings,attributes,nullptr,0,true,true,false,false,0,false,VK_NULL_HANDLE,false,false,true,false,VK_CULL_MODE_NONE,VK_FRONT_FACE_COUNTER_CLOCKWISE,VK_COMPARE_OP_GREATER_OR_EQUAL,false,!voxel);

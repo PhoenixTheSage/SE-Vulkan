@@ -3,7 +3,9 @@
 // owning GBuffer invocation writes Target3 into world.motion, which the replay
 // pass then loads instead of clearing and skips for those draws.
 // Every classic stream takes local_matrix from the object block, so DX11 gives it the per-draw
-// currToPrev rows (skinned motion is rigid-body); t15/t16 belong to USE_SIMPLE_INSTANCING only.
+// currToPrev rows. Skinned classic draws also read t16: DX11 PackPrevBones uploads last frame's
+// palette per proxy draw; here each skinned draw gets the previous slot's object_.bone_matrix
+// copy (already remapped like the current palette) at its own dynamic offset in binding 129.
 // Fade-bank variants share their base stream and blended decals write Target3 as RG replace.
 // Voxel GBuffer owners (20, 21) are static: their per-draw currToPrev rows are DX11's camera-only voxel motion.
 // DX11 developer probes (Settings/VelocityProbe): 1 TargetClear, 2 MrtWrite, 3 HistoryCoverage, 4 PassEndClear.
@@ -18,10 +20,12 @@ void gbuffer_velocity_layouts(){
     if(gbuffer_velocity.pipeline_layout)return;init_world_layouts();
     VkDescriptorSetLayoutCreateInfo empty{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};check(vkCreateDescriptorSetLayout(device,&empty,nullptr,&gbuffer_velocity.empty),"create empty velocity set1 layout");
     const VkShaderStageFlags stages=VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT;
-    VkDescriptorSetLayoutBinding bindings[]{{0,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,1,stages,nullptr},{1,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,stages,nullptr},{128,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,stages,nullptr},{129,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,stages,nullptr}};
+    VkDescriptorSetLayoutBinding bindings[]{{0,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,1,stages,nullptr},{1,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,stages,nullptr},{128,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,stages,nullptr},{129,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,1,stages,nullptr}};
     VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};info.bindingCount=4;info.pBindings=bindings;check(vkCreateDescriptorSetLayout(device,&info,nullptr,&gbuffer_velocity.layout),"create GBuffer velocity layout");
     VkDescriptorSetLayout sets[]{world.material_layout,gbuffer_velocity.empty,gbuffer_velocity.layout};
     VkPipelineLayoutCreateInfo pipeline{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pipeline.setLayoutCount=3;pipeline.pSetLayouts=sets;check(vkCreatePipelineLayout(device,&pipeline,nullptr,&gbuffer_velocity.pipeline_layout),"create GBuffer velocity pipeline layout");
+    VkPhysicalDeviceProperties props{};vkGetPhysicalDeviceProperties(physical,&props);const uint32_t align=std::max<uint32_t>(1u,uint32_t(props.limits.minStorageBufferOffsetAlignment));
+    gbuffer_velocity.palette_stride=(kSkinPaletteBytes+align-1)/align*align;
 }
 // Exact descriptor contract of the relocated Anomaly.hlsli velocity resources.
 bool gbuffer_velocity_binding(const SpvReflectDescriptorBinding& b){
@@ -41,7 +45,7 @@ uint32_t gbuffer_owner_formats(const SpvReflectShaderModule& pr,bool admitted,bo
     return count;
 }
 void gbuffer_velocity_cleanup() noexcept {
-    for(auto& buffer:gbuffer_velocity.constants)destroy_buffer(buffer);destroy_buffer(gbuffer_velocity.probe);destroy_buffer(gbuffer_velocity.prev_world);destroy_buffer(gbuffer_velocity.prev_bones);
+    for(auto& buffer:gbuffer_velocity.constants)destroy_buffer(buffer);destroy_buffer(gbuffer_velocity.probe);destroy_buffer(gbuffer_velocity.prev_world);destroy_buffer(gbuffer_velocity.prev_bones);for(auto& buffer:gbuffer_velocity.palettes)destroy_buffer(buffer);
     if(gbuffer_velocity.pipeline_layout)vkDestroyPipelineLayout(device,gbuffer_velocity.pipeline_layout,nullptr);
     for(auto layout:{gbuffer_velocity.layout,gbuffer_velocity.empty})if(layout)vkDestroyDescriptorSetLayout(device,layout,nullptr);
     gbuffer_velocity={};
@@ -64,7 +68,7 @@ bool motion_history(WorldSlot& slot,uint64_t signature){
 }
 // Prepares this frame's set-2 resources and the fourth main GBuffer attachment.
 bool gbuffer_velocity_begin(VkCommandBuffer cmd,WorldSlot& slot){
-    gbuffer_velocity.frame=false;gbuffer_velocity.cursor=0;gbuffer_velocity.indexed_prepared=gbuffer_velocity.indexed_ready=false;gbuffer_velocity.gpu_set={};
+    gbuffer_velocity.frame=false;gbuffer_velocity.cursor=gbuffer_velocity.palette_cursor=gbuffer_velocity.palette_capacity=0;gbuffer_velocity.indexed_prepared=gbuffer_velocity.indexed_ready=false;gbuffer_velocity.gpu_set={};
     // Positions are camera-relative; a history-less GPU instance keeps DX11's camera-only motion.
     bool gpu_frame=opaque_stock.ready&&opaque_reference.frame_ready;
     if(gpu_frame){for(uint32_t i=0;i<3;++i){gbuffer_velocity.camera_delta[i]=gbuffer_velocity.camera_valid?float(opaque_reference.frame.camera[i]-gbuffer_velocity.camera[i]):0.f;gbuffer_velocity.camera[i]=opaque_reference.frame.camera[i];}gbuffer_velocity.camera_valid=true;}
@@ -72,7 +76,7 @@ bool gbuffer_velocity_begin(VkCommandBuffer cmd,WorldSlot& slot){
     if(gpu_frame){for(const auto& pipeline:opaque_stock.newer)gpu|=pipeline.velocity;for(const auto& pipeline:opaque_stock.older)gpu|=pipeline.velocity;}
     uint32_t cells=0;if(pass_ready_now()){const auto& groups=pass_groups();for(const auto& group:groups)if(group.key.view==0&&group.kind==native_pass::Kind::Colour&&group.count()&&pass_scene.pipelines.at(group.key.shader<4?group.key.shader:12+group.key.shader-4).velocity)++cells;}
     if((!live&&!gpu&&!cells)||!extent.width||!extent.height)return false;
-    uint32_t draws=cells;if(live)for(const auto& draw:world.current().draws)if(!(draw.packet.flags&(4096|8192))&&world.pipelines[draw.packet.pipeline].velocity)++draws;
+    uint32_t draws=cells,palettes=0;if(live)for(const auto& draw:world.current().draws)if(!(draw.packet.flags&(4096|8192))){const auto& pipe=world.pipelines[draw.packet.pipeline];if(pipe.velocity){++draws;if(pipe.bones!=0xFFFFFFFFu)++palettes;}}
     if(!draws&&!gpu)return false;
     gbuffer_velocity.stride=uint32_t((sizeof(GBufferVelocityConstants)+world.alignment-1)/world.alignment*world.alignment);gbuffer_velocity.capacity=draws+(gpu?1u:0u);
     auto& constants=gbuffer_velocity.constants[slot_index];world_buffer(constants,uint64_t(gbuffer_velocity.capacity)*gbuffer_velocity.stride,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
@@ -80,11 +84,14 @@ bool gbuffer_velocity_begin(VkCommandBuffer cmd,WorldSlot& slot){
         // Rigid owners never index t15/t16; PS probe mode zero selects the computed velocity.
         *zero=make_buffer(64,zero==&gbuffer_velocity.probe?VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT:VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,true);std::memset(zero->mapped,0,64);check(vmaFlushAllocation(allocator,zero->memory,0,64),"flush GBuffer velocity defaults");}
     write_velocity_probe_payload();
+    // One previous palette per skinned owner draw; binding 129 is dynamic so each draw selects its own.
+    auto& palette=gbuffer_velocity.palettes[slot_index];
+    if(palettes){world_buffer(palette,uint64_t(palettes)*gbuffer_velocity.palette_stride,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);gbuffer_velocity.palette_capacity=palettes;}
     auto set=world_set(slot,gbuffer_velocity.layout);
     // Native-cell owners index t15 in the current slot's per-instance history stream; classic owners ignore it.
     auto& cell_history=pass_scene.history_instances[slot_index];bool cell_rows=cells&&cell_history.handle&&!pass_scene.history_offsets.empty();
-    VkDescriptorBufferInfo infos[]{{constants.handle,0,sizeof(GBufferVelocityConstants)},{gbuffer_velocity.probe.handle,0,16},cell_rows?VkDescriptorBufferInfo{cell_history.handle,0,cell_history.bytes}:VkDescriptorBufferInfo{gbuffer_velocity.prev_world.handle,0,64},{gbuffer_velocity.prev_bones.handle,0,64}};
-    const uint32_t bindings[]{0,1,128,129};const VkDescriptorType types[]{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+    VkDescriptorBufferInfo infos[]{{constants.handle,0,sizeof(GBufferVelocityConstants)},{gbuffer_velocity.probe.handle,0,16},cell_rows?VkDescriptorBufferInfo{cell_history.handle,0,cell_history.bytes}:VkDescriptorBufferInfo{gbuffer_velocity.prev_world.handle,0,64},palettes?VkDescriptorBufferInfo{palette.handle,0,kSkinPaletteBytes}:VkDescriptorBufferInfo{gbuffer_velocity.prev_bones.handle,0,64}};
+    const uint32_t bindings[]{0,1,128,129};const VkDescriptorType types[]{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC};
     VkWriteDescriptorSet writes[4]{};for(uint32_t i=0;i<4;++i){writes[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};writes[i].dstSet=set;writes[i].dstBinding=bindings[i];writes[i].descriptorCount=1;writes[i].descriptorType=types[i];writes[i].pBufferInfo=&infos[i];}
     vkUpdateDescriptorSets(device,4,writes,0,nullptr);gbuffer_velocity.set=set;
     gbuffer_velocity.history=motion_history(slot,motion_signature());gbuffer_velocity.frame=true;
@@ -112,11 +119,11 @@ void gbuffer_velocity_bind_cell(VkCommandBuffer cmd,WorldSlot& slot,uint32_t gro
     if(!gbuffer_velocity.frame)throw std::runtime_error("native-cell velocity owner drawn outside its prepared GBuffer frame");
     auto& history=pass_scene.history_instances[slot_index];uint32_t at=group<pass_scene.history_offsets.size()?pass_scene.history_offsets[group]:UINT32_MAX;bool known=at!=UINT32_MAX&&history.handle;
     auto c=gbuffer_velocity_frame_constants(slot);c.has_history=known?1u:0u;c.prev_count=known?uint32_t(history.bytes/64):0u;c.instance_base=known?at/64:0u;
-    uint32_t offset=gbuffer_velocity_store(c);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,gbuffer_velocity.pipeline_layout,2,1,&gbuffer_velocity.set,1,&offset);
+    const uint32_t offsets[]{gbuffer_velocity_store(c),0};vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,gbuffer_velocity.pipeline_layout,2,1,&gbuffer_velocity.set,2,offsets);
 }
 void gbuffer_velocity_bind_gpu(VkCommandBuffer cmd,VkPipelineLayout layout){
     if(!gbuffer_velocity.gpu_set)throw std::runtime_error("GPU velocity owner drawn outside its prepared GBuffer frame");
-    vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,2,1,&gbuffer_velocity.gpu_set,1,&gbuffer_velocity.gpu_offset);
+    const uint32_t offsets[]{gbuffer_velocity.gpu_offset,0};vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,2,1,&gbuffer_velocity.gpu_set,2,offsets);
 }
 GBufferVelocityConstants gbuffer_velocity_frame_constants(WorldSlot& slot){
     auto& previous=world.slots[(slot_index+1)%world.slots.size()];GBufferVelocityConstants c{};
@@ -132,8 +139,10 @@ uint32_t gbuffer_velocity_store(const GBufferVelocityConstants& c){
     if(index>=gbuffer_velocity.capacity)throw std::runtime_error("GBuffer velocity draw outside its prepared frame budget");
     uint32_t offset=index*gbuffer_velocity.stride;std::memcpy(static_cast<uint8_t*>(gbuffer_velocity.constants[slot_index].mapped)+offset,&c,sizeof(c));return offset;
 }
-// Writes one draw's AnomalyVelocity block and returns its dynamic offset.
-uint32_t gbuffer_velocity_draw(WorldSlot& slot,const WorldDraw& draw){
+// Writes one draw's AnomalyVelocity block and returns its dynamic offset; palette_offset selects
+// the draw's previous bone palette in binding 129 (zero, with bone_count zero, for rigid draws).
+uint32_t gbuffer_velocity_draw(WorldSlot& slot,const WorldDraw& draw,uint32_t& palette_offset){
+    palette_offset=0;
     if(!gbuffer_velocity.frame)throw std::runtime_error("GBuffer velocity draw outside its prepared frame budget");
     auto& previous=world.slots[(slot_index+1)%world.slots.size()];const auto& pipe=world.pipelines[draw.packet.pipeline];
     auto c=gbuffer_velocity_frame_constants(slot);
@@ -151,9 +160,18 @@ uint32_t gbuffer_velocity_draw(WorldSlot& slot,const WorldDraw& draw){
         }else rows=false;
     }
     c.has_history=rows?1u:0u;c.has_prev_world=rows?1u:0u;
+    // Matching draw signatures put last frame's palette for this draw at the same object offset.
+    if(rows&&pipe.bones!=0xFFFFFFFFu&&uint64_t(draw.gpu_object_at)+pipe.bones+kSkinPaletteBytes<=previous.host_objects.size()){
+        uint32_t index=std::atomic_ref<uint32_t>(gbuffer_velocity.palette_cursor).fetch_add(1,std::memory_order_relaxed);
+        if(index>=gbuffer_velocity.palette_capacity)throw std::runtime_error("GBuffer velocity palette outside its prepared frame budget");
+        palette_offset=index*gbuffer_velocity.palette_stride;
+        std::memcpy(static_cast<uint8_t*>(gbuffer_velocity.palettes[slot_index].mapped)+palette_offset,previous.host_objects.data()+draw.gpu_object_at+pipe.bones,kSkinPaletteBytes);
+        c.bone_count=kSkinPaletteBones;
+    }
     return gbuffer_velocity_store(c);
 }
 void gbuffer_velocity_end(){
     if(!gbuffer_velocity.frame||!gbuffer_velocity.cursor)return;
+    if(gbuffer_velocity.palette_cursor)check(vmaFlushAllocation(allocator,gbuffer_velocity.palettes[slot_index].memory,0,uint64_t(gbuffer_velocity.palette_cursor)*gbuffer_velocity.palette_stride),"flush GBuffer velocity palettes");
     check(vmaFlushAllocation(allocator,gbuffer_velocity.constants[slot_index].memory,0,uint64_t(gbuffer_velocity.cursor)*gbuffer_velocity.stride),"flush GBuffer velocity constants");
 }

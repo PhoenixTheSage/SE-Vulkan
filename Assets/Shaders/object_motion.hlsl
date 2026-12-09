@@ -85,6 +85,29 @@ struct MotionIn
     [[vk::location(1)]] float4 cube : TEXCOORD1;
     [[vk::location(2)]] float4 prevCube : TEXCOORD2;
 };
+#elif defined(MOTION_SKINNED)
+struct MotionIn
+{
+    [[vk::location(0)]] float4 position : POSITION0;
+    [[vk::location(1)]] float4 weights : BLENDWEIGHT0;
+    [[vk::location(2)]] uint4 indices : BLENDINDICES0;
+};
+// object_.bone_matrix for this draw: [0, 60) this frame, [60, 120) last frame.
+// The renderer's t band maps register(t0, space1) to set 1, binding 128.
+StructuredBuffer<float4x4> MotionPalettes : register(t0, space1);
+
+// Stock VertexTemplateBase: blend in index order, skin the object-space
+// vertex, divide by w, then apply the object matrix.
+float3 SkinnedPosition(float4 position, uint4 indices, float4 weights, uint palette, float4x4 objectMatrix)
+{
+    float4x4 skin = 0;
+    [unroll]
+    for (int i = 0; i < 4; i++)
+        skin += MotionPalettes[palette + indices[i]] * weights[i];
+    float4 local = mul(float4(position.xyz * position.w, 1), skin);
+    local /= local.w;
+    return mul(local, objectMatrix).xyz;
+}
 #elif defined(MOTION_GENERIC)
 struct MotionIn
 {
@@ -128,7 +151,11 @@ MotionOut __vertex_shader(MotionIn input)
     float4x4 previous = instance;
     bool instanced = false;
 #endif
+#ifdef MOTION_SKINNED
+    float3 current = SkinnedPosition(input.position, input.indices, input.weights, 0, objectM);
+#else
     float3 current = WorldPosition(input.position, instance, objectM, instanced, motion.screen.z);
+#endif
 #ifdef ATTACH_VERTEX
     AttachOut output;
     output.position = mul(float4(current, 1), ViewProj);
@@ -147,7 +174,11 @@ MotionOut __vertex_shader(MotionIn input)
 #endif
     return output;
 #else
+#ifdef MOTION_SKINNED
+    float3 prior = SkinnedPosition(input.position, input.indices, input.weights, 60, prevObject);
+#else
     float3 prior = WorldPosition(input.position, previous, prevObject, instanced, motion.screen.w);
+#endif
     MotionOut output;
     output.position = mul(float4(current, 1), ViewProj);
     output.motion = PixelDelta(current, prior);

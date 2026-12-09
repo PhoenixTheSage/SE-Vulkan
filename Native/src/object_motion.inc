@@ -4,13 +4,15 @@ static_assert(sizeof(ObjectMotionPush)==112, "object motion push constant");
 void cleanup_object_motion() noexcept {
     for(auto& pipeline:world.motion_pipe)if(pipeline){vkDestroyPipeline(device,pipeline,nullptr);pipeline=VK_NULL_HANDLE;}
     if(world.motion_pool){vkDestroyDescriptorPool(device,world.motion_pool,nullptr);world.motion_pool=VK_NULL_HANDLE;}
-    world.motion_sets[0]=world.motion_sets[1]=VK_NULL_HANDLE;
+    world.motion_sets[0]=world.motion_sets[1]=world.motion_palette_sets[0]=world.motion_palette_sets[1]=VK_NULL_HANDLE;
+    for(auto& buffer:world.motion_palettes)destroy_buffer(buffer);
     if(world.motion_layout){vkDestroyPipelineLayout(device,world.motion_layout,nullptr);world.motion_layout=VK_NULL_HANDLE;}
     if(world.motion_set_layout){vkDestroyDescriptorSetLayout(device,world.motion_set_layout,nullptr);world.motion_set_layout=VK_NULL_HANDLE;}
+    if(world.motion_palette_layout){vkDestroyDescriptorSetLayout(device,world.motion_palette_layout,nullptr);world.motion_palette_layout=VK_NULL_HANDLE;}
     destroy_image(world.motion);world.motion_w=world.motion_h=0;world.motion_sampled=false;
 }
 void init_object_motion(uint32_t kind,const void* vertex,uint64_t vertex_bytes,const void* pixel,uint64_t pixel_bytes){
-    if(recording || kind>3)throw std::runtime_error("invalid object motion pipeline");
+    if(recording || kind>4)throw std::runtime_error("invalid object motion pipeline");
     wait(next_completion);init_world_layouts();
     VkPhysicalDeviceProperties props{};vkGetPhysicalDeviceProperties(physical,&props);
     if(props.limits.maxPushConstantsSize<sizeof(ObjectMotionPush))throw std::runtime_error("object motion push constant exceeds the device limit");
@@ -18,15 +20,23 @@ void init_object_motion(uint32_t kind,const void* vertex,uint64_t vertex_bytes,c
         VkDescriptorSetLayoutBinding bindings[]{{0,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr},{1,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr}};
         VkDescriptorSetLayoutCreateInfo layout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};layout.bindingCount=2;layout.pBindings=bindings;
         check(vkCreateDescriptorSetLayout(device,&layout,nullptr,&world.motion_set_layout),"create object motion layout");
+        // Set 1: skinned replay palettes, current then previous (2 x 60 bones) per draw at a dynamic offset.
+        VkDescriptorSetLayoutBinding palette{128,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr};
+        VkDescriptorSetLayoutCreateInfo palettes{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};palettes.bindingCount=1;palettes.pBindings=&palette;
+        check(vkCreateDescriptorSetLayout(device,&palettes,nullptr,&world.motion_palette_layout),"create object motion palette layout");
+        const uint32_t align=std::max<uint32_t>(1u,uint32_t(props.limits.minStorageBufferOffsetAlignment));world.motion_palette_stride=(2*kSkinPaletteBytes+align-1)/align*align;
+        VkDescriptorSetLayout set_layouts[]{world.motion_set_layout,world.motion_palette_layout};
         VkPushConstantRange range{VK_SHADER_STAGE_VERTEX_BIT,0,sizeof(ObjectMotionPush)};
-        VkPipelineLayoutCreateInfo pipeline{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pipeline.setLayoutCount=1;pipeline.pSetLayouts=&world.motion_set_layout;pipeline.pushConstantRangeCount=1;pipeline.pPushConstantRanges=&range;
+        VkPipelineLayoutCreateInfo pipeline{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pipeline.setLayoutCount=2;pipeline.pSetLayouts=set_layouts;pipeline.pushConstantRangeCount=1;pipeline.pPushConstantRanges=&range;
         check(vkCreatePipelineLayout(device,&pipeline,nullptr,&world.motion_layout),"create object motion pipeline layout");
-        VkDescriptorPoolSize sizes[]{{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,4}};
-        VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pool.maxSets=2;pool.poolSizeCount=1;pool.pPoolSizes=sizes;
+        VkDescriptorPoolSize sizes[]{{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,4},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,2}};
+        VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pool.maxSets=4;pool.poolSizeCount=2;pool.pPoolSizes=sizes;
         check(vkCreateDescriptorPool(device,&pool,nullptr,&world.motion_pool),"create object motion descriptors");
         VkDescriptorSetLayout layouts[]{world.motion_set_layout,world.motion_set_layout};
         VkDescriptorSetAllocateInfo sets{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};sets.descriptorPool=world.motion_pool;sets.descriptorSetCount=2;sets.pSetLayouts=layouts;
         check(vkAllocateDescriptorSets(device,&sets,world.motion_sets),"allocate object motion descriptors");
+        VkDescriptorSetLayout palette_layouts[]{world.motion_palette_layout,world.motion_palette_layout};sets.pSetLayouts=palette_layouts;
+        check(vkAllocateDescriptorSets(device,&sets,world.motion_palette_sets),"allocate object motion palette descriptors");
     }
     SpvReflectShaderModule vr{},pr{};VkShaderModule vs{},ps{};
     try{
@@ -34,7 +44,9 @@ void init_object_motion(uint32_t kind,const void* vertex,uint64_t vertex_bytes,c
         if(vr.push_constant_block_count!=1 || vr.push_constant_blocks[0].size!=sizeof(ObjectMotionPush))throw std::runtime_error("object motion vertex push constant mismatch");
         std::vector<VkVertexInputBindingDescription> bindings{{0,uint32_t(sizeof(SevkWorldVertex)),VK_VERTEX_INPUT_RATE_VERTEX}};
         std::vector<VkVertexInputAttributeDescription> attributes{{0,0,VK_FORMAT_R32G32B32A32_SFLOAT,0}};
-        if(kind){bindings.push_back({1,64,VK_VERTEX_INPUT_RATE_INSTANCE});bindings.push_back({2,64,VK_VERTEX_INPUT_RATE_INSTANCE});}
+        if(kind>=1&&kind<=3){bindings.push_back({1,64,VK_VERTEX_INPUT_RATE_INSTANCE});bindings.push_back({2,64,VK_VERTEX_INPUT_RATE_INSTANCE});}
+        // Skinned: the stock vertex's blend weights and indices (SevkWorldVertex offsets 48 and 64).
+        if(kind==4){attributes.push_back({1,0,VK_FORMAT_R32G32B32A32_SFLOAT,48});attributes.push_back({2,0,VK_FORMAT_R32G32B32A32_UINT,64});}
         if(kind==1)for(uint32_t i=0;i<3;++i){attributes.push_back({1+i,1,VK_FORMAT_R32G32B32A32_SFLOAT,i*16});attributes.push_back({4+i,2,VK_FORMAT_R32G32B32A32_SFLOAT,i*16});}
         else if(kind==2){attributes.push_back({1,1,VK_FORMAT_R32G32B32A32_SFLOAT,32});attributes.push_back({2,2,VK_FORMAT_R32G32B32A32_SFLOAT,32});}
         else if(kind==3){
@@ -125,18 +137,33 @@ void render_object_motion(VkCommandBuffer cmd,WorldSlot& slot){
         VkPipeline bound{};VkBuffer bound_vertex{},bound_index{},bound_current{},bound_previous{};VkDeviceSize bound_vertex_at{},bound_index_at{},bound_instance_at{};WorldRasterCache raster{};
         for(uint32_t i:world.current().order){
             const auto& draw=world.current().draws[i];const auto& packet=draw.packet;if((packet.flags&(4096|8192)) || world_unfade(packet.pipeline)>=20 || !packet.instance_count || !draw.geometry)continue;
-            if(written&&world.pipelines[packet.pipeline].velocity)continue;uint32_t type=world_unfade(packet.pipeline)%5;if(type==1)continue;uint32_t kind=type==0?0u:type-1;if(!world.motion_pipe[kind])continue;
+            if(written&&world.pipelines[packet.pipeline].velocity)continue;uint32_t type=world_unfade(packet.pipeline)%5;
+            // Skinned draws need both palettes; without them the silhouette cannot match the GBuffer depth.
+            if(type==1&&(!palette_capacity||!skinned_replay(draw)))continue;
+            uint32_t kind=type==0?0u:type==1?4u:type-1;if(!world.motion_pipe[kind])continue;bool instanced=kind>=1&&kind<=3;
             const auto& pipe=world.pipelines[packet.pipeline];
             float curr[12]{},prev[12]{};if(!motion_rows(slot.host_objects,draw.gpu_object_at,pipe.row0,pipe.row1,pipe.row2,curr) || !motion_rows(previous.host_objects,draw.gpu_object_at,pipe.row0,pipe.row1,pipe.row2,prev))continue;
             uint64_t instance_bytes=uint64_t(packet.instance_count)*64;
-            if(kind && (uint64_t(draw.instance_at)+instance_bytes>slot.instances.bytes || uint64_t(draw.instance_at)+instance_bytes>slot.history_instance_bytes || !slot.instances.handle || !slot.history_instances.handle))continue;
+            if(instanced && (uint64_t(draw.instance_at)+instance_bytes>slot.instances.bytes || uint64_t(draw.instance_at)+instance_bytes>slot.history_instance_bytes || !slot.instances.handle || !slot.history_instances.handle))continue;
             if(bound!=world.motion_pipe[kind]){vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,world.motion_pipe[kind]);bound=world.motion_pipe[kind];bound_vertex={};}
             world_model_raster(cmd,packet.pipeline,packet.flags,false,VK_CULL_MODE_NONE,false,&raster);
             ObjectMotionPush push{};std::memcpy(push.rows,curr,sizeof(curr));std::memcpy(push.rows[3],prev,sizeof(prev));push.screen[0]=float(extent.width);push.screen[1]=float(extent.height);push.screen[2]=motion_distance_fade(slot,packet.pipeline);push.screen[3]=motion_distance_fade(previous,packet.pipeline);
             vkCmdPushConstants(cmd,world.motion_layout,VK_SHADER_STAGE_VERTEX_BIT,0,sizeof(push),&push);
+        // Skinned replay draws read this frame's and last frame's object_.bone_matrix from the host object
+        // copies; both are copied into the current slot so no submitted frame reads another slot's buffers.
+        auto skinned_replay=[&](const WorldDraw& draw){const auto& pipe=world.pipelines[draw.packet.pipeline];
+            return world.motion_pipe[4]&&pipe.bones!=0xFFFFFFFFu&&uint64_t(draw.gpu_object_at)+pipe.bones+kSkinPaletteBytes<=std::min(slot.host_objects.size(),previous.host_objects.size());};
+        uint32_t palette_capacity=0,palette_cursor=0;auto& palette=world.motion_palettes[slot_index];
+        for(const auto& draw:world.current().draws){const auto& packet=draw.packet;
+            if(!(packet.flags&(4096|8192))&&world_unfade(packet.pipeline)<20&&world_unfade(packet.pipeline)%5==1&&packet.instance_count&&draw.geometry&&!(written&&world.pipelines[packet.pipeline].velocity)&&skinned_replay(draw))++palette_capacity;}
+        if(palette_capacity){
+            world_buffer(palette,uint64_t(palette_capacity)*world.motion_palette_stride,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            VkDescriptorBufferInfo info{palette.handle,0,2*kSkinPaletteBytes};VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            write.dstSet=world.motion_palette_sets[slot_index];write.dstBinding=128;write.descriptorCount=1;write.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;write.pBufferInfo=&info;vkUpdateDescriptorSets(device,1,&write,0,nullptr);
+        }
             VkBuffer buffers[]{draw.geometry->vertices.handle,slot.instances.handle,slot.history_instances.handle};VkDeviceSize at[]{draw.geometry->vertex_offset,draw.instance_at,draw.instance_at};
-            uint32_t streams=kind?3u:1u;
-            if(bound_vertex!=buffers[0] || bound_index!=draw.geometry->indices.handle || bound_vertex_at!=at[0] || bound_index_at!=draw.geometry->index_offset || (kind && (bound_current!=buffers[1] || bound_previous!=buffers[2] || bound_instance_at!=at[1]))){
+            uint32_t streams=instanced?3u:1u;
+            if(bound_vertex!=buffers[0] || bound_index!=draw.geometry->indices.handle || bound_vertex_at!=at[0] || bound_index_at!=draw.geometry->index_offset || (instanced && (bound_current!=buffers[1] || bound_previous!=buffers[2] || bound_instance_at!=at[1]))){
                 vkCmdBindVertexBuffers(cmd,0,streams,buffers,at);vkCmdBindIndexBuffer(cmd,draw.geometry->indices.handle,draw.geometry->index_offset,VK_INDEX_TYPE_UINT32);
                 bound_vertex=buffers[0];bound_index=draw.geometry->indices.handle;bound_current=buffers[1];bound_previous=buffers[2];bound_vertex_at=at[0];bound_index_at=draw.geometry->index_offset;bound_instance_at=at[1];
             }
@@ -146,6 +173,13 @@ void render_object_motion(VkCommandBuffer cmd,WorldSlot& slot){
     if(ready && pass_ready_now() && slot.projections.handle && slot.history_projection.handle && world.motion_pipe[1] && pass_scene.history_instances[slot_index].handle){
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,world.motion_pipe[1]);
         ObjectMotionPush push{};push.rows[0][0]=push.rows[1][1]=push.rows[2][2]=push.rows[3][0]=push.rows[4][1]=push.rows[5][2]=1;push.screen[0]=float(extent.width);push.screen[1]=float(extent.height);
+            if(kind==4){
+                if(palette_cursor>=palette_capacity)throw std::runtime_error("object motion palette outside its prepared frame budget");
+                uint32_t offset=palette_cursor++*world.motion_palette_stride;auto* target=static_cast<uint8_t*>(palette.mapped)+offset;
+                std::memcpy(target,slot.host_objects.data()+draw.gpu_object_at+pipe.bones,kSkinPaletteBytes);
+                std::memcpy(target+kSkinPaletteBytes,previous.host_objects.data()+draw.gpu_object_at+pipe.bones,kSkinPaletteBytes);
+                vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,world.motion_layout,1,1,&world.motion_palette_sets[slot_index],1,&offset);
+            }
         vkCmdPushConstants(cmd,world.motion_layout,VK_SHADER_STAGE_VERTEX_BIT,0,sizeof(push),&push);
         const auto& groups=pass_groups();
         for(uint32_t i=0;i<groups.size();++i){const auto& group=groups[i];if(group.key.view!=0 || group.kind!=native_pass::Kind::Colour || !group.count() || pass_scene.history_offsets.at(i)==UINT32_MAX)continue;
@@ -154,6 +188,7 @@ void render_object_motion(VkCommandBuffer cmd,WorldSlot& slot){
             VkBuffer buffers[]{mesh.vertices.handle,pass_scene.instances[slot_index].handle,pass_scene.history_instances[slot_index].handle};VkDeviceSize offsets[]{mesh.vertex_offset,pass_scene.offsets.at(i),pass_scene.history_offsets[i]};
             vkCmdBindVertexBuffers(cmd,0,3,buffers,offsets);vkCmdBindIndexBuffer(cmd,mesh.indices.handle,mesh.index_offset,VK_INDEX_TYPE_UINT32);
             vkCmdDrawIndexed(cmd,group.key.count,group.count(),group.key.first,0,0);
+        if(palette_cursor)check(vmaFlushAllocation(allocator,palette.memory,0,uint64_t(palette_cursor)*world.motion_palette_stride),"flush object motion palettes");
         }
     }
     if(indexed_ready)record_indexed_motion(cmd,slot);

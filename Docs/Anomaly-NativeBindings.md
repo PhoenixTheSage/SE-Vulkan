@@ -557,19 +557,33 @@ Stock pipelines keep three attachments, and only owner pipelines add Target3.
 sends it only for generations that change sources. Admitted owners are the
 classic GBuffer pipelines 0..19: rigid, skinned, generic-instanced, cube and
 deformed-cube streams. Keen compiles those without `USE_SIMPLE_INSTANCING`,
-so their `local_matrix` comes from the object block. Skinned velocity is
-therefore rigid-body: bone animation is not part of DX11's classic velocity,
-and the replay never covered skinned draws at all. DX11 therefore gives them
-the per-draw currToPrev rows and never reads t15; only `USE_SIMPLE_INSTANCING`
+so their `local_matrix` comes from the object block. DX11 gives them the
+per-draw currToPrev rows and never reads t15; only `USE_SIMPLE_INSTANCING`
 (the Stage 2/GPU NEW path) indexes t15. Per-instance changes are not part of
-DX11's velocity for these streams. Admitted owners compile with
+DX11's velocity for these streams. Since Anomaly ed0a8e4 (Anomaly PR 1), the
+classic skinned branch also reads t16: it unskins with the current palette,
+re-skins with last frame's palette, then applies currToPrev, falling back to
+rigid motion when `AnomalyBoneCount` is 0 or a weighted bone is out of range.
+DX11 `PackPrevBones` uploads that palette per proxy draw. Vulkan takes it from
+the previous slot's object block (`object_.bone_matrix`, reflected per skinned
+pipeline, already remapped like the current palette) at the same draw offset,
+copies it into a per-frame palette buffer and binds it per draw through a
+dynamic offset on binding 129, with `AnomalyBoneCount` 60. Without a velocity
+owner, the object-motion replay draws skinned characters with its own skinned
+kind (4, `MOTION_SKINNED`): it copies this frame's and last frame's palettes
+from the two slots' object blocks into a slot-owned buffer (set 1, binding
+128, dynamic offset), skins as stock `VertexTemplateBase` does, and so passes
+the replay's EQUAL depth test. Before this, the replay skipped skinned draws
+and they had no motion at all for native FSR, DLSS or frame generation. A
+skinned draw whose palette is unavailable is still skipped. Admitted owners compile with
 `ANOMALY_VELOCITY`, leave indirect grouping, and get a set-2 layout with real
 per-draw writes:
 
 - b0 holds the replay's view-projections, the render size and the
   old-pipeline currToPrev rows, at a dynamic offset;
 - b1 is the zero probe;
-- t15 and t16 are bound storage buffers.
+- t15 is a bound storage buffer; t16 (binding 129) is a dynamic storage
+  buffer holding one previous palette per skinned draw (offset 0 elsewhere).
 
 The main GBuffer scope adds the motion target only on frames with admitted
 draws. The replay then loads that target and skips those draws. Without
@@ -582,6 +596,10 @@ synchronization validation and zero errors, on all five classic streams:
 - Owner-emitted Target3 matches both the analytic and replay values.
 - A pack-written (3, -2) reaches Target3, which the replay cannot produce.
 - The skinned owner emits the analytic rigid-body motion and pack-written velocity.
+- With the world fixed and bone 0 animated, the skinned owner emits the same
+  analytic motion from the previous palette; so does the stock replay for
+  the same scene (the gate is now 217 checks; the 1.7.0 DLL writes zero for
+  both).
 - Results agree across recording modes.
 - Failed compilation keeps the previous generation.
 - Unregistering restores exact stock material and motion bits.
@@ -595,9 +613,9 @@ buffer. The GPU adapter replaces the t15 `StructuredBuffer` with a lookup:
 each instance resolves to its actor through the culled references, then reads
 that actor's previous rows, which the indexed replay keeps. The replay
 prepares that history once, before the GBuffer, and then skips owner batches.
-Admission requires the variant's own `USE_SIMPLE_INSTANCING`. t16 has no
-Vulkan consumer: GPU skinned sources keep their classic fallback, where DX11
-also ignores bones. The 40-check `--gbuffer-velocity-gpu-only` gate passes with
+Admission requires the variant's own `USE_SIMPLE_INSTANCING`. GPU skinned
+sources keep their classic fallback, where the classic t16 path above supplies
+bones; the GPU set binds offset 0 on binding 129. The 40-check `--gbuffer-velocity-gpu-only` gate passes with
 zero errors:
 
 - Owner motion matches the analytic -0.64 px and the indexed replay.

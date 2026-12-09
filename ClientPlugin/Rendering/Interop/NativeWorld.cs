@@ -203,14 +203,14 @@ public sealed partial class NativeBackend
             using (var compiler = VulkanShaderCompiler.CreateBundled(cache))
             {
                 byte[] pixel = CompileMotion(compiler, source, "__pixel_shader", "ps_5_0", null);
-                var kinds = new (uint Kind, string Define)[] { (0, "MOTION_RIGID"), (1, "MOTION_GENERIC"), (2, "MOTION_CUBE"), (3, "MOTION_DEFORMED") };
+                var kinds = new (uint Kind, string Define)[] { (0, "MOTION_RIGID"), (1, "MOTION_GENERIC"), (2, "MOTION_CUBE"), (3, "MOTION_DEFORMED"), (4, "MOTION_SKINNED") };
                 foreach (var kind in kinds)
                 {
                     byte[] vertex = CompileMotion(compiler, source, "__vertex_shader", "vs_5_0", kind.Define);
                     Check(WorldApi.InitMotion(context, kind.Kind, vertex, (ulong)vertex.Length, pixel, (ulong)pixel.Length), context);
                 }
             }
-            ClientPlugin.Diagnostics.VulkanDiagnostics.Set("Object motion", ClientPlugin.Diagnostics.SubsystemState.Ready, "Rigid, generic, cube, and deformed-cube motion pipelines. Catalog velocity keeps those pixels and fills the rest from depth.");
+            ClientPlugin.Diagnostics.VulkanDiagnostics.Set("Object motion", ClientPlugin.Diagnostics.SubsystemState.Ready, "Rigid, skinned, generic, cube, and deformed-cube motion pipelines. Catalog velocity keeps those pixels and fills the rest from depth.");
         }
         catch (Exception error)
         {

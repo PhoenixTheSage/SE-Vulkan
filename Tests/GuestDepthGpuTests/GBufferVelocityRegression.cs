@@ -30,21 +30,22 @@ partial class Program
         NativeWorldVertex V(float x,float y){uint n=VF_Packer.PackNormal(Vector3.Backward);return new(){Material=new(){X=x,Y=y,Z=-3,Scale=1,NormalX=n&65535,NormalY=n>>16,TangentX=1,TangentY=.5f,TangentZ=.5f,TangentW=1,U=(x+1)/2,V=(1-y)/2},WeightX=1};}
         backend.UploadWorldMesh(958001,new[]{V(-1,-1),V(1,-1),V(0,1)},new uint[]{0,1,2,2,1,0});backend.UploadTexture(958002,1,1,0,new byte[]{180,180,180,0},true);backend.UploadTexture(958003,1,1,0,new byte[]{128,128,255,100},false);backend.UploadTexture(958004,1,1,0,new byte[]{255,1,0,0},false);
         var post=new VulkanPostprocess();post.Hbao.Enabled=false;post.Ssao.Enabled=false;post.Settings.BloomEnabled=false;post.Settings.EnableEyeAdaptation=false;
-        float[] Bones(){var data=new float[960];for(int i=0;i<60;++i)Array.Copy(NativeBackend.MatrixValues(MatrixD.Identity),0,data,i*16,16);return data;}
+        float[] Bones(double x=0){var data=new float[960];for(int i=0;i<60;++i)Array.Copy(NativeBackend.MatrixValues(i==0?MatrixD.CreateTranslation(x,0,0):MatrixD.Identity),0,data,i*16,16);return data;}
         byte[] Stream(uint type){if(type==2){var bytes=new byte[64];Buffer.BlockCopy(new[]{1f,0f,0f,0f,0f,1f,0f,0f,0f,0f,1f,0f,0f,0f,0f,0f},0,bytes,0,64);return bytes;}if(type<3)return null;var cube=new MyCubeInstanceData{LocalMatrix=Matrix.Identity};if(type==4){cube.EnableSkinning=true;cube.BoneRange=1;for(int b=0;b<9;++b)cube[b]=new Vector3UByte(127,127,127);}var packed=new byte[64];for(int b=0;b<8;++b){var v=cube.GetPackedBone(b);packed[b*4]=v.X;packed[b*4+1]=v.Y;packed[b*4+2]=v.Z;packed[b*4+3]=v.W;}var t=cube.PackedOrthoMatrix;Buffer.BlockCopy(new[]{t.X,t.Y,t.Z,t.W,0f,0f,0f,0f},0,packed,32,32);return packed;}
         // Fade-bank variants need a real threshold; it leaves the base streams unchanged.
         var fadeSettings=new MyRenderSettings();fadeSettings.User.DistanceFade=3000;
         uint[] instanced={2,3,4};uint frame=0;
-        (byte[] G,float[] M) Frame(int step,bool pipelined=false,uint pipeline=0){
+        // animated: the world stays put and bone 0 carries the +0.1 x per step, so only the previous palette can explain the motion.
+        (byte[] G,float[] M) Frame(int step,bool pipelined=false,uint pipeline=0,bool animated=false){
             Call("Backend.RenderHost","PrepareShaderGenerations");backend.BeginPacketCollection();post.Configure(backend,64,64,false,view:MatrixD.Identity,projection:projection);
-            backend.AddWorldPacket(pipeline,958001,958002,958003,958004,0,WorldConstants.Object(backend.WorldLayouts[pipeline],MatrixD.CreateTranslation(.1*step,0,0),Vector3.One,Vector3.Zero,1,0,pipeline==1?Bones():null),Stream(pipeline>=2560?pipeline-2560:pipeline),1,512|16384,0);
+            backend.AddWorldPacket(pipeline,958001,958002,958003,958004,0,WorldConstants.Object(backend.WorldLayouts[pipeline],animated?MatrixD.Identity:MatrixD.CreateTranslation(.1*step,0,0),Vector3.One,Vector3.Zero,1,0,pipeline==1?Bones(animated?.1*step:0):null),Stream(pipeline>=2560?pipeline-2560:pipeline),1,512|16384,0);
             backend.QueueWorld(WorldConstants.Frame(backend.WorldFrameLayout,MatrixD.Identity,projection,64,64,light,renderSettings:fadeSettings,postprocess:post.Settings),NativeBackend.MatrixValues(projection),NativeBackend.MatrixValues(MatrixD.Invert(projection)));
             Check(backend.BeginFrame(projection,Vector3.Forward,Vector3.One,Vector3.Zero,Color.Black),"velocity frame step="+step+" pipelined="+pipelined+" pipeline="+pipeline);
             Call("Backend.GuestFrame","Capture");frame=(uint)Call("Backend.GuestFrame","U32",16);Call("Backend.SceneView","Set",64,64,0d,0d,0d,0f,0f,-1f);Call("Backend.GuestPassList","SubmitFrame",submit);
             if(pipelined)backend.EndFrameAsync();else backend.EndFrame();return(backend.ReadbackGbufferColor(64,64),backend.ReadbackMotion(64,64));
         }
         // Four steps establish matching draw history; the last frame moved +0.1 in x at depth 3.
-        (byte[] G,float[] M) Run(bool pipelined=false,uint pipeline=0){(byte[],float[]) last=default;for(int step=0;step<4;++step)last=Frame(step,pipelined&&step==3,pipeline);return last;}
+        (byte[] G,float[] M) Run(bool pipelined=false,uint pipeline=0,bool animated=false){(byte[],float[]) last=default;for(int step=0;step<4;++step)last=Frame(step,pipelined&&step==3,pipeline,animated);return last;}
         Vector2 Analytic(){Vector4D Clip(double x){var p=Vector4D.Transform(new Vector4D(x,0,-3,1),projection);return p/p.W;}var curr=Clip(.3);var prev=Clip(.2);return new Vector2((float)((prev.X-curr.X)*.5*64),(float)((curr.Y-prev.Y)*.5*64));}
         int centre=(32*64+32)*2,corner=(2*64+2)*2,colour=(32*64+32)*4;var expected=Analytic();
         string Motion(float[] m,int at)=>m[at]+","+m[at+1];
@@ -63,7 +64,10 @@ partial class Program
             var fade=Run(pipeline:2562);var decal=Run(pipeline:128);Console.WriteLine("VELOCITY stock fade="+Motion(fade.M,centre)+" decal="+Motion(decal.M,centre)+" fadeG="+string.Join(",",fade.G.Skip(colour).Take(4))+" decalG="+string.Join(",",decal.G.Skip(colour).Take(4))+" rigidG="+string.Join(",",stock.G.Skip(colour).Take(4)));
             Check(Near(fade.M,expected,.02f)&&fade.M[corner]==0,"stock replay writes the analytic motion for the fade-bank stream");
             Check(decal.M[centre]==0&&decal.M[centre+1]==0,"stock replay does not cover blended-decal draws (control)");
-            var skinned=Run(pipeline:1);Check(skinned.M[centre]==0&&skinned.M[centre+1]==0,"stock replay does not cover skinned classic draws (control)");
+            var skinned=Run(pipeline:1);Console.WriteLine("VELOCITY stock skinned="+Motion(skinned.M,centre));Check(Near(skinned.M,expected,.02f)&&skinned.M[corner]==0,"stock replay writes the analytic motion for skinned classic draws");
+            var skinnedAnimated=Run(pipeline:1,animated:true);Console.WriteLine("VELOCITY stock skinned bone-animated="+Motion(skinnedAnimated.M,centre));
+            Check(Near(skinnedAnimated.M,expected,.02f)&&skinnedAnimated.M[corner]==0,"stock replay re-skins skinned draws with last frame's bone palette (world fixed, bone 0 animated)");
+            Check(skinnedAnimated.M.SequenceEqual(Run(true,1,true).M),"stock skinned replay motion agrees across recording modes");
             Register(magenta);var owned=Run(true);Check(Property("Backend.GuestPostprocessStages","Error")==null,"velocity-aware GBuffer owner prepares: "+Property("Backend.GuestPostprocessStages","Error"));
             Console.WriteLine("VELOCITY owned="+Motion(owned.M,centre));Check(Magenta(owned.G),"admitted rigid owner draws the replacement material");
             var state=backend.GetPostprocessGeneration(4097);Check(state.Active!=0&&state.Executions>0&&state.LastFrame==frame&&state.LastCompletion<=state.Completed,"admitted rigid owner pair executes and completes this frame");
@@ -75,8 +79,11 @@ partial class Program
                 Check(stream.M.SequenceEqual(Run(pipeline:id).M),"owner-emitted motion agrees across recording modes id"+id);}
             {var stream=Run(true,1);Console.WriteLine("VELOCITY owned skinned="+Motion(stream.M,centre));var status=backend.GetPostprocessGeneration(4099);
                 Check(Magenta(stream.G)&&status.Active==state.Active&&status.Executions>0&&status.LastFrame==frame,"admitted skinned owner pair executes the replacement");
-                Check(Near(stream.M,expected,.02f)&&stream.M[corner]==0,"skinned owner emits DX11 rigid-body currToPrev motion that the replay never covered");
-                Check(stream.M.SequenceEqual(Run(pipeline:1).M),"skinned owner motion agrees across recording modes");}
+                Check(Near(stream.M,expected,.02f)&&stream.M[corner]==0,"skinned owner emits DX11 rigid-body currToPrev motion");
+                Check(stream.M.SequenceEqual(Run(pipeline:1).M),"skinned owner motion agrees across recording modes");
+                var animated=Run(true,1,true);Console.WriteLine("VELOCITY owned skinned bone-animated="+Motion(animated.M,centre));
+                Check(Magenta(animated.G)&&Near(animated.M,expected,.02f)&&animated.M[corner]==0,"skinned owner re-skins with last frame's bone palette (world fixed, bone 0 animated), as DX11 PackPrevBones");
+                Check(animated.M.SequenceEqual(Run(pipeline:1,animated:true).M),"bone-animated skinned owner motion agrees across recording modes");}
             {var stream=Run(true,2562);Console.WriteLine("VELOCITY owned fade="+Motion(stream.M,centre));Check(backend.GetPostprocessGeneration(4097+2*2562).Executions>0&&Near(stream.M,expected,.02f)&&Math.Abs(stream.M[centre]-fade.M[centre])<.01f&&stream.M[corner]==0,"fade-bank owner emits analytic/replay motion from its own invocation");}
             {var stream=Run(true,128);Console.WriteLine("VELOCITY owned decal="+Motion(stream.M,centre));Check(backend.GetPostprocessGeneration(4097+2*128).Executions>0&&Near(stream.M,expected,.02f)&&stream.M[corner]==0,"blended-decal owner writes analytic motion as an RG replace the replay never covered");}
             Register(magenta.Replace("float2 anomaly_velocity = input.anomaly_velocity;","float2 anomaly_velocity = float2(3, -2);"));var custom=Run(true);Console.WriteLine("VELOCITY custom="+Motion(custom.M,centre));
