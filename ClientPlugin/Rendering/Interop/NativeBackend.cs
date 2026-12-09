@@ -70,6 +70,13 @@ public sealed partial class NativeBackend : IDisposable
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int SetAnisotropyFn(IntPtr ctx, uint samples);
     private SetAnisotropyFn setAnisotropy;
+    private SetAnisotropyFn setModelTextureQuality;
+    public void SetModelTextureQuality(VRageRender.MyTextureQuality quality)
+    {
+        uint skip=quality==VRageRender.MyTextureQuality.LOW?2u:quality==VRageRender.MyTextureQuality.MEDIUM?1u:0u;
+        setModelTextureQuality ??= (SetAnisotropyFn)Marshal.GetDelegateForFunctionPointer(GetSymbol("sevk_set_model_texture_quality"),typeof(SetAnisotropyFn));
+        Check(setModelTextureQuality(context,skip),context);
+    }
     public void SetTextureAnisotropy(uint samples)
     {
         EnsureLoaded();
@@ -320,6 +327,7 @@ public sealed partial class NativeBackend : IDisposable
             "sevk_build_voxel_array",
             "sevk_create",
             "sevk_set_texture_anisotropy",
+              "sevk_set_model_texture_quality",
             "sevk_destroy",
             "sevk_draw_mesh",
             "sevk_draw_sprites",

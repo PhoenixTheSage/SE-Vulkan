@@ -8,6 +8,7 @@ using ClientPlugin.Rendering.Shaders;
 using VRage;
 using VRage.FileSystem;
 using VRageMath;
+using VRageRender;
 using VRageRender.Voxels;
 
 namespace ClientPlugin.Rendering.Scene;
@@ -27,6 +28,15 @@ public sealed class VulkanVoxelMaterials : IDisposable
     // Set while voxel emission runs on a worker: anything that would create a
     // group (texture cache, eviction) throws OwnerThreadRequired before changing state.
     internal bool OffOwner;
+    internal Action BeforeResourceChange;
+    public int RequestedSize {get;private set;}=2048;
+    public void SetQuality(MyTextureQuality quality)
+    {
+        int size=quality==MyTextureQuality.LOW?512:quality==MyTextureQuality.MEDIUM?1024:2048;
+        if(size==RequestedSize)return;
+        DisposeGroups();
+        RequestedSize=size;
+    }
     private ulong next=0x7000000000000000;
     private ulong randomTexture;
     private readonly ulong[] defaults=new ulong[3];
@@ -63,9 +73,13 @@ public sealed class VulkanVoxelMaterials : IDisposable
     }
     public void Preload(byte[] ids)
     {
-        // A preload is a residency hint, not a visible-frame pin. Larger lists
-        // may evict older hints instead of exceeding the atlas working budget.
-        if(ids!=null)foreach(byte id in (byte[])ids.Clone()){var key=new MyVoxelMaterialTriple((int)id,255,255);var prior=new HashSet<MyVoxelMaterialTriple>(used,MyVoxelMaterialTriple.Comparer);Get(key);used.IntersectWith(prior);}
+        if(ids==null||ids.Length==0)return;
+        // Warm source textures. Build normalized pages once visibility and the
+        // shared resolution tier are known.
+        var layers=PlanLayers(ids);
+        BeforeResourceChange?.Invoke();
+        for(int role=0;role<layers.Length;++role)
+            foreach(string path in layers[role].Keys)Source(path,role);
     }
     private ulong Source(string path,int role)
     {
@@ -78,32 +92,57 @@ public sealed class VulkanVoxelMaterials : IDisposable
         }
         return defaults[role];
     }
-    // Prepare is a pure function of the ordered distinct triples and the group
-    // set. A frame that resolved every page to an existing group is recorded;
-    // while neither input changes, later frames only mark those groups used.
+    // Retain the last prepared pages while they still cover the view. Clipmap
+    // traversal order and temporary subsets change frequently during flight.
     readonly HashSet<MyVoxelMaterialTriple> distinctSet=new HashSet<MyVoxelMaterialTriple>(MyVoxelMaterialTriple.Comparer);
-    readonly List<MyVoxelMaterialTriple> distinctOrder=new List<MyVoxelMaterialTriple>(),preparedOrder=new List<MyVoxelMaterialTriple>(),preparedKeys=new List<MyVoxelMaterialTriple>();
+    readonly List<MyVoxelMaterialTriple> distinctOrder=new List<MyVoxelMaterialTriple>(),preparedKeys=new List<MyVoxelMaterialTriple>();
     int groupVersion,preparedVersion=-1;
     public void Prepare(IEnumerable<MyVoxelMaterialTriple> triples)
     {
         distinctSet.Clear();distinctOrder.Clear();foreach(var triple in triples)if(distinctSet.Add(triple))distinctOrder.Add(triple);
-        if(VulkanVoxels.FastPathEnabled&&preparedVersion==groupVersion&&distinctOrder.Count==preparedOrder.Count){bool same=true;for(int i=0;i<distinctOrder.Count&&same;i++)same=MyVoxelMaterialTriple.Comparer.Equals(distinctOrder[i],preparedOrder[i]);
-            if(same){foreach(var key in preparedKeys){groups[key].Used=epoch;used.Add(key);}return;}}
+        if(distinctOrder.Count==0)return;
+        if(VulkanVoxels.FastPathEnabled&&preparedVersion==groupVersion&&PreparedPagesCoverView())
+        {
+            foreach(var key in preparedKeys){groups[key].Used=epoch;used.Add(key);}
+            return;
+        }
         if(OffOwner)throw new VulkanVoxels.OwnerThreadRequired();
-        int version=groupVersion;preparedKeys.Clear();
+        preparedVersion=-1;preparedKeys.Clear();resolved.Clear();
         var pages=new List<(HashSet<byte> Ids,MyVoxelMaterialTriple Key)>();
         foreach(var triple in distinctOrder){
             byte[] ids=new[]{triple.I0,triple.I1,triple.I2}.Where(i=>i!=255).Distinct().ToArray();if(ids.Length==0)continue;
             int page=pages.FindIndex(p=>p.Ids.Union(ids).Count()<=42);
             if(page<0)pages.Add((new HashSet<byte>(ids),triple));else pages[page].Ids.UnionWith(ids);
         }
-        int size=512,total=pages.Sum(p=>p.Ids.Count);while(size>64 && total*6L*size*size*4*4/3*3>512L*1024*1024)size/=2;
-        if(total*6L*size*size*4*4/3*3>512L*1024*1024)throw new InvalidOperationException("Visible voxel material pages exceed the bounded atlas budget even at the minimum tier.");
-        foreach(var page in pages){byte[] ids=page.Ids.OrderBy(i=>i).ToArray();var cached=groups.FirstOrDefault(p=>p.Value.Size==size && p.Value.Materials.OrderBy(i=>i).SequenceEqual(ids));
+        var plans=pages.Select(p=>(p.Key,Ids:p.Ids.OrderBy(i=>i).ToArray())).Select(p=>(p.Key,p.Ids,Layers:PlanLayers(p.Ids))).ToArray();
+        int size=FitSize(RequestedSize,plans.Sum(p=>p.Layers.Sum(role=>role.Count)));
+        foreach(var page in plans){var cached=groups.FirstOrDefault(p=>p.Value.Size==size && p.Value.Materials.SequenceEqual(page.Ids));
             if(cached.Value!=null){cached.Value.Used=epoch;used.Add(cached.Key);preparedKeys.Add(cached.Key);continue;}
-            if(groups.ContainsKey(page.Key))Remove(page.Key);Create(ids,page.Key,size);used.Add(page.Key);
+            if(groups.ContainsKey(page.Key))Remove(page.Key);Create(page.Ids,page.Key,size,page.Layers);used.Add(page.Key);preparedKeys.Add(page.Key);
         }
-        if(groupVersion==version){preparedVersion=version;preparedOrder.Clear();preparedOrder.AddRange(distinctOrder);}else preparedVersion=-1;
+        preparedVersion=groupVersion;
+    }
+    private bool PreparedPagesCoverView()
+    {
+        foreach(var triple in distinctOrder)
+        {
+            bool covered=false;
+            foreach(var key in preparedKeys)
+            {
+                if(!Contains(groups[key],triple))continue;
+                covered=true;
+                break;
+            }
+            if(!covered)return false;
+        }
+        return true;
+    }
+    private static bool Contains(Group group,MyVoxelMaterialTriple triple)
+    {
+        var ids=group.Materials;
+        return (triple.I0==255||Array.IndexOf(ids,triple.I0)>=0)
+            && (triple.I1==255||Array.IndexOf(ids,triple.I1)>=0)
+            && (triple.I2==255||Array.IndexOf(ids,triple.I2)>=0);
     }
     public ulong Get(MyVoxelMaterialTriple triple)
     {
@@ -112,37 +151,72 @@ public sealed class VulkanVoxelMaterials : IDisposable
         }
         if(OffOwner)throw new VulkanVoxels.OwnerThreadRequired();
         byte[] ids=new[]{triple.I0,triple.I1,triple.I2}.Where(i=>i!=255).Distinct().ToArray();if(ids.Length==0)throw new InvalidDataException("Empty voxel material triple.");
-        foreach(var pair in groups)if(ids.All(i=>pair.Value.Materials.Contains(i))){used.Add(pair.Key);pair.Value.Used=epoch;if(LookupCacheEnabled)resolved[triple]=pair.Value;return pair.Value.Id;}
-        used.Add(triple);ulong id=Create(ids,triple,512);if(LookupCacheEnabled)resolved[triple]=groups[triple];return id;
+        if(preparedVersion==groupVersion)
+            foreach(var key in preparedKeys)if(Contains(groups[key],triple))return Use(groups[key],triple);
+        foreach(var group in groups.Values)if(Contains(group,triple))return Use(group,triple);
+        Array.Sort(ids);
+        var layers=PlanLayers(ids);
+        used.Add(triple);ulong id=Create(ids,triple,FitSize(RequestedSize,layers.Sum(role=>role.Count)),layers);if(LookupCacheEnabled)resolved[triple]=groups[triple];return id;
     }
-    private ulong Create(byte[] ids,MyVoxelMaterialTriple triple,int size)
+    private ulong Use(Group group,MyVoxelMaterialTriple triple)
+    {
+        used.Add(group.Key);group.Used=epoch;
+        if(LookupCacheEnabled)resolved[triple]=group;
+        return group.Id;
+    }
+    private const long AtlasBudget=512L*1024*1024;
+    private static long AtlasBytes(int size,int layers)=>layers*(long)size*size*4*4/3;
+    private static int FitSize(int size,int layers)
+    {
+        while(size>64&&AtlasBytes(size,layers)>AtlasBudget)size/=2;
+        if(AtlasBytes(size,layers)>AtlasBudget)
+            throw new InvalidOperationException("Visible voxel material pages exceed the atlas budget at the minimum tier.");
+        return size;
+    }
+    private static string LayerPath(MyRenderVoxelMaterialData.TextureSet set,int role,int side)
+    {
+        string path=role==0?(side==0?set.ColorMetalXZnY:set.ColorMetalY):
+            role==1?(side==0?set.NormalGlossXZnY:set.NormalGlossY):(side==0?set.ExtXZnY:set.ExtY);
+        return string.IsNullOrWhiteSpace(path)?string.Empty:path;
+    }
+    private Dictionary<string,int>[] PlanLayers(byte[] ids)
+    {
+        var layers=new Dictionary<string,int>[3];
+        for(int role=0;role<layers.Length;++role)layers[role]=new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);
+        foreach(byte id in ids)
+        {
+            if(!materials.TryGetValue(id,out var material))throw new InvalidDataException("Undefined voxel material "+id);
+            foreach(var set in material.TextureSets)
+                for(int role=0;role<layers.Length;++role)
+                    for(int side=0;side<2;++side)
+                    {
+                        var paths=layers[role];string path=LayerPath(set,role,side);
+                        if(!paths.ContainsKey(path))paths.Add(path,paths.Count);
+                    }
+        }
+        return layers;
+    }
+    private ulong Create(byte[] ids,MyVoxelMaterialTriple triple,int size,Dictionary<string,int>[] layers)
     {
         if(ids.Length==0)throw new InvalidDataException("Empty voxel material triple.");
-        var constants=new byte[30720];var slices=new int[ids.Length,3,6];var group=new Group{Key=triple,Id=next++,Arrays=new ulong[3],Materials=ids,Size=size};long bytes=0;
-        long required=ids.Length*6L*size*size*4*4/3*3;while(ResidentBytes+required>512L*1024*1024){var evict=groups.Where(g=>!used.Contains(g.Key)).OrderBy(g=>g.Value.Used).FirstOrDefault();if(evict.Value==null)throw new InvalidOperationException("Visible voxel atlas budget exhausted.");Remove(evict.Key);}
+        BeforeResourceChange?.Invoke();
+        var constants=new byte[30720];var group=new Group{Key=triple,Id=next++,Arrays=new ulong[3],Materials=ids,Size=size};
+        long bytes=AtlasBytes(size,layers.Sum(role=>role.Count));while(ResidentBytes+bytes>AtlasBudget){var evict=groups.Where(g=>!used.Contains(g.Key)).OrderBy(g=>g.Value.Used).FirstOrDefault();if(evict.Value==null)throw new InvalidOperationException("Visible voxel atlas budget exhausted.");Remove(evict.Key);}
         try
         {
             for(int role=0;role<3;++role)
             {
-                var sources=new List<ulong>();
-                for(int n=0;n<ids.Length;++n)
-                {
-                    if(!materials.TryGetValue(ids[n],out var material))throw new InvalidDataException("Undefined voxel material "+ids[n]);
-                    for(int level=0;level<3;++level)
-                    {
-                        var set=material.TextureSets[level];string[] paths=role==0?new[]{set.ColorMetalXZnY,set.ColorMetalY}:role==1?new[]{set.NormalGlossXZnY,set.NormalGlossY}:new[]{set.ExtXZnY,set.ExtY};
-                        for(int side=0;side<2;++side){slices[n,level,role*2+side]=sources.Count;sources.Add(Source(paths[side],role));}
-                    }
-                }
-                group.Arrays[role]=next++;backend.BuildVoxelArray(group.Arrays[role],size,role!=1,sources.ToArray());bytes+=sources.Count*(long)size*size*4*4/3;
+                var sources=new ulong[layers[role].Count];
+                foreach(var layer in layers[role])sources[layer.Value]=Source(layer.Key,role);
+                group.Arrays[role]=next++;backend.BuildVoxelArray(group.Arrays[role],size,role!=1,sources);
             }
             for(int n=0;n<ids.Length;++n)
             {
                 var material=materials[ids[n]];int at=ids[n]*240;
                 Tiling(constants,at,material.SimpleTilingSetup);Tiling(constants,at+64,material.StandardTilingSetup);Put(constants,at+128,material.Far3Color.X,material.Far3Color.Y,material.Far3Color.Z);UInt(constants,at+140,1);
-                for(int level=0;level<3;++level)for(int j=0;j<6;++j)UInt(constants,at+144+level*32+j*4,(uint)slices[n,level,j]);
+                for(int level=0;level<3;++level)for(int j=0;j<6;++j)
+                    UInt(constants,at+144+level*32+j*4,(uint)layers[j/2][LayerPath(material.TextureSets[level],j/2,j%2)]);
             }
-            while(ResidentBytes+bytes>512L*1024*1024){var evict=groups.Where(g=>!used.Contains(g.Key)).OrderBy(g=>g.Value.Used).FirstOrDefault();if(evict.Value==null)throw new InvalidOperationException("Visible voxel texture working set exceeds 512 MiB atlas budget.");Remove(evict.Key);}
             if(randomTexture==0)
             {
                 // Vanilla uses a generated 64x64 single-channel uniform random texture.
@@ -173,7 +247,7 @@ public sealed class VulkanVoxelMaterials : IDisposable
         result.Set("object_.color_mul",1,1,1);result.Set("object_.emissive",1);result.Set("object_.custom_alpha",dither,0);return result.Bytes;
     }
     private void Remove(MyVoxelMaterialTriple key)
-    {var group=groups[key];backend.RemoveResource(6,group.Id);foreach(ulong id in group.Arrays)backend.RemoveResource(5,id);ResidentBytes-=group.Bytes;groups.Remove(key);groupVersion++;resolved.Clear();}
+    {BeforeResourceChange?.Invoke();var group=groups[key];backend.RemoveResource(6,group.Id);foreach(ulong id in group.Arrays)backend.RemoveResource(5,id);ResidentBytes-=group.Bytes;groups.Remove(key);groupVersion++;resolved.Clear();}
     public void ClearResident(){DisposeGroups();used.Clear();if(randomTexture!=0){backend.RemoveResource(0,randomTexture);randomTexture=0;}for(int i=0;i<3;++i)if(defaults[i]!=0){backend.RemoveResource(0,defaults[i]);defaults[i]=0;}}
     private void DisposeGroups(){foreach(var key in groups.Keys.ToArray())Remove(key);ResidentBytes=0;}
     public void Dispose(){ClearResident();materials.Clear();}

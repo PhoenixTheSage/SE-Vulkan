@@ -32,8 +32,11 @@ public sealed class VulkanShaderCompiler : IDisposable
     private readonly string validator;
     private readonly int timeoutMilliseconds;
     private IncludeMirror batchMirror;
-    private string batchDirectory, batchContentDirectory, batchToolchain;
+    private string batchDirectory, batchContentDirectory, batchToolchain, batchFingerprint;
+    private readonly object batchStageLock = new object();
+    private bool batchStaged;
     private bool disposed;
+    [ThreadStatic] internal static Action StartupCacheMiss;
 
     // A bulk audit shares one immutable source snapshot. Ordinary Compile calls
     // continue to snapshot fresh content/tool hashes so hot reload stays correct.
@@ -47,7 +50,8 @@ public sealed class VulkanShaderCompiler : IDisposable
         try
         {
             string source = Directory.GetFiles(batch.batchContentDirectory, "*.hlsl", SearchOption.AllDirectories).OrderBy(p => p, StringComparer.Ordinal).First();
-            batch.batchMirror = new IncludeMirror(new VulkanShaderRequest { SourcePath = source, ContentDirectory = batch.batchContentDirectory }, batch.batchDirectory);
+            batch.batchMirror = new IncludeMirror(new VulkanShaderRequest { SourcePath = source, ContentDirectory = batch.batchContentDirectory }, batch.batchDirectory, stage: false);
+            batch.batchFingerprint = batch.batchMirror.Fingerprint();
             batch.batchToolchain = batch.ToolchainHash();
             return batch;
         }
@@ -101,7 +105,9 @@ public sealed class VulkanShaderCompiler : IDisposable
         return new VulkanShaderCompiler(Path.Combine(assets, "Tools", rid), cacheDirectory);
     }
 
-    public VulkanShaderResult Compile(VulkanShaderRequest request)
+    public VulkanShaderResult Compile(VulkanShaderRequest request) => Compile(request, cacheOnly: false);
+
+    internal VulkanShaderResult Compile(VulkanShaderRequest request, bool cacheOnly)
     {
         if (disposed) throw new ObjectDisposedException(nameof(VulkanShaderCompiler));
         if (request == null) throw new ArgumentNullException(nameof(request));
@@ -120,19 +126,31 @@ public sealed class VulkanShaderCompiler : IDisposable
         Directory.CreateDirectory(cacheDirectory);
         // Repeat requests (every launch's guest and tenant programs) resolve from the input index
         // without mirroring include trees or starting DXC.
-        string inputKey = batchMirror == null ? InputKey(request, profile, definitions) : null;
-        string indexPath = inputKey == null ? null : Path.Combine(cacheDirectory, "Index", inputKey);
-        VulkanShaderResult indexed = indexPath == null ? null : ReadIndexed(indexPath, request, profile);
-        if (indexed != null) return indexed;
+        if (batchMirror != null && (Path.GetFullPath(request.ContentDirectory) != batchContentDirectory || request.IncludeDirectories.Count != 0 || request.SourceGeneration != null))
+            throw new ArgumentException("Batch requests must use the snapshotted content directory without extra include roots.");
+        string toolchain = batchToolchain ?? ToolchainHash();
+        string indexPath = Path.Combine(cacheDirectory, "Index", InputKey(request, profile, definitions, toolchain));
+        VulkanShaderResult indexed = ReadIndexed(indexPath, request, profile, toolchain);
+        if (indexed != null || cacheOnly) return indexed;
+        StartupCacheMiss?.Invoke();
         string jobs = Path.Combine(cacheDirectory, "Jobs");
         Directory.CreateDirectory(jobs);
         string job = Path.Combine(jobs, Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(job);
         try
         {
-            if (batchMirror != null && (Path.GetFullPath(request.ContentDirectory) != batchContentDirectory || request.IncludeDirectories.Count != 0 || request.SourceGeneration!=null))
-                throw new ArgumentException("Batch requests must use the snapshotted content directory without extra include roots.");
             var mirror = batchMirror == null ? new IncludeMirror(request, job) : batchMirror.ForSource(request.SourcePath);
+            if (batchMirror != null)
+            {
+                lock (batchStageLock)
+                {
+                    if (!batchStaged)
+                    {
+                        batchMirror.Stage();
+                        batchStaged = true;
+                    }
+                }
+            }
             string workingDirectory = batchDirectory ?? job;
             var common = new List<string> { "-HV", "2016", "-flegacy-macro-expansion", "-flegacy-resource-reservation", "-Zpr", "-T", profile, "-E", request.EntryPoint };
             foreach (var define in definitions) { common.Add("-D"); common.Add(define.Key + "=" + (define.Value ?? "1")); }
@@ -167,7 +185,6 @@ public sealed class VulkanShaderCompiler : IDisposable
             preprocessed = Regex.Replace(preprocessed, @"\b(?:RW|Append|Consume)StructuredBuffer\s*<[^;]+?>\s+[A-Za-z_][A-Za-z0-9_]*\s*:\s*register\s*\(\s*u(\d+)\s*(?:,\s*space\s*\d+\s*)?\)", match =>
                 "[[vk::counter_binding(" + (4 * RegisterBandSize + uint.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture)).ToString(CultureInfo.InvariantCulture) + ")]] " + match.Value);
             File.WriteAllText(preprocessedPath, preprocessed, new UTF8Encoding(false));
-            string toolchain = batchToolchain ?? ToolchainHash();
             var keyContent = new StringBuilder(CompileContract).Append('\n').Append(ShaderMetadata.CurrentSchemaVersion).Append('\n')
                 .Append(request.NativeAbiVersion).Append('\n').Append(toolchain).Append('\n').Append(profile).Append('\n')
                 .Append(request.EntryPoint).Append('\n').Append(request.Debug).Append('\n').Append(preprocessed);
@@ -218,10 +235,10 @@ public sealed class VulkanShaderCompiler : IDisposable
             }
         }
         // Callers probe entry points (main, then __pixel_shader); remember a deterministic rejection for the same inputs.
-        catch (Exception error) when (indexPath != null && (error is InvalidOperationException || error is InvalidDataException) &&
+        catch (Exception error) when ((error is InvalidOperationException || error is InvalidDataException) &&
             !error.Message.Contains("timeout") && !error.Message.StartsWith("Could not start", StringComparison.Ordinal))
         {
-            WriteIndex(indexPath, FailurePrefix + error.Message);
+            WriteIndex(indexPath, (error is InvalidDataException ? InvalidDataPrefix : FailurePrefix) + error.Message);
             throw;
         }
         finally
@@ -256,20 +273,22 @@ public sealed class VulkanShaderCompiler : IDisposable
         }
     }
 
-    private VulkanShaderResult ReadIndexed(string indexPath, VulkanShaderRequest request, string profile)
+    private VulkanShaderResult ReadIndexed(string indexPath, VulkanShaderRequest request, string profile, string toolchain)
     {
         string key;
         try { key = File.Exists(indexPath) ? File.ReadAllText(indexPath) : null; }
         catch (Exception error) when (error is IOException || error is UnauthorizedAccessException) { return null; }
+        if (key != null && key.StartsWith(InvalidDataPrefix, StringComparison.Ordinal)) throw new InvalidDataException(key.Substring(InvalidDataPrefix.Length));
         if (key != null && key.StartsWith(FailurePrefix, StringComparison.Ordinal)) throw new InvalidOperationException(key.Substring(FailurePrefix.Length));
         key = key?.Trim();
         if (key == null || key.Length != 64 || key.Any(c => !Uri.IsHexDigit(c))) return null;
         string spirvPath = Path.Combine(cacheDirectory, key + ".spv"), metadataPath = Path.Combine(cacheDirectory, key + ".xml");
         lock (CacheLocks[(int)(Convert.ToUInt32(key.Substring(0, 8), 16) % (uint)CacheLocks.Length)])
-            return ReadCached(spirvPath, metadataPath, key, request, ToolchainHash(), profile, "", null);
+            return ReadCached(spirvPath, metadataPath, key, request, toolchain, profile, "", null);
     }
 
     private const string FailurePrefix = "failed:";
+    private const string InvalidDataPrefix = "invalid-data:";
     private static void WriteIndex(string indexPath, string entry)
     {
         if (indexPath == null) return;
@@ -284,9 +303,9 @@ public sealed class VulkanShaderCompiler : IDisposable
     // Callers regenerate identical include files every launch, so the input key hashes content; a file is
     // rehashed only when its size or write time changes.
     private static readonly Dictionary<string, KeyValuePair<string, string>> ContentHashes = new Dictionary<string, KeyValuePair<string, string>>(StringComparer.OrdinalIgnoreCase);
-    private static string ContentHash(string path)
+    private static string ContentHash(FileInfo file)
     {
-        var file = new FileInfo(path);
+        string path = file.FullName;
         string stamp = file.Length.ToString(CultureInfo.InvariantCulture) + "|" + file.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture);
         KeyValuePair<string, string> known;
         lock (ContentHashes) if (ContentHashes.TryGetValue(path, out known) && known.Key == stamp) return known.Value;
@@ -295,30 +314,40 @@ public sealed class VulkanShaderCompiler : IDisposable
         return hash;
     }
 
-    // Everything the full cache key is derived from: any include edit, added or removed include, or plugin/toolchain update misses.
-    private string InputKey(VulkanShaderRequest request, string profile, KeyValuePair<string, string>[] definitions)
+    // Version compiler behavior through CompileContract and the source transform
+    // contracts so unrelated plugin rebuilds can reuse authenticated artifacts.
+    private string InputKey(VulkanShaderRequest request, string profile, KeyValuePair<string, string>[] definitions, string toolchain)
     {
         string source = Path.GetFullPath(request.SourcePath ?? throw new ArgumentException("A shader source is required."));
         var text = new StringBuilder(CompileContract).Append('\n').Append(ShaderMetadata.CurrentSchemaVersion).Append('\n')
-            .Append(typeof(VulkanShaderCompiler).Assembly.ManifestModule.ModuleVersionId).Append('\n')
-            .Append(request.NativeAbiVersion).Append('\n').Append(ToolchainHash()).Append('\n').Append(profile).Append('\n')
+            .Append(request.NativeAbiVersion).Append('\n').Append(toolchain).Append('\n').Append(profile).Append('\n')
             .Append(request.EntryPoint).Append('\n').Append(request.Debug).Append('\n').Append(source).Append('\n')
             .Append(request.GpuOpaque).Append('|').Append(request.GpuOpaqueBaseModule).Append('\n')
             .Append(request.HbaoNegativeBorder).Append('|').Append(request.HbaoBaseModule).Append('\n')
             .Append(request.SourceGeneration?.Fingerprint).Append('\n');
+        if (request.GpuOpaque) text.Append(GpuOpaqueShaderAdapter.Contract).Append('\n');
+        if (request.HbaoNegativeBorder) text.Append(HbaoBorderShaderAdapter.Contract).Append('\n');
+        if (request.SourceGeneration != null) text.Append(ShaderSourceGeneration.Contract).Append('\n');
         foreach (var dependency in (request.GpuOpaqueBaseDependencies ?? new List<ShaderDependency>()).Concat(request.HbaoBaseDependencies ?? new List<ShaderDependency>()))
             text.Append(dependency.Path).Append('=').Append(dependency.Sha256).Append('\n');
         foreach (var define in definitions) text.Append(define.Key).Append('=').Append(define.Value ?? "1").Append('\n');
+        if (batchMirror != null)
+        {
+            text.Append("snapshot ").Append(batchFingerprint);
+            return Hash(Encoding.UTF8.GetBytes(text.ToString()));
+        }
         var roots = new List<string> { Path.GetFullPath(request.ContentDirectory ?? Path.GetDirectoryName(source)) };
         foreach (string include in request.IncludeDirectories ?? new List<string>()) roots.Add(Path.GetFullPath(include));
         foreach (string root in roots)
         {
             text.Append("root ").Append(root).Append('\n');
             if (!Directory.Exists(root)) continue;
-            foreach (string path in Directory.GetFiles(root, "*", SearchOption.AllDirectories).OrderBy(p => p, StringComparer.Ordinal))
+            var shaderFiles = new DirectoryInfo(root).EnumerateFiles("*", SearchOption.AllDirectories)
+                .Where(file => IsHlslFile(file.FullName) || file.FullName.Equals(source, StringComparison.OrdinalIgnoreCase))
+                .OrderBy(file => file.FullName, StringComparer.Ordinal);
+            foreach (var file in shaderFiles)
             {
-                if (!IsHlslFile(path) && !path.Equals(source, StringComparison.OrdinalIgnoreCase)) continue;
-                text.Append(path).Append('|').Append(ContentHash(path)).Append('\n');
+                text.Append(file.FullName).Append('|').Append(ContentHash(file)).Append('\n');
             }
         }
         return Hash(Encoding.UTF8.GetBytes(text.ToString()));
@@ -434,7 +463,7 @@ public sealed class VulkanShaderCompiler : IDisposable
         {
             public string Original;
             public string Staged;
-            public string Content;
+            public byte[] Bytes;
             public string Hash;
             public string StockHash;
             public string CompatibilityFixup;
@@ -456,7 +485,7 @@ public sealed class VulkanShaderCompiler : IDisposable
         }
         public IncludeMirror ForSource(string source) { return new IncludeMirror(this, source); }
 
-        public IncludeMirror(VulkanShaderRequest request, string job)
+        public IncludeMirror(VulkanShaderRequest request, string job, bool stage = true)
         {
             this.job = job;
             string source = Path.GetFullPath(request.SourcePath ?? throw new ArgumentException("A shader source is required."));
@@ -484,7 +513,8 @@ public sealed class VulkanShaderCompiler : IDisposable
                         continue;
                     }
                     byte[] bytes = File.ReadAllBytes(path);
-                    var copy = new FileCopy { Original = path, Staged = relativeRoot + "/" + path.Substring(root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Length + 1).Replace('\\', '/'), Content = Decode(bytes), Hash = Hash(bytes), StockHash=Hash(bytes) };
+                    string hash = Hash(bytes);
+                    var copy = new FileCopy { Original = path, Staged = relativeRoot + "/" + path.Substring(root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Length + 1).Replace('\\', '/'), Bytes = bytes, Hash = hash, StockHash = hash };
                     originals.Add(path, copy); staged.Add(copy.Staged, copy);
                 }
             }
@@ -502,18 +532,32 @@ public sealed class VulkanShaderCompiler : IDisposable
                     {
                         copy=new FileCopy{Original=path,Staged="root0/"+entry.Key};originals.Add(path,copy);staged.Add(copy.Staged,copy);
                     }
-                    copy.Content=Decode(entry.Value);copy.Hash=Hash(entry.Value);
+                    copy.Bytes=entry.Value;copy.Hash=Hash(entry.Value);
                 }
             }
             FileCopy main;
             if (!originals.TryGetValue(source, out main)) throw new FileNotFoundException("Shader source must be inside a supplied content/include directory: " + source + ".");
             Source = main.Staged;
+            if (stage) Stage();
+        }
+
+        public string Fingerprint()
+        {
+            var text = new StringBuilder();
+            foreach (FileCopy copy in originals.Values.OrderBy(copy => copy.Staged, StringComparer.Ordinal))
+                text.Append(copy.Staged).Append('|').Append(copy.StockHash).Append('\n');
+            return Hash(Encoding.UTF8.GetBytes(text.ToString()));
+        }
+
+        public void Stage()
+        {
             foreach (FileCopy copy in originals.Values)
             {
                 // NVIDIA's shipped HBAO header pastes punctuation around SLOT.
                 // FXC permits that extension; standard preprocessing requires
                 // only ordinary substitution inside register(SLOT).
-                string compatible = VanillaHlslCompatibility.Apply(copy.Hash, copy.Content, out copy.CompatibilityFixup);
+                // Cache hits need the authenticated bytes, but never stage text.
+                string compatible = VanillaHlslCompatibility.Apply(copy.Hash, Decode(copy.Bytes), out copy.CompatibilityFixup);
                 compatible = Regex.Replace(compatible, @"register\s*\(\s*##\s*([A-Za-z_][A-Za-z0-9_]*)\s*##\s*\)", "register($1)");
                 string text = Include.Replace(compatible, match =>
                 {

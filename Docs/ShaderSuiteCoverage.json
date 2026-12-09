@@ -1,6 +1,6 @@
 {
   "SchemaVersion": 1,
-  "GameAssemblySha256": "b4a6502f913b70e53c8f715bfc6dfebef2ae9e87be52a95c84eb7c5fedcdde3b",
+  "GameAssemblySha256": "3f8f29bc1e4f369bcd949adbdc6e54e1a4f86f53cdd83242326fc64e723b197c",
   "Target": "Vulkan 1.4 / SPIR-V 1.6",
   "TotalVariants": 20736,
   "Validated": 20736,
@@ -2317,7 +2317,7 @@
     "GeometryStage2": 528,
     "RuntimeMergeInstancing": 96
   },
-  "CatalogSha256": "c475072906c37b1dc3833e0a465e825d35cb867dc3eb650d296b6e3255f5e33d",
+  "CatalogSha256": "bb9dc261d26aeae0878802314e2f39a63badf66010ba21a893071f54d24d0daa",
   "FinishedUtc": "2026-10-04T21:38:53.5517568Z",
   "IntegrationMeaning": "Authenticated IDs selected by production source; runtime observation and per-variant visual verification remain separate.",
   "IntegratedVariantIds": [

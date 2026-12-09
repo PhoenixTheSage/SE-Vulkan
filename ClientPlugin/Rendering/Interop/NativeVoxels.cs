@@ -2,6 +2,7 @@ using System;
 using System.Runtime.InteropServices;
 using ClientPlugin.Rendering.Shaders;
 using VRage;
+using VRageRender;
 
 namespace ClientPlugin.Rendering.Interop;
 public sealed partial class NativeBackend
@@ -9,17 +10,35 @@ public sealed partial class NativeBackend
     private VoxelFunctions voxelApi;
     private VoxelFunctions VoxelApi=>voxelApi??(voxelApi=new VoxelFunctions(GetSymbol));
     public ShaderMetadata VoxelMaterialLayout { get; private set; }
+    private readonly (uint Id,byte[] Vertex,byte[] Pixel)[][] voxelQualityModules=new (uint,byte[],byte[])[3][];
+    private int voxelQuality=2;
     public NativeVoxelStats GetVoxelStats(){var result=new NativeVoxelStats{Size=48,AbiVersion=AbiVersion};Check(VoxelApi.Stats(context,ref result),context);return result;}
     public void ConfigureVoxels(VulkanShaderLibrary library)
     {
-        foreach(var spec in VoxelShaderVariants.Materials)
+        var high=VoxelShaderVariants.Materials;
+        voxelQualityModules[2]=new (uint,byte[],byte[])[high.Length];
+        for(int i=0;i<high.Length;++i)
         {
+            var spec=high[i];
             var vs=library.Load(spec.Vertex);var ps=library.Load(spec.Pixel);
             byte[] vertex=SpirvRuntimeModule.FromArtifact(vs),pixel=SpirvRuntimeModule.FromArtifact(ps);
             Check(WorldApi.InitPipeline(context,spec.Id,vertex,(ulong)vertex.Length,pixel,(ulong)pixel.Length),context);
             WorldLayouts[spec.Id]=vs.Layout;if(spec.Id==20)VoxelMaterialLayout=ps.Layout;
+            voxelQualityModules[2][i]=(spec.Id,vertex,pixel);
         }
+        for(int i=0;i<2;++i)
+            voxelQualityModules[i]=Array.ConvertAll(VoxelShaderVariants.Quality[i],spec=>(spec.Id,
+                SpirvRuntimeModule.FromArtifact(library.Load(spec.Vertex)),SpirvRuntimeModule.FromArtifact(library.Load(spec.Pixel))));
+        voxelQuality=2;
         _=VoxelApi;
+    }
+    public void SetVoxelShaderQuality(MyRenderQualityEnum quality)
+    {
+        int tier=quality==MyRenderQualityEnum.LOW?0:quality==MyRenderQualityEnum.NORMAL?1:2;
+        if(tier==voxelQuality)return;
+        foreach(var stage in voxelQualityModules[tier])
+            Check(WorldApi.InitPipeline(context,stage.Id,stage.Vertex,(ulong)stage.Vertex.Length,stage.Pixel,(ulong)stage.Pixel.Length),context);
+        voxelQuality=tier;
     }
     public void UploadVoxelMesh(ulong id,MyVertexFormatVoxelSingleData[] vertices,uint[] indices)
     {Check(VoxelApi.Mesh(context,id,vertices,(uint)vertices.Length,indices,(uint)indices.Length),context);}

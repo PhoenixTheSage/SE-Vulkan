@@ -24,7 +24,7 @@ void init_voxel_copy(){
     auto pixel=world_file_shader("voxel_copy_ps");try{for(uint32_t i=0;i<2;++i){VkFormat format=i?VK_FORMAT_R8G8B8A8_SRGB:VK_FORMAT_R8G8B8A8_UNORM;world.copy_pipelines[i]=world_graphics(world.fullscreen,"__vertex_shader",pixel,"main",world.copy_pipeline_layout,{{0,24,VK_VERTEX_INPUT_RATE_VERTEX}},world.fullscreen_attributes,&format,1,false);}vkDestroyShaderModule(device,pixel,nullptr);}catch(...){vkDestroyShaderModule(device,pixel,nullptr);throw;}
 }
 void build_voxel_array(uint64_t id,uint32_t size,bool srgb,const uint64_t* sources,uint32_t layers){
-    if(recording||!id||!sources||!layers||layers>256||size<1||size>1024||!world.fullscreen)throw std::runtime_error("invalid normalized voxel array");for(uint32_t i=0;i<layers;++i)if(!textures.count(sources[i]))throw std::runtime_error("missing voxel normalization source");
+    if(recording||!id||!sources||!layers||layers>256||size<1||size>2048||!world.fullscreen)throw std::runtime_error("invalid normalized voxel array");for(uint32_t i=0;i<layers;++i)if(!textures.count(sources[i]))throw std::runtime_error("missing voxel normalization source");
     init_voxel_copy();uint32_t mips=1;for(uint32_t n=size;n>1;n>>=1)++mips;
     Image image{};AtlasTransient transient{};
     try{

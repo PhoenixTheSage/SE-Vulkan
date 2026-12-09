@@ -24,6 +24,20 @@ Phase #5 adds stock near/far GGX probes and BRDF reflections, atmosphere probe c
 4. Use a separate Vulkan-compatible Pulsar profile. DX11-only graphics plugins still keep the launch on DX11. Plugins that publish the dual-renderer handshake can stay enabled; their DX11 device path stays closed while Vulkan is the renderer. Enable Vulkan, then select **Display → Renderer → Vulkan**, accept the settings and restart. DX11 is the default. Missing/unsupported assets, hooks, API/features or incompatible enabled plugins retain DX11 with a report.
 5. Open the plugin config **Show Status** or **Write report to log**. A single unclean Vulkan exit keeps Vulkan. Crashes are attributed from the stack: only faults in this plugin (including its native/driver calls) or crashes before the first healthy frame count against Vulkan; game crashes never do. After the second counted exit in a row the main menu asks what to do; DX11 is used for that launch only when a counted exit was the renderer's. A graphics driver, plugin or enabled-plugin change releases the fallback automatically, and selecting Vulkan in Display (or **Retry Vulkan next launch**) retries immediately. Validation is a next-restart option and availability is reported explicitly.
 
+**Smooth Frames.** Open **Vulkan → Smooth Frames** from the plugin settings or
+Anomaly's Vulkan status page. The live render cap defaults to the maximum refresh
+reported for the game's monitor. The menu offers refresh steps up to that maximum,
+the exact reported maximum rounded to whole Hz, and **Uncapped**. VSync and the
+presentation path still govern display synchronization. Settings save to
+`Storage/Vulkan.cfg`.
+
+**Interpolate motion** is enabled by default. Vulkan samples camera and rigid
+object transforms between committed simulation updates, which adds up to one
+simulation tick of visual delay. Physics and multiplayer timing retain their
+stock cadence. Bone animation, standalone particles, billboards and HUD
+markers continue to use their existing update paths. On DX11 the standalone
+Smooth Frames plugin provides its existing controls and smoothing.
+
 Renderer selection lives in `Storage/Vulkan.cfg` below the game's resolved user-data folder. The vanilla renderer key remains valid for plugin-disabled launches. Display Cancel and resolution rejection/timeouts discard the screen draft. Changing the backend never closes an active world.
 
 **Advanced rendering.** The Vulkan config's **Advanced** button and Anomaly's

@@ -23,4 +23,15 @@ string module=Path.Combine(addon,adjusted.Layout.SpirvSha256+".spv");byte[] byte
 string manifest=Path.Combine(addon,"manifest.xml");var doc=XDocument.Load(manifest);doc.Root.SetAttributeValue("DerivedSource",new string('0',64));doc.Save(manifest);
 var coverage=XDocument.Load(Path.Combine(scratch,"coverage.xml"));coverage.Root.SetAttributeValue("ObjectTintSha256",Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(manifest))));coverage.Save(Path.Combine(scratch,"coverage.xml"));
 Reject(()=>copy.LoadObjectTintPixel(2,original),"different transformation source rejected even with matching manifest hash");
+var startup = new VulkanShaderLibrary(args[0], args[1], args[2], null, captureStartupArtifacts: true);
+var stage = ProbeShaderVariants.Extra.First();
+var initial = startup.LoadExtra(stage.Id, stage.Material, "Pixel", stage.Defines);
+byte[] expectedBytes = SpirvRuntimeModule.FromArtifact(lib.LoadExtra(stage.Id, stage.Material, "Pixel", stage.Defines));
+byte[] startupBytes = SpirvRuntimeModule.FromArtifact(initial);
+Check(startupBytes.SequenceEqual(expectedBytes), "startup snapshot supplies the exact driver-facing shader");
+startupBytes[0] ^= 1;
+Check(SpirvRuntimeModule.FromArtifact(initial).SequenceEqual(expectedBytes), "callers cannot modify the prepared startup module");
+Check(ReferenceEquals(initial, startup.LoadExtra(stage.Id, stage.Material, "Pixel", stage.Defines)), "pipeline setup reuses the preflight artifact");
+startup.ReleaseStartupArtifacts();
+Check(initial.StartupModule == null && !ReferenceEquals(initial, startup.LoadExtra(stage.Id, stage.Material, "Pixel", stage.Defines)), "runtime loading releases the startup snapshot and reads the artifact afresh");
 Console.WriteLine(checks+" tint shader integrity checks passed; scratch retained under "+scratch);

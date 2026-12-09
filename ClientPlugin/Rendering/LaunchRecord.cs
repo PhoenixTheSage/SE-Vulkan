@@ -18,6 +18,8 @@ internal sealed class LaunchRecord
     public byte[] WorldFrame;public float[] Projection,Inverse;
     public MatrixD ViewProjection;public Vector3D Camera;public MyEnvironmentLightData Light;
     public bool HqTarget;
+    public MyTextureQuality TextureQuality;
+    public MyRenderQualityEnum AtmosphereShaderQuality,VoxelShaderQuality,ShadowGPUQuality;
     public NativeSpriteBlit[] Sprites=System.Array.Empty<NativeSpriteBlit>();public int SpriteCount;
     public readonly VulkanDebugLines.LineBatch Lines=new();
     public ulong CriticalTicket;

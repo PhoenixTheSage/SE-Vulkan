@@ -14,12 +14,28 @@ public static class SpirvRuntimeModule
 {
     public static byte[] FromArtifact(VulkanShaderArtifact artifact)
     {
+        if (artifact.StartupModule is StartupShaderModule snapshot)
+            return (byte[])PrepareSnapshot(snapshot).Clone();
         byte[] bytes = File.ReadAllBytes(artifact.SpirvPath);
         using (var sha = SHA256.Create())
             if (BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant() != artifact.Layout.SpirvSha256)
                 throw new InvalidDataException("Shader artifact changed before native pipeline creation.");
         // Authenticate the catalog first; adapt only the executable copy.
         return Dx11CubeLodAdapter.Apply(Prepare(bytes));
+    }
+
+    internal static void ValidateArtifact(VulkanShaderArtifact artifact)
+    {
+        if (artifact.StartupModule is StartupShaderModule snapshot)
+            PrepareSnapshot(snapshot);
+        else
+            FromArtifact(artifact);
+    }
+
+    private static byte[] PrepareSnapshot(StartupShaderModule snapshot)
+    {
+        lock (snapshot)
+            return snapshot.Prepared ??= Dx11CubeLodAdapter.Apply(Prepare(snapshot.Bytes));
     }
     // D3D register namespaces are stage-local. Particle VS t0/t1 alias PS depth/atlas.
     // Move every VS descriptor into a disjoint range on an authenticated executable copy.

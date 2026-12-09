@@ -28,7 +28,7 @@ public sealed class MyVulkanRender : IMyRender
 {
     // Environment-backed scheduling fields must be read after startup settings.
     static MyVulkanRender() { }
-    private sealed class Generated { public int Width, Height; public byte[] Pixels; public ulong Handle; public bool MipMaps; }
+    private sealed class Generated { public int Width, Height; public byte[] Pixels; public ulong Handle; public bool MipMaps, Mask; }
     private sealed class Capture { public string Path; public bool Notify, IgnoreSprites; public Vector2 Scale; }
     private readonly MyNullRenderProfiler profiler = new();
     private readonly VulkanRenderStats renderStats = new();
@@ -53,6 +53,15 @@ public sealed class MyVulkanRender : IMyRender
     private readonly VulkanResolution resolution=new();
     private NativeSpriteBlit[] mainSprites=Array.Empty<NativeSpriteBlit>();
     private MyRenderSettings renderConfiguration=MyRenderSettings.Default;
+    private readonly VulkanFrameRate frameRate = new();
+    private RenderPoseHistory cameraHistory;
+    private bool interpolate, cameraBlended;
+    private long interpolatedCameraFrames;
+    private MatrixD latestCameraView;
+    private Vector3D latestCameraPosition;
+    private double messageTime, lastUpdateTime, updateArrival;
+    private Matrix cameraCullProjection, cameraFarProjection;
+    internal int MaximumRefreshHz => host?.MaximumRefreshHz ?? 60;
     private MatrixD cameraWorld=MatrixD.Identity;
     private BoundingFrustumD voxelFrustum,voxelDrawFrustum;
     private float voxelFar=20000;
@@ -109,6 +118,8 @@ public sealed class MyVulkanRender : IMyRender
         _ => 1
     };
 
+    private VulkanShaderLibrary startupShaders;
+
     private MyVulkanRender(NativeProbe probe, RenderSessionLog log)
     { this.probe = probe; sessionLog = log; dispatchMessage = RendererCpuProfiler.Enabled ? ProcessProfiled : Process; returnPreFrame = SharedData.ReturnPreFrame; Active = this; }
     public static bool TryCreate(MyRenderSettings renderSettings, out IMyRender renderer, out string reason)
@@ -118,18 +129,22 @@ public sealed class MyVulkanRender : IMyRender
         if (session.OpenError != null) VulkanDiagnostics.Failure("Vulkan render log was not created: " + session.OpenError);
         try
         {
+            var startup = System.Diagnostics.Stopwatch.StartNew();
             if(Sandbox.Game.MyPerGameSettings.DefaultRenderDeviceSettings?.UseStereoRendering==true)throw new PlatformNotSupportedException("This profile requests stereo rendering; native Vulkan VR submission is unavailable. Use the DX11 profile for stereo.");
             VulkanDiagnostics.Set("Stereo",SubsystemState.Unavailable,"The SE1 desktop profile is mono. Stereo requires native VR host submission and per-eye acceptance.");
             var probe = NativeBackend.Probe(); VulkanDiagnostics.Probe(probe);
+            session.Write($"Vulkan startup: native probe completed at {startup.ElapsedMilliseconds} ms");
             if (probe.LoaderApi < 0x00404000 || probe.DeviceApi < 0x00404000 || probe.CompatibleDeviceCount == 0)
                 throw new PlatformNotSupportedException("Vulkan 1.4 loader/device and required features unavailable: " + probe.Detail);
             foreach (string file in new[] { "mesh_vs.spv", "mesh_ps.spv", "sprite_vs.spv", "sprite_ps.spv", "shadow_vs.spv", "shadow_ps.spv", "world_compose_ps.spv", "world_shadow_ps.spv", "voxel_copy_ps.spv", "flare_occlusion_cs.spv" })
                 if (!File.Exists(Path.Combine(NativeBackend.AssetsRoot, "Shaders", "Compiled", file))) throw new FileNotFoundException("Required Vulkan shader asset missing.", file);
             if(!File.Exists(Path.Combine(NativeBackend.AssetsRoot,"Shaders","Vanilla","Extra","manifest.xml")))throw new FileNotFoundException("Stock world supplemental shaders are missing; rebuild the packaged shader suite.");
             ParticleCpuContract.Check(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(MyFileSystem.ContentPath)),"Bin64","VRage.Render11.dll"));ParticleCpuContract.CheckRuntime();
-            ShaderSuiteStatus.Preflight(MyFileSystem.ContentPath);
+            session.Write($"Vulkan startup: asset and particle contracts checked at {startup.ElapsedMilliseconds} ms");
+            var startupShaders = ShaderSuiteStatus.Preflight(MyFileSystem.ContentPath, MyFileSystem.UserDataPath, session.Write);
+            session.Write($"Vulkan startup: preflight completed at {startup.ElapsedMilliseconds} ms");
             session.RenderSettings(renderSettings);
-            renderer = new MyVulkanRender(probe, session){renderConfiguration=renderSettings};
+            renderer = new MyVulkanRender(probe, session){renderConfiguration=renderSettings, startupShaders=startupShaders};
             reason = "Vulkan 1.4 preflight passed.";
             VulkanDiagnostics.Set("Shaders", SubsystemState.Ready, "Installed stock shader catalog authenticated; runtime pass readiness is tracked separately.");
             return true;
@@ -147,6 +162,7 @@ public sealed class MyVulkanRender : IMyRender
     {
         try
         {
+            var startup = System.Diagnostics.Stopwatch.StartNew();
             sessionLog?.Write("CreateDeviceInternal");
             settings = settingsToTry.GetValueOrDefault();
             if(settings.UseStereoRendering)throw new NotSupportedException("Native Vulkan stereo presentation is unavailable; restart with DX11.");
@@ -165,11 +181,15 @@ public sealed class MyVulkanRender : IMyRender
             backend = new NativeBackend(host);
             backend.Create((uint)output.Width, (uint)output.Height, settings.VSync,
                 BackendRuntime.Configuration.EnableValidation, Path.Combine(MyFileSystem.UserDataPath, "Storage", "Vulkan", "PipelineCache"), 0, AnisotropySamples(renderConfiguration.User.AnisotropicFiltering));
+            sessionLog?.Write($"Vulkan device startup: native device ready at {startup.ElapsedMilliseconds} ms");
             if (settings.WindowMode == MyWindowModeEnum.Fullscreen) EngageExclusiveFullscreen(settings, (uint)output.Width, (uint)output.Height, settings.VSync);
             else backend.ResizeOutput((uint)output.Width, (uint)output.Height, (uint)settings.BackBufferWidth, (uint)settings.BackBufferHeight, settings.VSync);
-            ShaderSuiteStatus.Initialize(MyFileSystem.ContentPath, backend);
+            var shaders = startupShaders ?? ShaderSuiteStatus.Preflight(MyFileSystem.ContentPath, MyFileSystem.UserDataPath);
+            startupShaders = null;
+            ShaderSuiteStatus.Initialize(MyFileSystem.ContentPath, backend, shaders, sessionLog == null ? null : sessionLog.Write);
+            sessionLog?.Write($"Vulkan device startup: stock pipelines ready at {startup.ElapsedMilliseconds} ms");
             if(!backend.WorldReady)throw new InvalidOperationException("Stock world pipeline initialization failed: "+(ShaderSuiteStatus.LastFailure??"the matching shader catalog was unavailable"));
-            scene = new VulkanScene(backend);scene.InitializeStockOldIdentities(renderConfiguration.UseGeometryArrayTextures);particles=new VulkanParticles(backend,scene,SharedData);decals=new VulkanDecals(backend,scene);scene.HasEntityDecals=decals.HasEntityDecals; voxels=new VulkanVoxels(backend,scene.TextureCache); environment=new VulkanEnvironment(backend,scene); sprites = new VulkanSprites(scene.TextureCache);
+            scene = new VulkanScene(backend);scene.InitializeStockOldIdentities(renderConfiguration.UseGeometryArrayTextures);particles=new VulkanParticles(backend,scene,SharedData);decals=new VulkanDecals(backend,scene);scene.HasEntityDecals=decals.HasEntityDecals; voxels=new VulkanVoxels(backend,scene.TextureCache,JoinLaunch); environment=new VulkanEnvironment(backend,scene); sprites = new VulkanSprites(scene.TextureCache);
             scene.CascadeMaskFor=shadows.CascadeMask;voxels.CascadeMaskFor=shadows.CascadeMask;
             scene.ShadowSystem=shadows;
             scene.ContentFailed += (path, error) => VulkanDiagnostics.Failure("Content " + path + ": " + error.Message);
@@ -223,6 +243,8 @@ public sealed class MyVulkanRender : IMyRender
     public void DisposeDevice()
     {
         if (disposed) return; disposed = true;
+        startupShaders = null;
+        frameRate.Restore();
         try { try { buildThread?.Dispose(); buildThread = null; launchThread?.Dispose(); launchThread = null; host?.RestoreDisplayMode(); media?.Dispose(); particles?.Dispose();environment?.Dispose(); voxels?.Dispose(); scene?.Dispose(); } finally { backend?.Dispose(); } }
         catch (Exception error) { BackendRuntime.FailStartup("Vulkan shutdown failed: " + error.Message); throw; }
         finally { try { sessionLog?.Close(); } catch { } BackendRuntime.EndSession(); if (Active == this) Active = null; }
@@ -418,10 +440,33 @@ public sealed class MyVulkanRender : IMyRender
     // Apply: everything that consumes the game's update frame. Returns the frame for Build, or null when nothing is drawn.
     FramePacket ApplyFrame(bool draw, ReflexFrameHooks.FrameScope reflexFrame)
     {
+        host.UpdateMonitor();
+        frameRate.Apply(Config.Current.RenderFrameRate, MaximumRefreshHz);
+        bool smooth = Config.Current.InterpolateMotion && !Sandbox.MySandboxGame.IsPaused;
+        if (interpolate != smooth)
+        {
+            cameraHistory = default;
+            scene.ResetMotion();
+        }
+        interpolate = smooth;
         sprites.BeginFrame(); sprites.DrawTimeSeconds = CurrentDrawTime.Seconds; drawScene = false;
         scene.TextureCache.BindOwnerThread(); scene.TextureCache.DrainPendingLoads(); media?.Poll();
         environment.ApplyTime=CurrentDrawTime.Seconds; environment.ApplyGameplayFrame=gameplayFrame;
         using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.Messages))ProcessMessages(draw);
+        double elapsed = CurrentDrawTime.Seconds - updateArrival;
+        scene.SampleMotion(interpolate && draw && drawScene, lastUpdateTime, elapsed);
+        if (haveCamera)
+        {
+            var pose = cameraHistory.Sample(interpolate && draw && drawScene ? lastUpdateTime : 0, elapsed, out bool blended);
+            if (blended || cameraBlended)
+            {
+                SetCameraView(blended ? MatrixD.Invert(pose) : latestCameraView,
+                    blended ? pose.Translation : latestCameraPosition);
+                scene.SetCameraFrustums(camera, voxelFrustum, voxelDrawFrustum);
+            }
+            cameraBlended = blended;
+            if (blended) interpolatedCameraFrames++;
+        }
         FrameProfiler.Lap(FrameProfiler.Section.Messages);
         // Loading transitions may normalize the not-yet-populated sun vector.
         // Keep GPU constants finite until the next environment update arrives.
@@ -430,7 +475,7 @@ public sealed class MyVulkanRender : IMyRender
         // The loading screen stays at 100% until each clipmap raises Loaded. That counter only advances inside
         // Clipmap.Update, and stock runs it even while DrawScene is deferred: with no frame to build, the clipmap
         // update runs here; otherwise it runs at the start of Build (voxels are Build state).
-        if (!draw || !host.CanPresent) { JoinBuild(); if(FrameSplit)voxels.LatchMessages(); UpdateVoxels(haveCamera,cameraWorld,voxelFrustum,voxelFar,cameraSmooth); return null; }
+        if (!draw || !host.CanPresent) { JoinBuild(); if(FrameSplit)voxels.LatchMessages(); UpdateVoxels(haveCamera,cameraWorld,voxelFrustum,voxelFar,cameraSmooth,renderConfiguration.User.VoxelTextureQuality); return null; }
         using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.Particles)){
         if (drawScene)
         {
@@ -448,15 +493,17 @@ public sealed class MyVulkanRender : IMyRender
         reflexFrame?.Validate();
         var frame=new FramePacket{ReflexOutput=backend.CurrentReflexOutput,DrawScene=drawScene,ApplyBuildOrder=applyBuildOrder,Camera=camera,CameraView=cameraView,CameraProjection=cameraProjection,ViewProjection=viewProjection,VoxelDrawFrustum=voxelDrawFrustum,
             Light=light,TextureMultipliers=textureMultipliers,RenderConfiguration=renderConfiguration,DeviceSettings=settings,BackBuffer=BackBufferResolution,
+            PostProcessingEnabled=Sandbox.Engine.Platform.VideoMode.MyVideoSettingsManager.CurrentGraphicsSettings.PostProcessingEnabled,
             GameplayFrame=gameplayFrame,DrawTime=CurrentDrawTime,AnimationDelta=animationDelta,ProbeAmbient=probeAmbient,HaveCamera=haveCamera,CameraSmooth=cameraSmooth,CameraWorld=cameraWorld,VoxelFrustum=voxelFrustum,VoxelFar=voxelFar,ResetParticleCamera=particleCameraReset};
         particleCameraReset=false;
         // The stats overlay joins this frame's sprite batch (it reads the profiler and game stats only).
         renderStats.Draw(sprites, BackBufferResolution.X);
         return frame;
     }
-    void UpdateVoxels(bool haveCamera,MatrixD cameraWorld,BoundingFrustumD voxelFrustum,float voxelFar,bool cameraSmooth)
+    void UpdateVoxels(bool haveCamera,MatrixD cameraWorld,BoundingFrustumD voxelFrustum,float voxelFar,bool cameraSmooth,MyTextureQuality textureQuality)
     {
         voxels.BindOwnerThread();
+        voxels.Materials.SetQuality(textureQuality);
         using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.Clipmaps)){voxels.FlushMessages();if(haveCamera)voxels.Update(cameraWorld,voxelFrustum,voxelFar,cameraSmooth);}
         FrameProfiler.Lap(FrameProfiler.Section.Clipmaps);
     }
@@ -500,7 +547,7 @@ public sealed class MyVulkanRender : IMyRender
             using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.PrologueCollection))backend.BeginPacketCollection();
             using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.PrologueSubmit)){particles.SubmitQueued();decals.SubmitPackets();}
             }
-            UpdateVoxels(frame.HaveCamera,frame.CameraWorld,frame.VoxelFrustum,frame.VoxelFar,frame.CameraSmooth);
+            UpdateVoxels(frame.HaveCamera,frame.CameraWorld,frame.VoxelFrustum,frame.VoxelFar,frame.CameraSmooth,renderConfiguration.User.VoxelTextureQuality);
             // The occlusion revision follows this frame's voxel changes (the update above).
             if(drawScene)scene.Next.ExternalDepthRevision=scene.ExternalDepthRevision=voxels.MeshUpdates+voxels.LodChanges;
             var worldResolution=resolution.Update(backend,frame.DeviceSettings,renderConfiguration,drawScene,animationDelta*1000);
@@ -547,7 +594,7 @@ public sealed class MyVulkanRender : IMyRender
                 using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.LightingSetup)){
                 environment.Time=drawTime.Seconds; environment.GameplayFrame=frame.GameplayFrame; using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.EnvironmentDraw))environment.Draw(camera,cameraView*projection,light.SunLightDirection);
                 using(StageAGuests(RendererCpuProfiler.Phase.GuestPreparationGate))using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.GuestPreparation))BackendRuntime.RaisePreparation();
-                using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.PostprocessConfigure))postprocess.Configure(backend,worldResolution.X,worldResolution.Y,renderConfiguration.User.AntialiasingMode==MyAntialiasingMode.FXAA,string.IsNullOrEmpty(postprocess.Settings.DirtTexture)?0:scene.TextureCache.GetTexture(postprocess.Settings.DirtTexture,false),cameraView,projection,renderConfiguration.User.AmbientOcclusionEnabled);
+                using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.PostprocessConfigure))postprocess.Configure(backend,worldResolution.X,worldResolution.Y,renderConfiguration.User.AntialiasingMode==MyAntialiasingMode.FXAA,string.IsNullOrEmpty(postprocess.Settings.DirtTexture)?0:scene.TextureCache.GetTexture(postprocess.Settings.DirtTexture,false),cameraView,projection,renderConfiguration.User.AmbientOcclusionEnabled,frame.PostProcessingEnabled);
                 using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.ProbesConfigure))probes.Configure(backend,camera,light,postprocess.Settings,scene.BackgroundOrientation,scene.TextureCache.GetTexture("Textures/Miscellaneous/ambient_brdf.dds",false),animationDelta,(float)drawTime.Seconds,()=>frame.ApplyBuildOrder?frame.ProbeAmbient:scene.GatherProbeAmbient(light.AmbientLightsGatherRadius,probes.Settings),renderSettings:renderConfiguration);
                 frameLight.AmbientForwardPass+=probes.LastAmbient;
                 FrameProfiler.Lap(FrameProfiler.Section.Setup);
@@ -568,6 +615,10 @@ public sealed class MyVulkanRender : IMyRender
             JoinEffects();
             MatrixD reversedFrame=viewProjection;reversedFrame.M13=reversedFrame.M14-reversedFrame.M13;reversedFrame.M23=reversedFrame.M24-reversedFrame.M23;reversedFrame.M33=reversedFrame.M34-reversedFrame.M33;reversedFrame.M43=reversedFrame.M44-reversedFrame.M43;
             launch.ViewProjection=reversedFrame;launch.Camera=camera;launch.Light=light;launch.HqTarget=renderConfiguration.User.HqTarget;
+            launch.TextureQuality=renderConfiguration.User.TextureQuality;
+            launch.AtmosphereShaderQuality=renderConfiguration.User.AtmosphereShaderQuality;
+            launch.VoxelShaderQuality=renderConfiguration.User.VoxelShaderQuality;
+            launch.ShadowGPUQuality=renderConfiguration.User.ShadowGPUQuality;
             launch.SpriteCount=sprites.MainPacketsInto(ref launch.Sprites,backBuffer.X,backBuffer.Y);
             debugLines.Prepare(camera,launch.Lines);
             launch.ShadowUpdateMask=shadows.UpdateMask;launch.Emission=backend.CurrentEmission;backend.SealFrameEmission();
@@ -615,6 +666,17 @@ public sealed class MyVulkanRender : IMyRender
             if(BuildStages){using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.EndUploads))backend.EndUploads();uploadsOpen=false;}
             else EndOpenUploads();}
         backend.SetHdrQuality(launch.HqTarget);
+        if(launch.WorldQueued)
+        {
+            backend.SetAtmosphereQuality(launch.AtmosphereShaderQuality);
+            backend.SetVoxelShaderQuality(launch.VoxelShaderQuality);
+            backend.SetShadowFilterQuality(launch.ShadowGPUQuality);
+        }
+        if(launch.WorldQueued&&launch.TextureQuality!=appliedModelTextureQuality)
+        {
+            backend.SetModelTextureQuality(launch.TextureQuality);
+            appliedModelTextureQuality=launch.TextureQuality;
+        }
         FrameProfiler.Lap(FrameProfiler.Section.Queue);
         var light=launch.Light;
         GuestBridge.SetFrameInputs(launch.Camera, light.SunColorRaw, light.SunLightDirection, light.SunDiffuseFactor, light.AmbientDiffuseFactor);
@@ -633,6 +695,7 @@ public sealed class MyVulkanRender : IMyRender
     // world-queue clear). Stage A seals them at its end; they replay where stage B starts (QueueWorld), and a stage A
     // that leaves early replays them itself.
     bool capturing;
+    MyTextureQuality appliedModelTextureQuality=MyTextureQuality.HIGH;
     void SealCapture(){if(!capturing)return;capturing=false;backend.SetBuildCapture(false);backend.SealBuildCapture();}
     // The probe plan inputs of the frame being built (the plan provider is created once and reads these).
     Vector3D buildCamera;MyEnvironmentLightData buildLight;MyTimeSpan buildDrawTime;float lastViewClip;
@@ -657,7 +720,9 @@ public sealed class MyVulkanRender : IMyRender
         FrameProfiler.Lap(FrameProfiler.Section.Host);
         long nativeStart = System.Diagnostics.Stopwatch.GetTimestamp();
         GuestBridge.Bind(backend, scene);
-        using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.GuestFrame))BackendRuntime.RaiseFrame();
+        using (RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.GuestFrame))
+        using (startupEvidence ? null : new ShaderStartupProgress("Guest effects"))
+            BackendRuntime.RaiseFrame();
         if(renderThread&&backend.PipelinedRecordingEnabled)SampleDiagnostics();
         using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.NativeRecord)){if(backend.PipelinedRecordingEnabled)backend.EndFrameAsync();else backend.EndFrame();} frameOpen = false;ReleaseGuestFrames();backend.SetCensusPhase(0);
         shadows.CommitLaunchedFrame(launchedShadowMask);
@@ -688,6 +753,9 @@ public sealed class MyVulkanRender : IMyRender
                 var post=backend.GetPostprocessStats();VulkanDiagnostics.Set("Stock postprocessing",post.Frames>0?SubsystemState.Active:SubsystemState.Ready,"Frames="+post.Frames+"; exposure="+post.ExposurePasses+"; histogram="+post.HistogramDispatches+"; bloom="+post.BloomPasses+"; tone="+post.ToneDispatches+"; FXAA="+post.FxaaPasses+"; SSAO="+post.SsaoPasses+"; chromatic/vignette="+post.ChromaticDispatches+"; HBAO="+post.HbaoPasses+"; stock CSM="+post.ShadowDispatches+".",stats.SubmittedFrames);
             }
             VulkanDiagnostics.Set("Presentation", SubsystemState.Active, "Native frame submissions/presentation observed.", stats.SubmittedFrames);
+            VulkanDiagnostics.Set("Motion interpolation", interpolate && (interpolatedCameraFrames != 0 || scene.InterpolatedActorPoses != 0)
+                ? SubsystemState.Active : SubsystemState.Ready,
+                "Interpolated camera frames=" + interpolatedCameraFrames + "; rigid actor poses=" + scene.InterpolatedActorPoses + ".", stats.SubmittedFrames);
             bool meshEvidence = stats.MeshDraws > observedMeshDraws;
             if (stats.SpriteDraws > observedSpriteDraws) VulkanDiagnostics.Set("Sprites and clipping", SubsystemState.Active, "Sprite draw commands submitted; visual clipping acceptance pending.", stats.SubmittedFrames);
             if (sprites.FontCount > 0 && stats.SpriteDraws > observedSpriteDraws) VulkanDiagnostics.Set("Fonts", SubsystemState.Active, "Game glyph/kerning data loaded; HUD acceptance pending.", stats.SubmittedFrames);
@@ -724,7 +792,7 @@ public sealed class MyVulkanRender : IMyRender
             VulkanDiagnostics.Set("Planets and atmosphere",voxels.PlanetCount>0 && voxelStats.Frames>0 && environmentStats.AtmosphereDraws>0?SubsystemState.Active:SubsystemState.Ready,"Planet clipmaps="+voxels.PlanetCount+"; stock spherization, infinite reverse depth, far-frustum culling and main-view scattering. Atmosphere probe capture and stock exposure are integrated; cross-backend image parity remains under review.",stats.SubmittedFrames);
             VulkanDiagnostics.Set("Clouds, fog, foliage and weather",environmentStats.CloudDraws>0 && environmentStats.FoliageDraws>0?SubsystemState.Active:SubsystemState.Ready,"Stock shells, world/sky/atmosphere fog, grass/pebbles and wind integrated; stock precipitation uses GPU particles.",stats.SubmittedFrames);
             VulkanDiagnostics.Set("Voxels",voxelStats.Frames>0?SubsystemState.Active:SubsystemState.Ready,
-                "Stock triplanar/depth; actors="+voxels.ActorCount+", cells="+voxels.CellCount+", visible="+voxels.VisibleCells+", LOD="+voxels.LodStatus+", mesh updates="+voxels.MeshUpdates+", frames="+voxelStats.Frames+", draws="+voxelStats.Draws+", meshes="+voxelStats.Meshes+", arrays="+voxelStats.Arrays+", material groups="+voxelStats.Materials+", resident bytes="+voxels.Materials.ResidentBytes+"; shared 512 MiB atlas pages="+voxels.Materials.AtlasStatus+"; source DDS separate. Atomic LOD swaps; planet spherization supplied; timed fades and user quality mapping remain pending.",stats.SubmittedFrames);
+                "Stock triplanar/depth; actors="+voxels.ActorCount+", cells="+voxels.CellCount+", visible="+voxels.VisibleCells+", LOD="+voxels.LodStatus+", mesh updates="+voxels.MeshUpdates+", frames="+voxelStats.Frames+", draws="+voxelStats.Draws+", meshes="+voxelStats.Meshes+", arrays="+voxelStats.Arrays+", material groups="+voxelStats.Materials+", resident bytes="+voxels.Materials.ResidentBytes+"; requested atlas tier="+voxels.Materials.RequestedSize+"px, resident pages="+voxels.Materials.AtlasStatus+" (512 MiB budget); source DDS separate. Atomic LOD swaps; planet spherization supplied; timed fades pending.",stats.SubmittedFrames);
             observedWork=work;
             observedMeshDraws = stats.MeshDraws; observedSpriteDraws = stats.SpriteDraws;
             observedSkinUploads = scene.SkinnedUploads; observedRotations = scene.RenderDirectRotationUpdates;
@@ -746,12 +814,32 @@ public sealed class MyVulkanRender : IMyRender
         {
             var frame = SharedData.GetRenderFrame(out bool preFrame);
             if (frame == null) { FrameProcessStatus = FrameProcessStatusEnum.NoFrame; break; }
+            messageTime = frame.UpdateTimestamp.Seconds;
+            if (!frame.Processed && messageTime > 0 && messageTime != lastUpdateTime)
+            {
+                lastUpdateTime = messageTime;
+                updateArrival = CurrentDrawTime.Seconds;
+            }
+            scene.MotionMessageTime = interpolate ? messageTime : 0;
             if (preFrame) { if (!frame.Processed) FrameProcessStatus = FrameProcessStatusEnum.Skipped; ProcessPreFrame(frame, true); continue; }
             FrameProcessStatus = frame.Processed ? FrameProcessStatusEnum.AlreadyProcessed : FrameProcessStatusEnum.Success;
             ProcessFrame(frame, draw); break;
         }
+        scene.MotionMessageTime = messageTime = 0;
         ProcessFrame(SharedData.MessagesForNextFrame, draw); ProcessPreFrame(SharedData.MessagesForNextFrame, false);
     }
+    private void SetCameraView(MatrixD view, Vector3D position)
+    {
+        cameraWorld = MatrixD.Invert(view);
+        if (scene != null) scene.CameraWorld = cameraWorld;
+        camera = position;
+        voxelFrustum = new BoundingFrustumD(view * cameraCullProjection);
+        voxelDrawFrustum = new BoundingFrustumD(view * cameraFarProjection);
+        cameraView = view;
+        cameraView.Translation = Vector3D.Zero;
+        viewProjection = cameraView * cameraProjection;
+    }
+
     private void ProcessFrame(MyUpdateFrame frame, bool draw)
         => RenderFrameProtocol.Process(frame, draw, dispatchMessage);
     private void ProcessPreFrame(MyUpdateFrame frame, bool returnShared)
@@ -771,6 +859,7 @@ public sealed class MyVulkanRender : IMyRender
             {
                 MyRenderMessageEnum.UnloadData or MyRenderMessageEnum.SwitchRenderSettings or MyRenderMessageEnum.SwitchDeviceSettings
                     or MyRenderMessageEnum.CreateGeneratedTexture or MyRenderMessageEnum.ResetGeneratedTexture or MyRenderMessageEnum.DestroyGeneratedTexture
+                    or MyRenderMessageEnum.UpdateGeneratedTexture
                     or MyRenderMessageEnum.UnloadTexture or MyRenderMessageEnum.UnloadTextures => true,
                 _ => false
             }) JoinBuild();
@@ -795,30 +884,60 @@ public sealed class MyVulkanRender : IMyRender
                 foreach (var child in ((MyRenderMessageDrawCommands)message).Messages) dispatchMessage(child); break;
             case MyRenderMessageEnum.DrawScene: drawScene = true; break;
             case MyRenderMessageEnum.SetCameraViewMatrix:
-                var cam = (MyRenderMessageSetCameraViewMatrix)message; haveCamera=true; camera = cam.CameraPosition;cameraWorld=MatrixD.Invert(cam.ViewMatrix);voxelFrustum=new BoundingFrustumD(cam.ViewMatrix*(MatrixD)cam.ProjectionMatrix);voxelFar=cam.FarPlane;cameraSmooth=cam.Smooth;voxelDrawFrustum=new BoundingFrustumD(cam.ViewMatrix*(MatrixD)cam.ProjectionFarMatrix);
-                cameraView = cam.ViewMatrix; cameraView.Translation = Vector3D.Zero; cameraProjection=cam.FOV>0?ReverseDepth(Matrix.CreatePerspectiveFovRhInfiniteComplementary(cam.FOV,BackBufferResolution.X/(float)BackBufferResolution.Y,cam.NearPlane)):cam.ProjectionMatrix;cameraProjection.M31=cam.ProjectionOffsetX;cameraProjection.M32=cam.ProjectionOffsetY; viewProjection = cameraView * cameraProjection; break;
+                var cam = (MyRenderMessageSetCameraViewMatrix)message;
+                haveCamera = true; voxelFar = cam.FarPlane; cameraSmooth = cam.Smooth;
+                cameraCullProjection = cam.ProjectionMatrix; cameraFarProjection = cam.ProjectionFarMatrix;
+                cameraProjection=cam.FOV>0?ReverseDepth(Matrix.CreatePerspectiveFovRhInfiniteComplementary(cam.FOV,BackBufferResolution.X/(float)BackBufferResolution.Y,cam.NearPlane)):cam.ProjectionMatrix;cameraProjection.M31=cam.ProjectionOffsetX;cameraProjection.M32=cam.ProjectionOffsetY;
+                latestCameraView = cam.ViewMatrix;
+                latestCameraPosition = cam.CameraPosition;
+                SetCameraView(latestCameraView, latestCameraPosition);
+                if (interpolate)
+                {
+                    var pose = cameraWorld;
+                    pose.Translation = latestCameraPosition;
+                    cameraHistory.Push(pose, messageTime, cam.Smooth);
+                }
+                cameraBlended = false;
+                break;
             case MyRenderMessageEnum.UpdateShadowSettings:
                 if(!shadows.StockFittingEnabled || !shadows.StockSchedulingEnabled){disposition=MessageDisposition.Pending;Pending(message,"Simplified shadow fallback selected; enable stock fitting and scheduling for projected-size pruning and usage-based cascade cadence.");}
                 break;
             case MyRenderMessageEnum.UpdatePlanetSettings:break;
-            case MyRenderMessageEnum.UpdateNewLoddingSettings:disposition=MessageDisposition.Pending;Pending(message,"Atmosphere/cloud fade duration applied; remaining actor LOD settings pending.");break;
+            case MyRenderMessageEnum.UpdateNewLoddingSettings:disposition=MessageDisposition.Pending;Pending(message,"Model LOD selection and atmosphere/cloud fade duration applied; full per-pass LOD parity remains pending.");break;
             case MyRenderMessageEnum.UpdateRenderEnvironment:
                 light = ((MyRenderMessageUpdateRenderEnvironment)message).Data.EnvironmentLight; textureMultipliers=((MyRenderMessageUpdateRenderEnvironment)message).Data.TextureMultipliers; break;
             case MyRenderMessageEnum.VideoAdaptersRequest:
                 var response = MyRenderProxy.MessagePool.Get<MyRenderMessageVideoAdaptersResponse>(MyRenderMessageEnum.VideoAdaptersResponse);
                 response.Adapters = adapters; EnqueueOutputMessage(response); break;
-            case MyRenderMessageEnum.SwitchRenderSettings:renderConfiguration=((MyRenderMessageSwitchRenderSettings)message).Settings;if(scene!=null)scene.OldResources.GeometryArrays=renderConfiguration.UseGeometryArrayTextures;sessionLog?.RenderSettings(renderConfiguration);backend?.SetTextureAnisotropy(AnisotropySamples(renderConfiguration.User.AnisotropicFiltering));disposition=MessageDisposition.Pending;Pending(message,"Anisotropic filtering, grass distance/density, scaling and wind applied; remaining graphics/debug settings pending.");break;
+            case MyRenderMessageEnum.SwitchRenderSettings:renderConfiguration=((MyRenderMessageSwitchRenderSettings)message).Settings;if(scene!=null)scene.OldResources.GeometryArrays=renderConfiguration.UseGeometryArrayTextures;sessionLog?.RenderSettings(renderConfiguration);backend?.SetTextureAnisotropy(AnisotropySamples(renderConfiguration.User.AnisotropicFiltering));disposition=MessageDisposition.Pending;Pending(message,"Stock Graphics menu render settings applied, including voxel, atmosphere and cascade shader quality. Additional debug settings have partial coverage.");break;
             case MyRenderMessageEnum.SwitchDeviceSettings: ApplySettings(((MyRenderMessageSwitchDeviceSettings)message).Settings); break;
             case MyRenderMessageEnum.CreateGeneratedTexture:
                 var create = (MyRenderMessageCreateGeneratedTexture)message;
                 var pixels = ConvertPixels(create.Width, create.Height, create.Data, create.Type == MyGeneratedTextureType.Alphamask);
-                var target = new Generated { Width = create.Width, Height = create.Height, Pixels = pixels, MipMaps=create.GenerateMipMaps };
+                var target = new Generated { Width = create.Width, Height = create.Height, Pixels = pixels, MipMaps=create.GenerateMipMaps, Mask = create.Type == MyGeneratedTextureType.Alphamask };
                 target.Handle = scene.TextureCache.PutGenerated(create.TextureName, target.Width, target.Height, pixels); generated[create.TextureName] = target; break;
             case MyRenderMessageEnum.ResetGeneratedTexture:
                 var reset = (MyRenderMessageResetGeneratedTexture)message;
                 if (generated.TryGetValue(reset.TextureName, out var existing)) { existing.Pixels = ConvertPixels(existing.Width, existing.Height, reset.Data, reset.Data != null && reset.Data.Length == existing.Width * existing.Height); existing.Handle = scene.TextureCache.PutGenerated(reset.TextureName, existing.Width, existing.Height, existing.Pixels); } break;
             case MyRenderMessageEnum.DestroyGeneratedTexture:
                 var destroy = (MyRenderMessageDestroyGeneratedTexture)message; generated.Remove(destroy.TextureName); scene.TextureCache.RemoveGenerated(destroy.TextureName); break;
+            case MyRenderMessageEnum.UpdateGeneratedTexture:
+                // SE 1.211 MyFileTextureManager.UpdateGeneratedTexture: rewrite mip 0 of a live generated texture (4 bytes per
+                // RGBA pixel, 1 per alpha-mask pixel) and regenerate its mips. Missing or short data is ignored; longer data
+                // contributes its leading bytes, as stock UpdateMip0 reads only width * height texels.
+                var updateGenerated = (MyRenderMessageUpdateGeneratedTexture)message;
+                if (updateGenerated.Data != null && generated.TryGetValue(updateGenerated.TextureName, out var liveGenerated))
+                {
+                    int generatedCount = checked(liveGenerated.Width * liveGenerated.Height * (liveGenerated.Mask ? 1 : 4));
+                    if (updateGenerated.Data.Length >= generatedCount)
+                    {
+                        byte[] generatedBytes = updateGenerated.Data;
+                        if (generatedBytes.Length != generatedCount) { generatedBytes = new byte[generatedCount]; Buffer.BlockCopy(updateGenerated.Data, 0, generatedBytes, 0, generatedCount); }
+                        liveGenerated.Pixels = ConvertPixels(liveGenerated.Width, liveGenerated.Height, generatedBytes, liveGenerated.Mask);
+                        liveGenerated.Handle = scene.TextureCache.PutGenerated(updateGenerated.TextureName, liveGenerated.Width, liveGenerated.Height, liveGenerated.Pixels);
+                    }
+                }
+                break;
             case MyRenderMessageEnum.RenderOffscreenTexture:
                 var offscreen = (MyRenderMessageRenderOffscreenTexture)message;
                 if (generated.TryGetValue(offscreen.OffscreenTexture, out var surface))
@@ -834,7 +953,7 @@ public sealed class MyVulkanRender : IMyRender
                 foreach (string file in ((MyRenderMessageUnloadTextures)message).Files) scene.TextureCache.Unload(file); break;
             case MyRenderMessageEnum.UnloadData:
                 lastViewClip=0;sessionLog?.UnloadSession();textureMultipliers=MyTextureDebugMultipliers.Defaults;
-                decals?.Clear();particleCameraReset=true;haveCamera=false;particles?.Clear();environment?.Clear(); voxels?.BindOwnerThread(); voxels?.Clear(); scene.Clear(); sprites.Clear(); generated.Clear(); break;
+                decals?.Clear();particleCameraReset=true;haveCamera=false;cameraBlended=false;cameraHistory=default;lastUpdateTime=0;particles?.Clear();environment?.Clear(); voxels?.BindOwnerThread(); voxels?.Clear(); scene.Clear(); sprites.Clear(); generated.Clear(); break;
             case MyRenderMessageEnum.DebugDrawLine3D: debugLines.Add((MyRenderMessageDebugDrawLine3D)message); break;
             case MyRenderMessageEnum.DebugClearPersistentMessages: debugLines.ClearPersistent(); break;
             case MyRenderMessageEnum.SetFrameTimeStep: animationClock.StepOverride = ((MyRenderMessageSetFrameTimeStep)message).TimeStepInSeconds; break;
@@ -856,6 +975,8 @@ public sealed class MyVulkanRender : IMyRender
             case MyRenderMessageEnum.UpdateMaterialsSettings:
             case MyRenderMessageEnum.UpdateEnvironmentMap:
             case MyRenderMessageEnum.SetDecalsBlacklist:
+            case MyRenderMessageEnum.Dx12FeatureMenu:
+            case MyRenderMessageEnum.SetCullObjectBody:
             case MyRenderMessageEnum.DebugDrawLine3DBatch: disposition = MessageDisposition.BaselineNoOp; break;
             default: disposition = MessageDisposition.Pending; Pending(message, message.MessageType == MyRenderMessageEnum.UpdatePostprocessSettings
                 ? "Material BloomEmissiveness applied; exposure, bloom and remaining postprocess settings are pending."

@@ -1,5 +1,6 @@
 using ClientPlugin.Rendering;
 using VRageRender;
+using VRageMath;
 using VRageRender.Messages;
 
 var checks = 0;
@@ -53,7 +54,23 @@ animationClock.StepOverride = -1;
 Check(animationClock.Sample(3020) == 0, "negative frame-time override pauses animation");
 animationClock.StepOverride = 0;
 Check(Math.Abs(animationClock.Sample(3030) - .01f) < .00001f, "return to measured animation excludes paused time");
-Console.WriteLine(checks + " production render-protocol and animation checks passed.");
+var history = new RenderPoseHistory();
+var firstPose = MatrixD.CreateTranslation(100000000, 0, 0);
+var secondPose = MatrixD.CreateRotationY(Math.PI / 2);
+secondPose.Translation = firstPose.Translation + Vector3D.UnitX;
+double tick = 1d / 60;
+Check(!history.Push(firstPose, 1, true), "first simulation pose seeds history");
+Check(history.Push(secondPose, 1 + tick, true), "adjacent physics pose enables substeps");
+var half = history.Sample(1 + tick, tick / 2, out bool blended);
+Check(blended && Math.Abs(half.Translation.X - 100000000.5) < .00001 &&
+    Math.Abs(half.Forward.X + Math.Sqrt(.5)) < .00001, "substep blends rotation and double-precision translation");
+history.Push(secondPose, 1 + tick, true);
+Check(history.Sample(1 + tick, tick / 2, out _) == half, "retained camera messages do not advance history");
+Check(history.Sample(1 + tick, tick * 2, out blended) == secondPose && !blended, "late frames hold the latest simulation pose");
+Check(history.Sample(1 + tick * 2, 0, out blended) == secondPose && !blended, "poses settle when the next tick carries no update");
+Check(!history.Push(firstPose, 1 + tick * 2, false), "camera cut bypasses interpolation");
+Check(!history.Push(secondPose, 2, true), "long gaps restart interpolation history");
+Console.WriteLine(checks + " production render-protocol, animation and pose checks passed.");
 
 sealed class Tracked : MyRenderMessageBase
 {

@@ -19,7 +19,8 @@ partial class Program
         Environment.SetEnvironmentVariable("SE_VULKAN_ASSET_DIR",stage);
         MyFileSystem.Init(Path.GetFullPath(Path.Combine(bin,"../Content")),Path.Combine(output,"UserData"));
         if(extendedGeometry){Environment.SetEnvironmentVariable("SE_VULKAN_GPU_OPAQUE","1");Environment.SetEnvironmentVariable("SE_VULKAN_GPU_OPAQUE_SCENE","0");}
-        var library=new VulkanShaderLibrary(Path.GetFullPath("Assets/Shaders/Vanilla"),Path.Combine(bin,"../Content/Shaders"),Path.Combine(bin,"VRage.Render11.dll"));
+        string catalog=Environment.GetEnvironmentVariable("ANOMALY_TEST_SHADER_CATALOG") ?? "Assets/Shaders/Vanilla";
+        var library=new VulkanShaderLibrary(Path.GetFullPath(catalog),Path.Combine(bin,"../Content/Shaders"),Path.Combine(bin,"VRage.Render11.dll"));
         using var backend=new NativeBackend(null);backend.Create(64,64,0,true,Path.Combine(output,"Cache"));backend.InitializeGBuffer(library.Load(VanillaGBufferShaders.VertexId),library.Load(VanillaGBufferShaders.PixelId));backend.ConfigureWorld(library,Path.Combine(bin,"../Content/Shaders"));
         const BindingFlags stat=BindingFlags.Static|BindingFlags.Public|BindingFlags.NonPublic;
         typeof(GuestBridge).GetMethod("Bind",stat).Invoke(null,new object[]{backend,null});
@@ -27,6 +28,7 @@ partial class Program
         object Call(string type,string method,params object[] args)=>core.GetType("ClientPlugin."+type,true).GetMethod(method,stat).Invoke(null,args);
         var host=core.GetType("ClientPlugin.Backend.RenderHost",true);host.GetField("committed",stat).SetValue(null,true);host.GetField("choice",stat).SetValue(null,1);host.GetField("assetFolder",stat).SetValue(null,assets);
         if(Call("Backend.GuestDevice","Synchronize") is not true)throw new Exception("Focused native-stage core device synchronization failed");
+        Call("Buffers.BufferCatalog","SetConsumerDemand","fixture.native-stage",new[]{"velocity","linearDepth","hiZ","historyColor","historyDepth","reactiveMask"});
         Call("Backend.GuestOwned","Register",assets);Call("Backend.GuestCompiler","CompilePending",assets);
         var projection=MatrixD.CreatePerspectiveFieldOfView(Math.PI/2,1,.1,100);projection.M33=projection.M34-projection.M33;projection.M43=projection.M44-projection.M43;
         var light=MyEnvironmentLightData.Default;light.SunLightDirection=Vector3.Forward;light.SunColorRaw=Vector3.One;light.SunDiffuseFactor=1;light.SunDiscIntensity=0;
@@ -70,6 +72,8 @@ partial class Program
         if(oldBindingHost){int refused=OldBindingHostRegression(core,output,backend);Console.WriteLine("PASS "+refused+" actual older-host resource contracts");return 0;}
         if(lateHistory){int count=LateColorHistoryRegression(core,assets,output,backend,projection,light);Console.WriteLine("PASS "+count+" actual-core late color-history checks");return 0;}
         if(catalogLifecycle){int count=CatalogLifecycleRegression(core,backend,projection,light);Console.WriteLine("PASS "+count+" actual-core catalog lifecycle checks");return 0;}
+        if(!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("ANOMALY_TEST_PRODUCT_DEMAND_ONLY")))
+        {int count=ProductDemandRegression(core,output,backend,projection,light);Console.WriteLine("PASS "+count+" actual-core product demand checks");return 0;}
         int checks=0;
         if(!bindingsOnly){
         checks+=StageBindingFacadeContracts(core);

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -15,12 +16,17 @@ namespace ClientPlugin.Rendering.Shaders;
 // pipeline. Loading an artifact does not imply that the pass is implemented.
 public sealed class VulkanShaderLibrary
 {
+    private static readonly XmlSerializer MetadataSerializer = new XmlSerializer(typeof(ShaderMetadata));
+
     private sealed class Module { public string MetadataSha256; }
     private sealed class Variant { public string Source, Profile, Entry, Module, CacheKey;public readonly Dictionary<string,string> Defines=new Dictionary<string,string>(StringComparer.Ordinal); }
     private readonly Dictionary<string, Module> modules = new Dictionary<string, Module>(StringComparer.Ordinal);
     private readonly Dictionary<string, Variant> variants = new Dictionary<string, Variant>(StringComparer.Ordinal);
     private readonly Dictionary<string,string> sourceHashes=new Dictionary<string,string>(StringComparer.Ordinal);
     private readonly string directory,contentDirectory;
+    private readonly Lazy<Dictionary<(string Id, string Stage), (string Module, string Metadata, string Definitions)>> worldExtras;
+    private ConcurrentDictionary<string, VulkanShaderArtifact> startupArtifacts;
+    private ConcurrentDictionary<string, StartupShaderModule> startupModules;
     public int VariantCount => variants.Count;
     public int ModuleCount => modules.Count;
     public IEnumerable<string> VariantIds => variants.Keys;
@@ -48,8 +54,17 @@ public sealed class VulkanShaderLibrary
     }
 
     public VulkanShaderLibrary(string directory, string contentDirectory, string gameAssemblyPath = null, string catalogSha256 = null)
+        : this(directory, contentDirectory, gameAssemblyPath, catalogSha256, false) { }
+
+    internal VulkanShaderLibrary(string directory, string contentDirectory, string gameAssemblyPath, string catalogSha256, bool captureStartupArtifacts)
     {
         this.directory = Path.GetFullPath(directory);this.contentDirectory=Path.GetFullPath(contentDirectory);
+        if (captureStartupArtifacts)
+        {
+            startupArtifacts = new ConcurrentDictionary<string, VulkanShaderArtifact>(StringComparer.Ordinal);
+            startupModules = new ConcurrentDictionary<string, StartupShaderModule>(StringComparer.Ordinal);
+        }
+        worldExtras = new Lazy<Dictionary<(string, string), (string, string, string)>>(ReadWorldExtras);
         if (catalogSha256 != null && FileHash(Path.Combine(this.directory, "catalog.xml.gz")) != HashId(catalogSha256)) throw new InvalidDataException("Shader catalog hash mismatch.");
         var settings = SafeXml(64 * 1024 * 1024);
         using (var stream = File.OpenRead(Path.Combine(this.directory, "catalog.xml.gz")))
@@ -89,12 +104,11 @@ public sealed class VulkanShaderLibrary
         Variant variant;
         if (!variants.TryGetValue(variantId, out variant)) throw new KeyNotFoundException("Unknown Vulkan shader variant: " + variantId);
         string spirv = Path.Combine(directory, "Modules", variant.Module + ".spv"), metadata = Path.Combine(directory, "Modules", variant.Module + ".xml");
-        if (FileHash(spirv) != variant.Module || FileHash(metadata) != modules[variant.Module].MetadataSha256) throw new InvalidDataException("Vulkan shader artifact hash mismatch: " + variantId);
-        ShaderMetadata layout;
-        using (var reader = XmlReader.Create(metadata, SafeXml(8 * 1024 * 1024))) layout = (ShaderMetadata)new XmlSerializer(typeof(ShaderMetadata)).Deserialize(reader);
+        if (startupArtifacts != null && startupArtifacts.TryGetValue(variantId, out var cached)) return cached;
+        ShaderMetadata layout = ReadLayout(metadata, modules[variant.Module].MetadataSha256);
         if (layout.SchemaVersion != ShaderMetadata.CurrentSchemaVersion || layout.EntryPoint != variant.Entry || layout.SpirvSha256 != variant.Module) throw new InvalidDataException("Shader artifact metadata mismatch.");
-        SpirvMetadataReader.Reflect(File.ReadAllBytes(spirv), layout);
-        return new VulkanShaderArtifact { Id = variantId, Source = variant.Source, Profile = variant.Profile, CacheKey = variant.CacheKey, SpirvPath = spirv, Layout = layout };
+        var artifact = new VulkanShaderArtifact { Id = variantId, Source = variant.Source, Profile = variant.Profile, CacheKey = variant.CacheKey, SpirvPath = spirv, Layout = layout };
+        return ReflectArtifact(artifact, variant.Module);
     }
     public void EnableGpuOpaqueDerivation(VulkanShaderRequest request,VulkanShaderArtifact original)
     {
@@ -122,32 +136,103 @@ public sealed class VulkanShaderLibrary
         string identity=material+"\n"+stage+"\n"+string.Join("\n",defines.OrderBy(p=>p.Key,StringComparer.Ordinal).Select(p=>p.Key+"="+p.Value));
         using(var sha=SHA256.Create())return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(identity))).Replace("-","").ToLowerInvariant();
     }
+    private Dictionary<(string Id, string Stage), (string Module, string Metadata, string Definitions)> ReadWorldExtras()
+    {
+        string expected;
+        using (var coverage = XmlReader.Create(Path.Combine(directory, "coverage.xml"), SafeXml(4096)))
+        {
+            coverage.MoveToContent();
+            expected = coverage.GetAttribute("WorldExtrasSha256");
+        }
+
+        string path = Path.Combine(directory, "Extra", "manifest.xml");
+        const int maxManifestSize = 524288;
+        using var stream = File.OpenRead(path);
+        if (stream.Length > maxManifestSize) throw new InvalidDataException("World shader supplement manifest is too large.");
+        using var input = new BinaryReader(stream);
+        byte[] bytes = input.ReadBytes(maxManifestSize + 1);
+        if (bytes.Length > maxManifestSize) throw new InvalidDataException("World shader supplement manifest is too large.");
+        using (var sha = SHA256.Create())
+            if (expected == null || BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant() != HashId(expected))
+                throw new InvalidDataException("World shader supplement is missing or changed.");
+
+        using var reader = XmlReader.Create(new MemoryStream(bytes, writable: false), SafeXml(maxManifestSize));
+        int stages = 2 * (WorldShaderVariants.Extra.Length + TransparencyShaderVariants.Extra.Length + ProbeShaderVariants.Extra.Length + HighlightShaderVariants.Extra.Length);
+        reader.MoveToContent();
+        if (reader.Name != "WorldShaders" || reader.GetAttribute("Schema") != "1" || reader.GetAttribute("Count") != stages.ToString(CultureInfo.InvariantCulture))
+            throw new InvalidDataException("Incompatible world shader supplement.");
+        var entries = new Dictionary<(string, string), (string, string, string)>();
+        while (reader.Read())
+        {
+            if (reader.NodeType != XmlNodeType.Element || reader.Name != "Shader") continue;
+            var key = (reader.GetAttribute("Id"), reader.GetAttribute("Stage"));
+            if (entries.ContainsKey(key)) throw new InvalidDataException("Duplicate world shader supplement variant.");
+            entries.Add(key, (HashId(reader.GetAttribute("Module")), HashId(reader.GetAttribute("Metadata")), HashId(reader.GetAttribute("DefinitionsSha256"))));
+        }
+        if (entries.Count != stages) throw new InvalidDataException("Incomplete world shader supplement.");
+        return entries;
+    }
+
     public VulkanShaderArtifact LoadExtra(uint id,string material,string stage,Dictionary<string,string> defines)
     {
-        string addon=Path.Combine(directory,"Extra"),module=null,metadataHash=null;
-        using(var coverage=XmlReader.Create(Path.Combine(directory,"coverage.xml"),SafeXml(4096)))
-        {
-            coverage.MoveToContent();string expected=coverage.GetAttribute("WorldExtrasSha256");
-            if(expected==null || FileHash(Path.Combine(addon,"manifest.xml"))!=HashId(expected))throw new InvalidDataException("World shader supplement is missing or changed.");
-        }
-        using(var reader=XmlReader.Create(Path.Combine(addon,"manifest.xml"),SafeXml(524288)))
-        {
-            int stages=2*(WorldShaderVariants.Extra.Length+TransparencyShaderVariants.Extra.Length+ProbeShaderVariants.Extra.Length+HighlightShaderVariants.Extra.Length);
-            reader.MoveToContent();if(reader.Name!="WorldShaders" || reader.GetAttribute("Schema")!="1" || reader.GetAttribute("Count")!=stages.ToString(CultureInfo.InvariantCulture))throw new InvalidDataException("Incompatible world shader supplement.");
-            while(reader.Read())if(reader.NodeType==XmlNodeType.Element && reader.Name=="Shader" && reader.GetAttribute("Id")==id.ToString(CultureInfo.InvariantCulture) && reader.GetAttribute("Stage")==stage)
-            {
-                if(module!=null || reader.GetAttribute("DefinitionsSha256")!=ExtraDefinitionsHash(material,stage,defines))throw new InvalidDataException("World shader supplement definitions mismatch.");
-                module=HashId(reader.GetAttribute("Module"));metadataHash=HashId(reader.GetAttribute("Metadata"));
-            }
-        }
-        if(module==null)throw new InvalidDataException("Missing world shader supplement variant: "+id+" "+stage);
+        if (!worldExtras.Value.TryGetValue((id.ToString(CultureInfo.InvariantCulture), stage), out var entry))
+            throw new InvalidDataException("Missing world shader supplement variant: " + id + " " + stage);
+        if (entry.Definitions != ExtraDefinitionsHash(material, stage, defines))
+            throw new InvalidDataException("World shader supplement definitions mismatch.");
+        string artifactId = "world-" + id + "-" + stage;
+        if (startupArtifacts != null && startupArtifacts.TryGetValue(artifactId, out var cached)) return cached;
+        string addon = Path.Combine(directory, "Extra"), module = entry.Module, metadataHash = entry.Metadata;
         string spirv=Path.Combine(addon,module+".spv"),metadata=Path.Combine(addon,metadataHash+".xml");
-        if(FileHash(spirv)!=module || FileHash(metadata)!=metadataHash)throw new InvalidDataException("World shader supplement module hash mismatch.");
-        ShaderMetadata layout;using(var reader=XmlReader.Create(metadata,SafeXml(8*1024*1024)))layout=(ShaderMetadata)new XmlSerializer(typeof(ShaderMetadata)).Deserialize(reader);
+        ShaderMetadata layout = ReadLayout(metadata, metadataHash);
         if(layout.SchemaVersion!=ShaderMetadata.CurrentSchemaVersion || layout.NativeAbiVersion!=1 || layout.SpirvSha256!=module || layout.EntryPoint!=(stage=="Vertex"?"__vertex_shader":"__pixel_shader"))throw new InvalidDataException("World shader supplement layout mismatch.");
-        SpirvMetadataReader.Reflect(File.ReadAllBytes(spirv),layout);
-        return new VulkanShaderArtifact{Id="world-"+id+"-"+stage,SpirvPath=spirv,Layout=layout};
+        return ReflectArtifact(new VulkanShaderArtifact { Id = artifactId, SpirvPath = spirv, Layout = layout }, module);
     }
+    private static ShaderMetadata ReadLayout(string path, string expectedHash)
+    {
+        const int limit = 8 * 1024 * 1024;
+        using var input = new BinaryReader(File.OpenRead(path));
+        long length = input.BaseStream.Length;
+        if (length > limit) throw new InvalidDataException("Shader metadata exceeds its size limit: " + path);
+        byte[] bytes = input.ReadBytes((int)length);
+        if (bytes.Length != length || input.BaseStream.ReadByte() != -1)
+            throw new InvalidDataException("Shader metadata changed while reading: " + path);
+        using (var sha = SHA256.Create())
+            if (BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant() != expectedHash)
+                throw new InvalidDataException("Shader metadata hash mismatch: " + path);
+        using var reader = XmlReader.Create(new MemoryStream(bytes, writable: false), SafeXml(limit));
+        lock (MetadataSerializer) return (ShaderMetadata)MetadataSerializer.Deserialize(reader);
+    }
+
+    private VulkanShaderArtifact ReflectArtifact(VulkanShaderArtifact artifact, string expectedHash)
+    {
+        StartupShaderModule module;
+        if (startupModules == null || !startupModules.TryGetValue(artifact.SpirvPath, out module))
+        {
+            byte[] bytes = File.ReadAllBytes(artifact.SpirvPath);
+            using (var sha = SHA256.Create())
+                if (BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant() != expectedHash)
+                    throw new InvalidDataException("Vulkan shader module hash mismatch: " + artifact.Id);
+            module = new StartupShaderModule(bytes);
+            if (startupModules != null) module = startupModules.GetOrAdd(artifact.SpirvPath, module);
+        }
+        SpirvMetadataReader.Reflect(module.Bytes, artifact.Layout);
+        if (startupArtifacts != null)
+        {
+            artifact.StartupModule = module;
+            return startupArtifacts.GetOrAdd(artifact.Id, artifact);
+        }
+        return artifact;
+    }
+
+    internal void ReleaseStartupArtifacts()
+    {
+        if (startupArtifacts == null) return;
+        foreach (var artifact in startupArtifacts.Values)
+            artifact.StartupModule = null;
+        startupArtifacts = null;
+        startupModules = null;
+    }
+
     public VulkanShaderArtifact LoadObjectTintPixel(uint pipeline,VulkanShaderArtifact original)
     {
         string addon=Path.Combine(directory,"ObjectTint"),module=null,metadataHash=null,expected,derivedSource=null;
@@ -208,9 +293,18 @@ public sealed class VulkanShaderLibrary
     { using (var sha = SHA256.Create()) using (var stream = File.OpenRead(path)) return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant(); }
 }
 
+// A single authenticated module can back many startup variants with distinct layouts.
+internal sealed class StartupShaderModule
+{
+    internal readonly byte[] Bytes;
+    internal byte[] Prepared;
+    internal StartupShaderModule(byte[] bytes) => Bytes = bytes;
+}
+
 public sealed class VulkanShaderArtifact
 {
     public static VulkanShaderArtifact FromCompilation(VulkanShaderResult result,string id)=>new VulkanShaderArtifact{Id=id,Source=result.Metadata.SourcePath,Profile=result.Metadata.Profile,CacheKey=result.Metadata.CacheKey,SpirvPath=result.SpirvPath,Layout=result.Metadata};
+    internal StartupShaderModule StartupModule;
     public string Id { get; internal set; }
     public string Source { get; internal set; }
     public string Profile { get; internal set; }

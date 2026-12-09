@@ -46,6 +46,9 @@ static_assert(sizeof(GuestExtras) == 320, "fullscreen extras are 320 bytes");
 static_assert(sizeof(SevkGuestFrame) == 344, "guest frame is 344 bytes");
 static_assert(sizeof(SevkGuestPass2) == 568, "extended guest packet is 568 bytes");
 struct GuestState {
+    uint64_t demand_epoch{};
+    uint32_t demand_frame{UINT32_MAX}, demand_products{};
+    bool demand_valid{};
     bool resources_open{},has_early_owned{},has_global_clear{};
     uint32_t depth_count{},depth_ready{};
     bool depth_configured{};
@@ -584,6 +587,16 @@ void guest_frame_environment(const SevkGuestEnvironment& input) {
     guest.frame.skip_floor=input.skip_floor;guest.frame.skip_mul=input.skip_mul;
     std::memcpy(guest.frame.camera_delta,input.camera_delta,12);
     guest.skip_floor=input.skip_floor;guest.skip_mul=input.skip_mul;
+}
+
+void guest_product_demand(const SevkGuestProductDemand& input) {
+    if(!recording || !guest.resources_open)throw std::runtime_error("guest demand requires the open frame callback");
+    guest_refresh_frame();
+    if(input.frame_index!=guest.frame.frame_index || !input.resource_epoch ||
+        (guest.demand_epoch && input.resource_epoch!=guest.demand_epoch))
+        throw std::runtime_error("stale guest product demand frame/epoch");
+    guest.demand_epoch=input.resource_epoch;guest.demand_frame=input.frame_index;
+    guest.demand_products=input.products;guest.demand_valid=true;
 }
 
 int guest_pool_index() { return recording ? int(slot_index % 2) : 2; }

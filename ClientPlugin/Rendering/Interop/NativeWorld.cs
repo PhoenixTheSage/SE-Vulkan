@@ -169,28 +169,53 @@ public sealed partial class NativeBackend
         if(performanceStats==null)performanceStats=(PerformanceStatsFn)Marshal.GetDelegateForFunctionPointer(GetSymbol("sevk_get_performance_stats"),typeof(PerformanceStatsFn));
         var result=new NativePerformanceStats{Size=84,AbiVersion=AbiVersion};Check(performanceStats(context,ref result),context);result.LogicalDraws+=LogicalRigidDraws-E.RigidBatchPackets-nativeModelPackets;return result;
     }
-    public void ConfigureWorld(VulkanShaderLibrary library,string shaderContent)
+    public void ConfigureWorld(VulkanShaderLibrary library, string shaderContent) =>
+        ConfigureWorld(library, shaderContent, null);
+
+    internal void ConfigureWorld(VulkanShaderLibrary library, string shaderContent, Action<string> report)
     {
         if(WorldReady)return;
-        void Material(uint id,VulkanShaderArtifact vs,VulkanShaderArtifact ps)
+        // Cache-only preparation can overlap native setup without starting DXC
+        // or sharing the render context. Join before the library is released.
+        var prefetch = GpuSceneEnabled && !GpuSceneReady
+            ? System.Threading.Tasks.Task.Run(() => PrefetchGpuStockShaders(library, shaderContent))
+            : null;
+        try
         {
-            if(StockGeometryObjectTint(id)){var adjusted=library.LoadObjectTintPixel(id,ps);if(!ReferenceEquals(adjusted,ps))tintedGenericPipelines.Add(id);ps=adjusted;}
-            byte[] vertex=SpirvRuntimeModule.FromArtifact(vs),pixel=SpirvRuntimeModule.FromArtifact(ps);
-            Check(WorldApi.InitPipeline(context,id,vertex,(ulong)vertex.Length,pixel,(ulong)pixel.Length),context);
-            WorldLayouts[id]=vs.Layout;
+            var timing = System.Diagnostics.Stopwatch.StartNew();
+            void Report(string stage) => report?.Invoke($"Stock Vulkan pipelines: {stage} at {timing.ElapsedMilliseconds} ms");
+            void Material(uint id,VulkanShaderArtifact vs,VulkanShaderArtifact ps)
+            {
+                if(StockGeometryObjectTint(id)){var adjusted=library.LoadObjectTintPixel(id,ps);if(!ReferenceEquals(adjusted,ps))tintedGenericPipelines.Add(id);ps=adjusted;}
+                byte[] vertex=SpirvRuntimeModule.FromArtifact(vs),pixel=SpirvRuntimeModule.FromArtifact(ps);
+                Check(WorldApi.InitPipeline(context,id,vertex,(ulong)vertex.Length,pixel,(ulong)pixel.Length),context);
+                WorldLayouts[id]=vs.Layout;
+            }
+            foreach(var spec in WorldShaderVariants.Materials)Material(spec.Id,library.Load(spec.Vertex),library.Load(spec.Pixel));
+            foreach(var spec in WorldShaderVariants.Extra)
+                Material(spec.Id,library.LoadExtra(spec.Id,spec.Material,"Vertex",spec.Defines),library.LoadExtra(spec.Id,spec.Material,"Pixel",spec.Defines));
+            Report("materials");
+            for(uint i=0;i<WorldShaderVariants.Lighting.Length;++i)
+            {
+                var artifact=library.Load(WorldShaderVariants.Lighting[i]);byte[] module=SpirvRuntimeModule.FromArtifact(artifact);
+                Check(WorldApi.InitLighting(context,i,module,(ulong)module.Length),context);
+                if(i==1)WorldFrameLayout=artifact.Layout;
+            }
+            ConfigureVoxels(library);ConfigureEnvironment(library);ConfigureTransparency(library);ConfigureParticles(library);ConfigureDecals(library);
+            Report("lighting, environment and transparency");
+            ConfigurePostprocess(library);
+            Report("postprocess");
+            ConfigureProbes(library);ConfigureHighlights(library);ConfigureSpots(library);ConfigureOcclusion(library);ConfigureLightTiles(library);ConfigureObjectMotion();WorldReady=true;
+            Report("probes and motion");
+            if(ClientPlugin.Rendering.Scene.NativePassPolicy.Enabled)ConfigureNativePasses(library);
+            Report("native passes");
+            ConfigureGpuScene(library, shaderContent, prefetch, report);
+            Report("GPU scene");
         }
-        foreach(var spec in WorldShaderVariants.Materials)Material(spec.Id,library.Load(spec.Vertex),library.Load(spec.Pixel));
-        foreach(var spec in WorldShaderVariants.Extra)
-            Material(spec.Id,library.LoadExtra(spec.Id,spec.Material,"Vertex",spec.Defines),library.LoadExtra(spec.Id,spec.Material,"Pixel",spec.Defines));
-        for(uint i=0;i<WorldShaderVariants.Lighting.Length;++i)
+        finally
         {
-            var artifact=library.Load(WorldShaderVariants.Lighting[i]);byte[] module=SpirvRuntimeModule.FromArtifact(artifact);
-            Check(WorldApi.InitLighting(context,i,module,(ulong)module.Length),context);
-            if(i==1)WorldFrameLayout=artifact.Layout;
+            prefetch?.GetAwaiter().GetResult();
         }
-        ConfigureVoxels(library);ConfigureEnvironment(library);ConfigureTransparency(library);ConfigureParticles(library);ConfigureDecals(library);ConfigurePostprocess(library);ConfigureProbes(library);ConfigureHighlights(library);ConfigureSpots(library);ConfigureOcclusion(library);ConfigureLightTiles(library);ConfigureObjectMotion();WorldReady=true;
-        if(ClientPlugin.Rendering.Scene.NativePassPolicy.Enabled)ConfigureNativePasses(library);
-        ConfigureGpuScene(library,shaderContent);
     }
     void ConfigureObjectMotion()
     {

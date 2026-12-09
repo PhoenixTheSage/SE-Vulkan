@@ -101,6 +101,7 @@ SEVK_API int32_t SEVK_CALL sevk_probe(SevkProbe* probe);
 SEVK_API int32_t SEVK_CALL sevk_create(const SevkCreateInfo* info, void** context);
 /* Replaces the material sampler. 0/1 trilinear, 4/8/16 anisotropic. Waits for the device. */
 SEVK_API int32_t SEVK_CALL sevk_set_texture_anisotropy(void* context, uint32_t samples);
+SEVK_API int32_t SEVK_CALL sevk_set_model_texture_quality(void* context, uint32_t mip_skip);
 SEVK_API int32_t SEVK_CALL sevk_resize(void* context, uint32_t width, uint32_t height, uint32_t vsync);
 /* Separates the physical presentation extent from the game's logical render/HUD extent. */
 SEVK_API int32_t SEVK_CALL sevk_resize_output(void* context, uint32_t width, uint32_t height, uint32_t logical_width, uint32_t logical_height, uint32_t vsync);
@@ -583,6 +584,25 @@ typedef struct SevkGuestEnvironment {
     float camera_delta[3], pad;
 } SevkGuestEnvironment;
 SEVK_API int32_t SEVK_CALL sevk_guest_frame_environment(void* ctx, const SevkGuestEnvironment* environment);
+/* Additive versioned capability (the original 32 feature bits are occupied).
+ * Copied during the open guest callback; valid only for this context/frame.
+ * products bits: velocity, linearDepth, HiZ, historyColor, historyDepth,
+ * reactiveMask, litMips. Unknown bits/reserved fields are refused. */
+typedef struct SevkGuestProductDemand {
+    uint32_t size, abi_version;
+    uint64_t resource_epoch;
+    uint32_t frame_index, products, reserved[2];
+} SevkGuestProductDemand;
+SEVK_API uint32_t SEVK_CALL sevk_guest_product_demand_version(void);
+/* Current renderer-owned requirements (vendor upscalers/display/probes), or a negative error. */
+SEVK_API int32_t SEVK_CALL sevk_guest_required_products(void* ctx);
+SEVK_API int32_t SEVK_CALL sevk_guest_product_demand(void* ctx, const SevkGuestProductDemand* demand);
+typedef struct SevkGuestProductDemandState {
+    uint32_t size, abi_version;
+    uint64_t resource_epoch;
+    uint32_t frame_index, products, valid, motion_wanted;
+} SevkGuestProductDemandState;
+SEVK_API int32_t SEVK_CALL sevk_guest_product_demand_state(void* ctx, SevkGuestProductDemandState* state);
 /* Feature bit12: extended flags 1024/2048 run before/after ordinary passes
  * within their mark. Catalog mask bits0/1/2 report current recorded velocity,
  * volumeReactive/reactiveMask. Reset and BeginFrame revoke older products.

@@ -14,6 +14,7 @@
     <Compile Include="../../ClientPlugin/Platform/RuntimeMethodContract.cs" Link="RuntimeMethodContract.cs" />
     <Compile Include="../../ClientPlugin/Platform/DisplayPlacement.cs" Link="DisplayPlacement.cs" />
     <Compile Include="../../ClientPlugin/Preloader.cs" Link="Preloader.cs" />
+    <Compile Include="../../ClientPlugin/Bootstrap/WindowsCounterWarmup.cs" Link="WindowsCounterWarmup.cs" />
     <PackageReference Include="Mono.Cecil" Version="0.11.6" />
   </ItemGroup>
 </Project>

@@ -13,6 +13,12 @@
     [switch]$RichHudAudit,
     [switch]$InteractiveUiAudit,
     [string]$AnomalyProject,
+    # Pin an Anomaly core for ordinary framework-only/idle-stack comparisons.
+    [string]$BenchmarkAnomaly,
+    # Disable rendering effects only in the copied private profile.
+    [switch]$IdleEffects,
+    # Live throughput qualification needs a visible, non-occluded game window.
+    [switch]$VisibleBenchmark,
     [string]$HudDlssProject,
     [switch]$CompareRigidBatching,
     [switch]$CompareBatchHints,
@@ -44,6 +50,9 @@
     [string]$BenchmarkHarness,
     [string]$BenchmarkNative,
     [string]$BenchmarkAssets,
+    [string]$BenchmarkProfile,
+    [switch]$BenchmarkAsyncSubmit,
+    [int]$BenchmarkRefreshRate,
     [switch]$DeepProfile,
     [switch]$NsightCpuSampling,
     [switch]$ManagedTrace,
@@ -192,8 +201,10 @@ if(!(Test-Path -LiteralPath (Join-Path $sourceWorld 'Sandbox.sbc'))){throw 'Sour
 if((Get-Item -LiteralPath $sourceWorld).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Linked source world not supported.'}
 $linked=Get-ChildItem -LiteralPath $sourceWorld -Recurse -Attributes ReparsePoint
 if($linked){throw 'Linked files in source world not supported.'}
-& dotnet build (Join-Path $PSScriptRoot 'ScenePerformanceHarness.csproj') -c Release -p:RunPostBuildEvent=Never | Out-Host
-if($LASTEXITCODE -ne 0){throw 'Benchmark build failed.'}
+if (!$BenchmarkPlugin -or !$BenchmarkHarness) {
+    & dotnet build (Join-Path $PSScriptRoot 'ScenePerformanceHarness.csproj') -c Release -p:RunPostBuildEvent=Never | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Benchmark build failed.' }
+}
 $runRoot=Join-Path $repository ('TestResults/ScenePerformance/'+$Backend+'-'+[Guid]::NewGuid().ToString('N'))
 $data=Join-Path $runRoot 'GameData'
 $portable=Join-Path $runRoot 'Pulsar'
@@ -243,15 +254,17 @@ if($DeepProfile){
 }
 if($BenchmarkNative){Copy-Item -LiteralPath $BenchmarkNative -Destination (Join-Path $localVulkan 'Assets/Native/win-x64/se_vulkan_native.dll')}
 
-if($RichHudAudit){
+if($RichHudAudit -or $BenchmarkAnomaly){
     if(!$AnomalyProject){throw 'RichHudAudit requires AnomalyProject (repository path).'}
     $hudProject=Join-Path $AnomalyProject 'ClientPlugin/ClientPlugin.csproj'
     if(!(Test-Path -LiteralPath $hudProject)){throw 'Anomaly shared project missing.'}
-    & dotnet build $hudProject -c Release -f net10.0 -p:RunPostBuildEvent=Never | Out-Host
-    if($LASTEXITCODE -ne 0){throw 'Anomaly audit build failed.'}
+    if(!$BenchmarkAnomaly){
+        & dotnet build $hudProject -c Release -f net10.0 -p:RunPostBuildEvent=Never | Out-Host
+        if($LASTEXITCODE -ne 0){throw 'Anomaly audit build failed.'}
+    }
     $localAnomaly=Join-Path $edition 'Local/Anomaly'
     New-Item -ItemType Directory -Force -Path $localAnomaly | Out-Null
-    Copy-Item -LiteralPath (Join-Path $AnomalyProject 'ClientPlugin/bin/Release/net10.0/Anomaly.dll') -Destination (Join-Path $localAnomaly 'plugin.dll')
+    Copy-Item -LiteralPath $(if($BenchmarkAnomaly){$BenchmarkAnomaly}else{Join-Path $AnomalyProject 'ClientPlugin/bin/Release/net10.0/Anomaly.dll'}) -Destination (Join-Path $localAnomaly 'plugin.dll')
     Copy-Item -LiteralPath (Join-Path $AnomalyProject 'Anomaly.xml') -Destination (Join-Path $localAnomaly 'plugin.xml')
     Copy-Item -LiteralPath (Join-Path $AnomalyProject 'Assets') -Destination $localAnomaly -Recurse
 }
@@ -279,10 +292,28 @@ foreach($file in 'Sandbox.sbc','Sandbox_config.sbc'){
     if(Test-Path -LiteralPath $path){$checkpoint=[xml](Get-Content -LiteralPath $path -Raw);$autosave=$checkpoint.SelectSingleNode('//Settings/AutoSaveInMinutes');if($autosave){$autosave.InnerText='0';$checkpoint.Save($path)}}
 }
 Copy-Item -LiteralPath (Join-Path $sourceData 'SpaceEngineers.cfg') -Destination $data
+if($IdleEffects){
+    foreach($name in 'SpaceEngineersDLSS','SpaceEngineersFRS','SpaceEngineersFrameGen','Clouds','Shadows','Aurora','FinalFrontier','SERT','HdrRender','HdrOutput'){
+        $path=Join-Path $data ('Storage/'+$name+'.cfg')
+        if(Test-Path -LiteralPath $path){$effect=[xml](Get-Content -LiteralPath $path -Raw)}
+        else{$effect=[xml]'<Config />'}
+        foreach($key in 'Enabled','AtmosphereEnabled'){
+            $node=$effect.DocumentElement.SelectSingleNode($key)
+            if(!$node){$node=$effect.CreateElement($key);[void]$effect.DocumentElement.AppendChild($node)}
+            $node.InnerText='false'
+        }
+        $effect.Save($path)
+    }
+    $ssgi=Join-Path $data 'Storage/Prism/ssgi2.json'
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $ssgi) | Out-Null
+    $effect=if(Test-Path -LiteralPath $ssgi){Get-Content -LiteralPath $ssgi -Raw | ConvertFrom-Json}else{[pscustomobject]@{}}
+    $effect | Add-Member -NotePropertyName Enabled -NotePropertyValue $false -Force
+    $effect | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $ssgi -Encoding utf8
+}
 $configPath=Join-Path $data 'SpaceEngineers.cfg'
 $config=[xml](Get-Content -LiteralPath $configPath -Raw)
 foreach($item in $config.SelectNodes('//dictionary/item')){
-    $value=switch($item.Key){'ScreenWidth'{'1920'} 'ScreenHeight'{'1080'} 'VerticalSync'{'0'} 'WindowMode'{if($Fullscreen){'2'}else{$null}} 'ExperimentalMode'{'True'} 'EnableCloud'{'False'} default{$null}}
+    $value=switch($item.Key){'ScreenWidth'{'1920'} 'ScreenHeight'{'1080'} 'VerticalSync'{'0'} 'RefreshRate'{if($BenchmarkRefreshRate -gt 0){[string]$BenchmarkRefreshRate}} 'WindowMode'{if($Fullscreen){'2'}else{'0'}} 'ExperimentalMode'{'True'} 'EnableCloud'{'False'} default{$null}}
     if($null -ne $value){$item.SelectSingleNode('Value/Value').InnerText=$value}
 }
 $sevkXmlSettings=[Xml.XmlWriterSettings]::new();$sevkXmlSettings.Indent=$false
@@ -296,14 +327,26 @@ if(Test-Path -LiteralPath (Join-Path $sourceData 'SmoothFrames.cfg')){
 <VulkanConfig><RequestedBackend>$Backend</RequestedBackend><EnableValidation>$($Validation.IsPresent.ToString().ToLowerInvariant())</EnableValidation><ExclusiveFullscreen>$($ExclusiveFullscreen.IsPresent.ToString().ToLowerInvariant())</ExclusiveFullscreen><RecoveryRequired>false</RecoveryRequired><RetryGeneration>0</RetryGeneration><LastFailure /></VulkanConfig>
 "@ | Set-Content -LiteralPath (Join-Path $data 'Storage/Vulkan.cfg') -Encoding utf8
 [IO.File]::WriteAllText((Join-Path $data '.se-vulkan-performance'),$data)
-$profile=[xml](Get-Content -LiteralPath (Join-Path $sourcePulsar 'Interim/Profiles/Current.xml') -Raw)
+$profilePath = if ($BenchmarkProfile) { $BenchmarkProfile } else { Join-Path $sourcePulsar 'Interim/Profiles/Current.xml' }
+$profile = [xml](Get-Content -LiteralPath $profilePath -Raw)
 $profile.Profile.Name='Isolated scene performance '+$Backend
 $devFolder=$profile.Profile.SelectSingleNode('DevFolder')
 if($UserPlugins){$seen=@{};foreach($entry in @($devFolder.ChildNodes)){$id=$entry.SelectSingleNode('Id').InnerText;if($id -eq 'AE72EBB8-F4A8-4ADB-A400-19CC46FDAB79' -or $seen.ContainsKey($id)){[void]$devFolder.RemoveChild($entry)}else{$seen[$id]=$true}}}
 else{$devFolder.RemoveAll()}
 $local=$profile.Profile.SelectSingleNode('Local');$local.RemoveAll()
 foreach($id in 'AE72EBB8-F4A8-4ADB-A400-19CC46FDAB79','ScenePerformanceHarness.dll'){$node=$profile.CreateElement('string');$node.InnerText=$id;[void]$local.AppendChild($node)}
-if($RichHudAudit){$node=$profile.CreateElement('string');$node.InnerText='A9C29274-E447-49EE-881B-C980E6D190FD';[void]$local.AppendChild($node)}
+if($BenchmarkAnomaly){
+    foreach($entry in @($devFolder.ChildNodes)){if($entry.SelectSingleNode('Id').InnerText -eq 'A9C29274-E447-49EE-881B-C980E6D190FD'){[void]$devFolder.RemoveChild($entry)}}
+    if(Test-Path -LiteralPath $sourcesPath){
+        $sources=[xml](Get-Content -LiteralPath $sourcesPath -Raw)
+        foreach($entry in @($sources.DocumentElement.LocalPluginSources.ChildNodes)){
+            if($entry.Folder -and [IO.Path]::GetFullPath($entry.Folder).TrimEnd('\') -eq [IO.Path]::GetFullPath($AnomalyProject).TrimEnd('\')){[void]$entry.ParentNode.RemoveChild($entry)}
+        }
+        $sources.Save($sourcesPath)
+    }
+    [IO.File]::WriteAllText((Join-Path $runRoot 'anomaly-sha256.txt'),(Get-FileHash -LiteralPath $BenchmarkAnomaly).Hash)
+}
+if($RichHudAudit -or $BenchmarkAnomaly){$node=$profile.CreateElement('string');$node.InnerText='A9C29274-E447-49EE-881B-C980E6D190FD';[void]$local.AppendChild($node)}
 if($RichHudAudit -and $HudDlssProject){$node=$profile.CreateElement('string');$node.InnerText='B6469FEE-83BF-44A9-93F9-B4A252527C35';[void]$local.AppendChild($node)}
 $profilePath=Join-Path $edition 'Profiles/ScenePerformance.xml';$profile.Save($profilePath)
 $arguments='-bin64 "{0}" -profile "{1}" -appdata "{2}" -noUpdate -noSplash -noDiscord -noStats -noPrompt -stableLogs' -f $Bin64,$profilePath,$data
@@ -425,6 +468,7 @@ if($ProductRenderingDefaults -or $env:SE_VULKAN_ADVANCED_AUDIT -eq '1'){
     if($advancedNames.Count -lt 30){throw 'Advanced settings audit did not identify the product switches'}
     foreach($match in $advancedNames){$changes[('SE_VULKAN_'+$match.Groups[1].Value)]=$null}
 }
+if ($BenchmarkAsyncSubmit) { $changes.SE_VULKAN_ASYNC_SUBMIT = '1' }
 $session='SeVulkan'+[Guid]::NewGuid().ToString('N')
 if($Nsight){$changes.SE_VULKAN_PROFILE_MARKERS=if(!$NsightCpuSampling -and $NsightGpuWorkload -eq 'individual'){'1'}else{'0'}}
 foreach($key in $changes.Keys){$previous[$key]=[Environment]::GetEnvironmentVariable($key,'Process');[Environment]::SetEnvironmentVariable($key,$changes[$key],'Process')}
@@ -443,7 +487,7 @@ try{
         $executable=$Nsight
     }
     if($InteractiveUiAudit -and (!$RichHudAudit -or $env:SE_VULKAN_ADVANCED_AUDIT -ne '1')){throw 'InteractiveUiAudit is only for the private advanced settings UI audit'}
-    $windowStyle=if($InteractiveUiAudit){'Normal'}else{'Hidden'}
+    $windowStyle=if($InteractiveUiAudit -or $VisibleBenchmark){'Normal'}else{'Hidden'}
     $child=Start-Process -FilePath $executable -ArgumentList $arguments -WorkingDirectory $portable -WindowStyle $windowStyle -PassThru -RedirectStandardOutput (Join-Path $runRoot 'stdout.txt') -RedirectStandardError (Join-Path $runRoot 'stderr.txt')
 }
 finally{foreach($key in $previous.Keys){[Environment]::SetEnvironmentVariable($key,$previous[$key],'Process')}}
@@ -451,6 +495,8 @@ $manifest=[pscustomobject]@{RunRoot=$runRoot;ProcessId=$child.Id;Fullscreen=[boo
 $manifest | Add-Member -NotePropertyName StockShadowScheduleRequested -NotePropertyValue ([bool]$StockShadowSchedule)
 $manifest | Add-Member -NotePropertyName ProductRenderingDefaults -NotePropertyValue ([bool]$ProductRenderingDefaults)
 $manifest | Add-Member -NotePropertyName UserPlugins -NotePropertyValue ([bool]$UserPlugins)
+$manifest | Add-Member -NotePropertyName IdleEffects -NotePropertyValue ([bool]$IdleEffects)
+$manifest | Add-Member -NotePropertyName VisibleBenchmark -NotePropertyValue ([bool]$VisibleBenchmark)
 $manifest | Add-Member -NotePropertyName MotionBindingCache -NotePropertyValue ($env:SE_VULKAN_MOTION_BIND_CACHE -ne '0')
 $manifest | Add-Member -NotePropertyName ExclusiveFullscreenRequested -NotePropertyValue ([bool]$ExclusiveFullscreen)
 $manifest | Add-Member -NotePropertyName GpuOpaqueDeviceLocalRequested -NotePropertyValue ([bool]$GpuOpaqueDeviceLocal)
@@ -472,7 +518,7 @@ $manifest | Add-Member -NotePropertyName GpuOpaqueParallelSpots -NotePropertyVal
 $manifest | Add-Member -NotePropertyName GpuOpaqueGeometryCache -NotePropertyValue ($env:SE_VULKAN_GPU_OPAQUE_GEOMETRY_CACHE -ne '0')
 $manifest | Add-Member -NotePropertyName GpuOpaqueMainOrderCache -NotePropertyValue ($env:SE_VULKAN_GPU_OPAQUE_MAIN_ORDER_CACHE -ne '0')
 $manifest | Add-Member -NotePropertyName GpuOpaqueFusedRetained -NotePropertyValue ($env:SE_VULKAN_GPU_OPAQUE_FUSED_RETAINED -ne '0')
-$manifest | Add-Member -NotePropertyName AsyncSubmitRequested -NotePropertyValue ($env:SE_VULKAN_ASYNC_SUBMIT -eq '1')
+$manifest | Add-Member -NotePropertyName AsyncSubmitRequested -NotePropertyValue ([bool]$BenchmarkAsyncSubmit -or $env:SE_VULKAN_ASYNC_SUBMIT -eq '1')
 $manifest | Add-Member -NotePropertyName GpuVisiblePacked -NotePropertyValue ($env:SE_VULKAN_GPU_VISIBLE_PACKED -ne '0')
 $manifest | Add-Member -NotePropertyName GpuVisiblePackedVerify -NotePropertyValue ($env:SE_VULKAN_GPU_VISIBLE_PACKED_VERIFY -eq '1')
 $manifest | Add-Member -NotePropertyName GpuOpaqueTimingRequested -NotePropertyValue ([bool]$GpuOpaqueTiming)

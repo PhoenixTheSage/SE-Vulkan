@@ -1,6 +1,8 @@
 using System;
 using System.Runtime.InteropServices;
 using System.Collections.Generic;
+using System.Linq;
+using ClientPlugin.Bootstrap;
 using ClientPlugin.Rendering.Shaders;
 namespace ClientPlugin.Rendering.Interop;
 public sealed partial class NativeBackend {
@@ -18,16 +20,115 @@ public sealed partial class NativeBackend {
     public bool HasGpuShader(bool old,uint id)=>gpuShaders.Contains((old,id));
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]delegate int GpuSupportedFn(IntPtr ctx,out uint supported);
     public bool GpuSceneSupported{get;private set;}
-    public void ConfigureGpuScene(VulkanShaderLibrary library,string shaderDirectory){
-        if(!GpuSceneEnabled||GpuSceneReady)return;Check(PassFunction<GpuSupportedFn>("sevk_gpu_scene_supported")(context,out uint supported),context);GpuSceneSupported=supported!=0;if(!GpuSceneSupported)return;using var compiler=VulkanShaderCompiler.CreateBundled(System.IO.Path.Combine(System.IO.Path.GetTempPath(),"se-vulkan-gpu-stock"));using var batch=compiler.CreateBatch(shaderDirectory);
-        foreach(var variant in NativePassShaderVariants.Materials){InitializeGpuStockPipeline(variant.Id,false,VulkanShaderArtifact.FromCompilation(batch.Compile(library.GpuOpaqueRequest(variant.Vertex)),"gpu-new-vs"),VulkanShaderArtifact.FromCompilation(batch.Compile(library.GpuOpaqueRequest(variant.Pixel)),"gpu-new-ps"));gpuShaders.Add((false,variant.Id));}
-        foreach(var variant in WorldShaderVariants.Materials){try{var vs=batch.Compile(library.GpuOpaqueRequest(variant.Vertex));var ps=batch.Compile(library.GpuOpaqueRequest(variant.Pixel));InitializeGpuStockPipeline(variant.Id,true,VulkanShaderArtifact.FromCompilation(vs,"gpu-old-vs"),VulkanShaderArtifact.FromCompilation(ps,"gpu-old-ps"));gpuShaders.Add((true,variant.Id));}catch(System.IO.InvalidDataException){}}
-        foreach(var spec in System.Linq.Enumerable.Concat(WorldShaderVariants.Extra,ProbeShaderVariants.Extra)) {
-            uint id=spec.Id>=256 && spec.Id<278?spec.Id-192:spec.Id;
-            if(WorldShaderVariants.WithoutDistanceFade(id)>=96)continue;
-            try{var vs=batch.Compile(library.GpuOpaqueExtraRequest(spec.Id,spec.Material,"Vertex",spec.Defines));var ps=batch.Compile(library.GpuOpaqueExtraRequest(spec.Id,spec.Material,"Pixel",spec.Defines));InitializeGpuStockPipeline(id,true,VulkanShaderArtifact.FromCompilation(vs,"gpu-old-extra-vs"),VulkanShaderArtifact.FromCompilation(ps,"gpu-old-extra-ps"));gpuShaders.Add((true,id));}catch(System.IO.InvalidDataException){}
+    private sealed class GpuStockShader
+    {
+        public uint Id;
+        public bool Old;
+        public VulkanShaderArtifact Vertex, Pixel;
+    }
+
+    public void ConfigureGpuScene(VulkanShaderLibrary library, string shaderDirectory) =>
+        ConfigureGpuScene(library, shaderDirectory, null, null);
+
+    private void ConfigureGpuScene(VulkanShaderLibrary library, string shaderDirectory,
+        System.Threading.Tasks.Task<List<GpuStockShader>> prefetch, Action<string> report)
+    {
+        if (!GpuSceneEnabled || GpuSceneReady) return;
+        Check(PassFunction<GpuSupportedFn>("sevk_gpu_scene_supported")(context, out uint supported), context);
+        GpuSceneSupported = supported != 0;
+        if (!GpuSceneSupported) return;
+
+        var timing = System.Diagnostics.Stopwatch.StartNew();
+        var shaders = prefetch?.GetAwaiter().GetResult();
+        long wait = timing.ElapsedMilliseconds;
+        void Initialize(GpuStockShader shader)
+        {
+            try { InitializeGpuStockPipeline(shader.Id, shader.Old, shader.Vertex, shader.Pixel); }
+            catch (System.IO.InvalidDataException) when (shader.Old) { }
         }
-        ConfigureIndexedMotion();GpuSceneReady=true;
+
+        if (shaders != null)
+        {
+            foreach (var shader in shaders) Initialize(shader);
+            report?.Invoke($"GPU stock shaders: cached prefetch waited {wait} ms, applied at {timing.ElapsedMilliseconds} ms");
+        }
+        else
+        {
+            PrepareGpuStockShaders(library, shaderDirectory, cacheOnly: false, Initialize);
+            report?.Invoke($"GPU stock shaders: synchronous preparation and initialization took {timing.ElapsedMilliseconds} ms");
+        }
+
+        ConfigureIndexedMotion();
+        GpuSceneReady = true;
+    }
+
+    private static List<GpuStockShader> PrefetchGpuStockShaders(VulkanShaderLibrary library, string shaderDirectory)
+    {
+        try
+        {
+            var shaders = new List<GpuStockShader>();
+            return PrepareGpuStockShaders(library, shaderDirectory, cacheOnly: true, shaders.Add) ? shaders : null;
+        }
+        catch (Exception)
+        {
+            // Replay on the normal path for the original error and progress behavior.
+            return null;
+        }
+    }
+
+    private static bool PrepareGpuStockShaders(VulkanShaderLibrary library, string shaderDirectory,
+        bool cacheOnly, Action<GpuStockShader> use)
+    {
+        uint PipelineId(uint id) => id >= 256 && id < 278 ? id - 192 : id;
+        var extras = WorldShaderVariants.Extra.Concat(ProbeShaderVariants.Extra)
+            .Where(spec => WorldShaderVariants.WithoutDistanceFade(PipelineId(spec.Id)) < 96).ToArray();
+        using var progress = cacheOnly ? null : new ShaderStartupProgress("GPU opaque materials",
+            NativePassShaderVariants.Materials.Length + WorldShaderVariants.Materials.Length + extras.Length);
+        using var compiler = VulkanShaderCompiler.CreateBundled(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "se-vulkan-gpu-stock"));
+        using var batch = compiler.CreateBatch(shaderDirectory);
+
+        bool Prepare(uint id, bool old, VulkanShaderRequest vertex, Func<VulkanShaderRequest> pixel, string name)
+        {
+            var vs = batch.Compile(vertex, cacheOnly);
+            if (vs == null) return false;
+            var ps = batch.Compile(pixel(), cacheOnly);
+            if (ps == null) return false;
+            use(new GpuStockShader {
+                Id = id, Old = old,
+                Vertex = VulkanShaderArtifact.FromCompilation(vs, name + "-vs"),
+                Pixel = VulkanShaderArtifact.FromCompilation(ps, name + "-ps"),
+            });
+            return true;
+        }
+
+        foreach (var variant in NativePassShaderVariants.Materials)
+        {
+            if (!Prepare(variant.Id, false, library.GpuOpaqueRequest(variant.Vertex), () => library.GpuOpaqueRequest(variant.Pixel), "gpu-new"))
+                return false;
+            progress?.Advance();
+        }
+        foreach (var variant in WorldShaderVariants.Materials)
+        {
+            try
+            {
+                if (!Prepare(variant.Id, true, library.GpuOpaqueRequest(variant.Vertex), () => library.GpuOpaqueRequest(variant.Pixel), "gpu-old"))
+                    return false;
+            }
+            catch (System.IO.InvalidDataException) { }
+            progress?.Advance();
+        }
+        foreach (var spec in extras)
+        {
+            try
+            {
+                if (!Prepare(PipelineId(spec.Id), true, library.GpuOpaqueExtraRequest(spec.Id, spec.Material, "Vertex", spec.Defines),
+                    () => library.GpuOpaqueExtraRequest(spec.Id, spec.Material, "Pixel", spec.Defines), "gpu-old-extra"))
+                    return false;
+            }
+            catch (System.IO.InvalidDataException) { }
+            progress?.Advance();
+        }
+        return true;
     }
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]delegate int GpuQueriesFn(IntPtr ctx,IntPtr views,uint count,IntPtr queries,uint capacity,out uint total);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]delegate int GpuVisibilityFn(IntPtr ctx,IntPtr results,uint count);

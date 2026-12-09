@@ -56,6 +56,11 @@ try
     var copied = new VulkanShaderLibrary(temporary, args[1]);
     string firstId = copied.VariantIds.First();
     var first = copied.Load(firstId);
+    string metadata = Path.ChangeExtension(first.SpirvPath, ".xml");
+    byte[] originalMetadata = File.ReadAllBytes(metadata);
+    File.AppendAllText(metadata, "<!-- modified -->");
+    Reject(() => copied.Load(firstId), "changed shader metadata is rejected before parsing");
+    File.WriteAllBytes(metadata, originalMetadata);
     File.WriteAllBytes(first.SpirvPath, new byte[20]);
     Reject(() => copied.Load(firstId), "corrupt SPIR-V asset is rejected");
 }

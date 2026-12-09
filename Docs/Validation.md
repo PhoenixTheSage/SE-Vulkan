@@ -1,5 +1,125 @@
 # Local validation evidence
 
+## Anomaly owned-product demand — 2026-11-05
+
+Implemented shared owner-attributed `BufferCatalog.SetConsumerDemand` /
+`ReleaseConsumerDemand`, conservative legacy holds, dependency expansion,
+DX11 producer admission and version-1 Vulkan epoch/frame product demand. The
+existing motion-binding cache, frame fences, serialization and retirement remain
+in place. Native vendor/upscale/probe requirements and raw guest/stage/tenant
+motion-image reads override omitted host motion demand. The twelve local
+consumers declare idle state through an optional reflection adapter.
+
+Validated Release native SHA256:
+`75D93F5FD9FB5A84232701F650EC0BF6A0CAF45EF148EE1D8A8634ED19DA91A7`.
+Evidence is retained in `TestResults/AnomalyDemand`:
+
+- `demand-cpu.log`: 14 owner/replacement/dependency/legacy/concurrency checks.
+- `demand-gpu.log`: 178 actual-core checks, synchronous and pipelined recording,
+  idle production counts, unpublication, resumed history, stale frame/epoch,
+  raw consumer backstops and pixel oracles; validation enabled, zero errors.
+- `demand-legacy-gpu.log`: 117 checks against the original native library.
+- Native build/CTest: 27/27 with the private core/synchronization layer.
+- DX11 catalog fixture: 143 checks for each of net48 and net10.
+- Core, DX11 companion, Vulkan and all twelve migrated consumers build for both
+  managed runtimes. GuestRuntime and focused frame/color/stage/portable gates pass.
+
+These gates establish the tested demand/lifetime behavior, not the full live
+acceptance matrix. Enabled-effect quality comparisons, wider live DX11 transitions,
+actual device-loss faults and ordinary performance qualification are distinct.
+
+Benchmark control corrections: inherited borderless mode produced 5120x1440
+captures despite a 1920x1080 request; those runs were rejected. Hidden/unlocked
+runs, failed exclusive acquisition and captures with late welcome/GDPR dialogs
+are diagnostic/rejected. The private harness now fixes windowed dimensions,
+suppresses startup prompts, audits active/screens/camera/environment, pins input
+artifacts and aggregates actual completed-Present intervals, including pooled
+P95. Profiling FPS is never ordinary throughput evidence. Presentation pacing
+must be inspected before attributing a measured ratio to Anomaly.
+
+The interrupted November comparison retained five authenticated runs in
+`TestResults/AnomalyDemand/paired-f0e6c6b90a2b496a9ea93c6827275faa`.
+The first complete round measured 15.566 ms / 16.226 ms P95 for Vulkan alone,
+15.827 / 16.253 ms with Anomaly, and 15.195 / 16.287 ms with the idle stack.
+Mean queue-Present call time was 13.8-15.0 ms across the available runs. Treat
+those results as presentation-paced partial evidence.
+
+December 3 continuation: the installed game had a new renderer assembly. Vulkan
+preflight refused the November shader package. A fresh stock inventory matched
+all 217 source hashes and all 20,736 variants by ID, stage, entry, defines and
+vertex layout. All 1,401 packaged SPIR-V and metadata pairs rehashed correctly.
+A private package refreshed the catalog and coverage identity for that exact
+assembly. Production assets and validation checks were preserved. The refreshed
+Anomaly build passed 15 CPU checks, both 143-check DX11 catalog runs, and all 178
+Vulkan demand checks with core and synchronization validation enabled. The new
+CPU check covers immutable snapshot reuse between consumer declarations.
+
+The December three-round comparison passed the idle framework budget in
+`TestResults/AnomalyDemand/paired-52a4e503d9da4eb8821cf12be8bb5ea8`.
+Pooled completed-Present intervals were 12.673 ms mean / 16.188 ms P95 for
+Vulkan alone, 11.187 / 16.130 ms with Anomaly, and 12.544 / 16.128 ms with the
+idle stack. Both treatments were within the 5% mean and P95 ceilings. All six
+treatment samples reported `None` and no legacy holds. Reviewed first-round
+captures match the intended interior framing and show no startup dialogs.
+The baseline remained presentation paced, and this comparison establishes the
+budget for the tested windowed configuration. Full-speed headroom and the
+live enabled-effects matrix require separate evidence.
+
+## Vulkan-only presentation investigation — 2026-12-03
+
+The historical ordinary Pertam-Orbit runs completed Presents in 3.632 and
+3.698 ms on average with a 0.275 ms mean queue-Present call and 2.83/2.82 ms
+GPU timings. Both used fullscreen and explicit asynchronous submission. The
+December windowed controls use a different game build, renderer and loader
+revision, and locked interior view. Their queue-Present call means range from
+8.60 to 12.88 ms, with GPU samples between 3.15 and 3.37 ms. The wider gap is
+at the presentation boundary.
+
+Explicit async submission on the December windowed control measured a 15.451 ms
+mean interval and 14.552 ms inside Present. The same scene and binaries at
+1920x1080 fullscreen, requested 240 Hz and Windows-reported 239 Hz, measured
+14.055 ms with 12.650 ms inside Present. Both used mailbox with three images
+and VSync disabled. `Vulkan-90e91ab263be49ab8ca025a3285b7d8e` and
+`Vulkan-980d426834664bfa82da894493c1bce8` hold the evidence. The historical
+save/camera replay `Vulkan-7e60dd58116b45c4ae86415cfabddf4b` matched the locked
+inputs but retained only 588 valid frames, below the audit minimum.
+
+Forcing immediate mode originally exposed a separate bug. The diagnostic
+request armed the display tearing-release state, so BeginFrame recreated the
+swapchain repeatedly. The invalid diagnostic finished at generation 3,523.
+The fix separates the override from the display service's armed state. The
+new HWND test fails with the pinned pre-fix DLL, passes with the fix and
+confirms eight successful presents on one swapchain generation. Release CTest
+passes 28/28 with core/synchronization validation enabled. The ordinary
+mailbox samples used generation 2 and are independent of the override bug.
+
+The repaired windowed immediate sample `Vulkan-a5a213421d5b4ddbbaba77461abfe351`
+retained generation 2 over 2,569 completed intervals and passed the locked-frame
+audit. It averaged 11.675 ms (16.17 ms P95), with 9.418 ms inside Present and
+3.25 ms of sampled GPU work. This confirms the override repair in the game and
+shows that selecting immediate alone does not restore the historical cadence.
+The fullscreen immediate attempt retained generation 2 but captured only 60
+frames and was rejected for performance comparison.
+
+A process-local Steam Vulkan overlay suppression control
+`Vulkan-9e72287c22464dd884ee4ff269cbb64c` verified the overlay module was absent.
+It averaged 13.928 ms per completed Present, with 12.436 ms inside the call and
+3.367 ms on the GPU. This still shows presentation backpressure. The run's
+`effective-vulkan-settings.json` confirms all 45 current advanced settings are
+enabled, including async submit/present, two build stages, pipelined recording,
+native scene and cell work, resident GPU opaque policies, packed/dense visibility,
+recording caches, parallel recording and fused retained work. GPU ownership
+was active with 6,338 resident actors. Future idle benchmark runs request async
+submission explicitly and verify the full 30-second interval coverage.
+
+The optimized settings are effective, but the current environment has no
+qualified reproduction of the November mean below 4.17 ms. The present-call
+cost explains most of the difference. The measurements do not isolate a driver,
+OS compositor, game, or renderer-revision trigger. The historical and current
+runs report different Vulkan loader/device versions. No hash-matching archive
+of the November native and managed binaries was found in the local build and
+benchmark artifact directories, so a same-session binary comparison was unavailable.
+
 ## Idle Anomaly stack: native motion recording — 2026-11-03
 
 Confirmed a CPU recording cost on the private Pertam interior fixture with the

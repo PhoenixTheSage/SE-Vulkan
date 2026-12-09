@@ -4,7 +4,8 @@ using VRageRender.Messages;
 
 namespace ClientPlugin.Rendering;
 
-// Mirrors SE 1.210.014 MyRender11.ProcessRenderFrame/ProcessPreFrame ownership.
+// Mirrors SE 1.211.019 MyRender11.ProcessRenderFrame/ProcessPreFrame ownership (unchanged since 1.210.014
+// apart from the queue's struct enumerator).
 // Kept independent of scene/GPU work so skipped and retained frames can be tested.
 internal static class RenderFrameProtocol
 {

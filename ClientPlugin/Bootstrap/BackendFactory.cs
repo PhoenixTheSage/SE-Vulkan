@@ -40,6 +40,7 @@ public static class BackendFactory
             BackendRuntime.RecordFailure(reason);
             try { candidate?.DisposeDevice(); } catch (Exception disposeError) { BackendRuntime.RecordFailure("Pre-activation cleanup failed: " + disposeError.Message); }
         }
+        ShaderCatalogWarmup.Discard();
         // Keep vanilla DX11 creation outside the Vulkan exception handler; its own failure must propagate once.
         return Dx11(settings, reason);
     }

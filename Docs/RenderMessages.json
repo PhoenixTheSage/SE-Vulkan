@@ -1,6 +1,6 @@
 {
-  "GameVersion": "1.210.014",
-  "Count": 147,
+  "GameVersion": "1.211.019",
+  "Count": 150,
   "CoverageMeaning": "Handler presence is separate from runtime observation and visual acceptance.",
   "Messages": [
     {
@@ -602,7 +602,7 @@
         "SE-1.210.014/VRage.Render/VRageRender/Messages/MyRenderMessageUpdateNewLoddingSettings.cs"
       ],
       "Verified": false,
-      "Notes": "Global atmosphere/cloud fade duration copied; remaining actor LOD settings remain pending."
+      "Notes": "Model LOD selection and atmosphere/cloud fade duration applied. Full per-pass LOD parity remains pending."
     },
     {
       "Index": 54,
@@ -1440,7 +1440,7 @@
         "SE-1.210.014/VRage.Render/VRageRender/Messages/MyRenderMessageSwitchRenderSettings.cs"
       ],
       "Verified": false,
-      "Notes": "Copied grass distance/density, scaling and wind settings; unsupported debug/graphics options remain pending."
+      "Notes": "Applies stock Graphics menu render settings, including voxel and atmosphere shader tiers and cascade filter quality. Additional debug render settings have partial coverage."
     },
     {
       "Index": 133,
@@ -1593,6 +1593,39 @@
       ],
       "Verified": false,
       "Notes": null
+    },
+    {
+      "Index": 147,
+      "Kind": "UpdateGeneratedTexture",
+      "Disposition": "Handler",
+      "Sources": [
+        "ClientPlugin/Rendering/MyVulkanRender.cs",
+        "SE-1.211.019/VRage.Render/VRageRender/Messages/MyRenderMessageUpdateGeneratedTexture.cs"
+      ],
+      "Verified": false,
+      "Notes": "New in SE 1.211. Rewrites mip 0 of a live generated texture (RGBA or alpha mask) as stock UpdateMip0 does and re-uploads it with mips; short data is ignored."
+    },
+    {
+      "Index": 148,
+      "Kind": "Dx12FeatureMenu",
+      "Disposition": "BaselineNoOp",
+      "Sources": [
+        "ClientPlugin/Rendering/MyVulkanRender.cs",
+        "SE-1.211.019/VRage.Render/VRageRender/Messages/MyRenderMessageDx12FeatureMenu.cs"
+      ],
+      "Verified": false,
+      "Notes": "New in SE 1.211. DX12 developer feature menu input; the DX11 message switch has no case for it."
+    },
+    {
+      "Index": 149,
+      "Kind": "SetCullObjectBody",
+      "Disposition": "BaselineNoOp",
+      "Sources": [
+        "ClientPlugin/Rendering/MyVulkanRender.cs",
+        "SE-1.211.019/VRage.Render/VRageRender/Messages/MyRenderMessageSetCullObjectBody.cs"
+      ],
+      "Verified": false,
+      "Notes": "New in SE 1.211. Associates a physics body key with a manual cull object; the DX11 message switch has no case for it."
     }
   ]
 }

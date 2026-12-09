@@ -86,7 +86,7 @@ internal sealed class VulkanShadows
         int resolution=render.User.ShadowMemoryQuality.ShadowCascadeResolution();if(resolution<256)resolution=1024;backend.SetShadowQuality((uint)resolution,System.Math.Max(0,System.Math.Min(1,Settings.Data.ZBias)));
         if(resolution!=lastResolution || StockSchedulingEnabled!=lastScheduling || StockFittingEnabled!=lastFitting){System.Array.Clear(fitted,0,8);schedule.Reset();frozenCameraInitialized=false;lastResolution=resolution;lastScheduling=StockSchedulingEnabled;lastFitting=StockFittingEnabled;}
         UpdateMask=0;ValidMask=(1u<<count)-1;
-        backend.SetShadowOptions(Settings.Data.EnableShadowBlur && render.User.ShadowQuality>=MyShadowsQuality.HIGH);
+        backend.SetShadowOptions(Settings.Data.EnableShadowBlur && render.User.ShadowGPUQuality>=MyRenderQualityEnum.HIGH);
         float distance=Settings.Data.ShadowCascadeMaxDistance;switch(render.User.ShadowQuality){case MyShadowsQuality.MEDIUM:distance*=Settings.Data.ShadowCascadeMaxDistanceMultiplierMedium;break;case MyShadowsQuality.HIGH:distance*=Settings.Data.ShadowCascadeMaxDistanceMultiplierHigh;break;case MyShadowsQuality.EXTREME:distance*=Settings.Data.ShadowCascadeMaxDistanceMultiplierExtreme;break;}
         DrawDistance=System.Math.Max(0,distance)+System.Math.Max(0,Settings.Data.ShadowCascadeZOffset);
         float spread=Settings.Data.ShadowCascadeSpreadFactor;for(int i=0;i<count;i++)splits[i]=(float)System.Math.Pow(System.Math.Max(2,distance),(i+1+spread)/(count+spread));

@@ -29,6 +29,11 @@ public sealed class VulkanWindowHost
     public bool IsLinux => IsLinuxPlatform;
     public IntPtr WindowHandle { get; }
     public Rectangle DesktopBounds { get; private set; }
+    private uint displayId;
+    private IntPtr monitorHandle;
+    private long nextMonitorCheck;
+    private volatile int maximumRefreshHz = 60;
+    public int MaximumRefreshHz => maximumRefreshHz;
     public MyDisplayMode[] SupportedDisplayModes { get; private set; }
     public uint Width => (uint)Math.Max(0, PixelSize.X);
     public uint Height => (uint)Math.Max(0, PixelSize.Y);
@@ -210,8 +215,20 @@ public sealed class VulkanWindowHost
         if (GetMonitorInfo(monitor, ref info)) return new Rectangle(info.Monitor.Left, info.Monitor.Top, info.Monitor.Right - info.Monitor.Left, info.Monitor.Bottom - info.Monitor.Top);
         return new Rectangle(0, 0, settings.BackBufferWidth, settings.BackBufferHeight);
     }
+    public void UpdateMonitor()
+    {
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (now < nextMonitorCheck) return;
+        nextMonitorCheck = now + System.Diagnostics.Stopwatch.Frequency;
+        if (IsLinux)
+            InvokeSdl(() => { if (SDL_GetDisplayForWindow(WindowHandle) != displayId) RefreshDisplayMetadata(); });
+        else if (OutputMonitor != monitorHandle) RefreshDisplayMetadata();
+    }
+
     private void RefreshDisplayMetadata()
     {
+        if (IsLinux) displayId = SDL_GetDisplayForWindow(WindowHandle);
+        else monitorHandle = OutputMonitor;
         DesktopBounds = DisplayBounds();
         var modes = new List<MyDisplayMode>();
         var unique = new HashSet<string>();
@@ -245,6 +262,7 @@ public sealed class VulkanWindowHost
                 for (int i = 0; EnumDisplaySettings(info.DeviceName, i, ref mode); i++) add(mode.Width, mode.Height, checked(mode.RefreshRate * 1000));
             }
         }
+        maximumRefreshHz = (int)Math.Round(modes.Where(m => m.RefreshRate >= 24000).Select(m => m.RefreshRate).DefaultIfEmpty(60000).Max() / 1000d);
         add(DesktopBounds.Width, DesktopBounds.Height, settings.RefreshRate);
         add(settings.BackBufferWidth, settings.BackBufferHeight, settings.RefreshRate);
         SupportedDisplayModes = modes.OrderBy(m => m.Width).ThenBy(m => m.Height).ThenBy(m => m.RefreshRate).ToArray();

@@ -9,7 +9,9 @@ VkDescriptorSetLayout environment_layout(uint32_t kind){
     VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};info.bindingCount=uint32_t(b.size());info.pBindings=b.data();VkDescriptorSetLayout result{};check(vkCreateDescriptorSetLayout(device,&info,nullptr,&result),"create environment descriptor layout");return result;
 }
 void init_environment(uint32_t kind,const void* data,uint64_t bytes){
-    if(recording || kind>=10)throw std::runtime_error("invalid environment stage/state");wait(next_completion);init_world_layouts();if(kind>=4 && kind<9){init_foliage(kind,data,bytes);return;}
+    if(recording || kind>=10)throw std::runtime_error("invalid environment stage/state");
+    if((kind==1&&post.atmosphere[1].generation)||(kind==9&&post.atmosphere[2].generation))return;
+    wait(next_completion);init_world_layouts();if(kind>=4 && kind<9){init_foliage(kind,data,bytes);return;}
     SpvReflectShaderModule reflection{};VkShaderModule shader=world_shader(data,bytes,kind==0?VK_SHADER_STAGE_COMPUTE_BIT:(kind==2?VK_SHADER_STAGE_VERTEX_BIT:VK_SHADER_STAGE_FRAGMENT_BIT),reflection);
     try {
         for(uint32_t i=0;i<reflection.descriptor_binding_count;++i){auto& b=reflection.descriptor_bindings[i];
@@ -20,16 +22,17 @@ void init_environment(uint32_t kind,const void* data,uint64_t bytes){
             if(b.set || b.count!=1 || !(uniform || image || storage || sample))throw std::runtime_error("environment descriptor contract mismatch");
         }
         if(reflection.push_constant_block_count)throw std::runtime_error("unexpected environment push constants");
-        if(environment.stages[kind])throw std::runtime_error("environment stage already configured");
+        if(environment.stages[kind]&&kind!=1&&kind!=9)throw std::runtime_error("environment stage already configured");
         for(uint32_t i=0;i<4;++i)if(!environment.layouts[i]){environment.layouts[i]=environment_layout(i);environment.pipeline_layouts[i]=world_pipeline_layout(environment.layouts[i]);}
         if(kind==0){VkComputePipelineCreateInfo p{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};p.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_COMPUTE_BIT,shader,"__compute_shader",nullptr};p.layout=environment.pipeline_layouts[0];check(vkCreateComputePipelines(device,pipeline_cache,1,&p,nullptr,&environment.pipelines[0]),"create atmosphere precompute");}
-        if(kind==9){require_probe_format();const VkFormat formats[]{stock_probe_format,stock_probe_format};environment.pipelines[3]=world_graphics(world.fullscreen,"__vertex_shader",shader,"__pixel_shader",environment.pipeline_layouts[3],{{0,24,VK_VERTEX_INPUT_RATE_VERTEX}},world.fullscreen_attributes,formats,2,false,false,false,false,2);}
+        if(kind==9){require_probe_format();const VkFormat formats[]{stock_probe_format,stock_probe_format};auto pipeline=world_graphics(world.fullscreen,"__vertex_shader",shader,"__pixel_shader",environment.pipeline_layouts[3],{{0,24,VK_VERTEX_INPUT_RATE_VERTEX}},world.fullscreen_attributes,formats,2,false,false,false,false,2);if(environment.pipelines[3])vkDestroyPipeline(device,environment.pipelines[3],nullptr);environment.pipelines[3]=pipeline;}
         if(kind==1){if(!world.fullscreen)throw std::runtime_error("fullscreen stage is required before atmosphere");hdr_pipeline_pair(environment.pipelines[1],environment.other_hdr[1],[&](VkFormat hdr){return world_graphics(world.fullscreen,"__vertex_shader",shader,"__pixel_shader",environment.pipeline_layouts[1],{{0,24,VK_VERTEX_INPUT_RATE_VERTEX}},world.fullscreen_attributes,&hdr,1,false,false,false,false,2);});}
         if(kind==3){if(!environment.stages[2])throw std::runtime_error("cloud vertex stage is required");SpvReflectShaderModule vs{}; // Reflect original VS retained at initialization below.
             std::vector<VkVertexInputAttributeDescription> attrs=cloud_attributes;
             hdr_pipeline_pair(environment.pipelines[2],environment.other_hdr[2],[&](VkFormat hdr){return world_graphics(environment.stages[2],"__vertex_shader",shader,"__pixel_shader",environment.pipeline_layouts[2],{{0,sizeof(SevkWorldVertex),VK_VERTEX_INPUT_RATE_VERTEX}},attrs,&hdr,1,true,false,false,false,1,true);});}
         if(kind==2){for(uint32_t i=0;i<reflection.input_variable_count;++i){auto& v=*reflection.input_variables[i];if(v.decoration_flags&SPV_REFLECT_DECORATION_BUILT_IN)continue;std::string name=v.name?v.name:"";name=name.substr(name.find_last_of('.')+1);VkFormat format{};uint32_t offset{};
             if(name=="POSITION0" || name=="position"){format=VK_FORMAT_R32G32B32A32_SFLOAT;offset=0;}else if(name=="NORMAL0" || name=="normal"){format=VK_FORMAT_R32G32_UINT;offset=16;}else if(name=="TEXCOORD0" || name=="texcoord"){format=VK_FORMAT_R32G32_SFLOAT;offset=40;}else throw std::runtime_error("unsupported cloud input "+name);cloud_attributes.push_back({v.location,0,format,offset});}}
+        if(environment.stages[kind])vkDestroyShaderModule(device,environment.stages[kind],nullptr);
         environment.stages[kind]=shader;spvReflectDestroyShaderModule(&reflection);
     } catch(...){spvReflectDestroyShaderModule(&reflection);vkDestroyShaderModule(device,shader,nullptr);throw;}
 }

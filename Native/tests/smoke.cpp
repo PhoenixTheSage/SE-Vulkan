@@ -142,6 +142,29 @@ int main(int argc, char** argv) {
             SevkPresentationStats presentation{sizeof(SevkPresentationStats),SEVK_ABI_VERSION};
             ok(sevk_get_presentation_stats(context,&presentation),context);
             require(sizeof(presentation)==32 && presentation.swapchain==1 && presentation.surface_ready==1 && presentation.vsync==0 && presentation.mode<=VK_PRESENT_MODE_FIFO_RELAXED_KHR && presentation.images>=2 && presentation.generation>0,"actual HWND presentation state");
+            if (argc > 3 && std::strcmp(argv[3], "--verify-immediate-stability") == 0) {
+                const bool supported = presentation.mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
+                if (supported) {
+                    const auto generation = presentation.generation;
+                    SevkFrameInfo stableFrame{};
+                    identity(stableFrame.view_projection);
+                    for (unsigned i = 0; i < 8; ++i) {
+                        ok(sevk_begin_frame(context, &stableFrame), context);
+                        ok(sevk_end_frame(context), context);
+                    }
+                    ok(sevk_set_async_present(context, 0), context);
+                    ok(sevk_get_presentation_stats(context, &presentation), context);
+                    SevkStats stableStats{}; stableStats.size = sizeof(stableStats);
+                    ok(sevk_get_stats(context, &stableStats), context);
+                    require(presentation.mode == VK_PRESENT_MODE_IMMEDIATE_KHR && presentation.generation == generation,
+                        "forced immediate presentation retains the swapchain across frames");
+                    require(stableStats.validation_enabled && !stableStats.validation_errors && stableStats.presented_frames == 8,
+                        "forced immediate presents eight frames with clean validation");
+                }
+                sevk_destroy(context); context = nullptr;
+                DestroyWindow(window); UnregisterClassW(cls.lpszClassName, cls.hInstance);
+                return supported ? 0 : 77;
+            }
             auto initial_generation=presentation.generation;
             ok(sevk_resize(context,64,64,1),context);ok(sevk_get_presentation_stats(context,&presentation),context);
             require(presentation.vsync==1 && presentation.mode==VK_PRESENT_MODE_FIFO_KHR && presentation.generation>initial_generation,"VSync resize reports created FIFO swapchain");

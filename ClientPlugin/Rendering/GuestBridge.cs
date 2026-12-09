@@ -32,6 +32,10 @@ public static class GuestBridge
     public static object[] CaptureFrameInputs() => frameInputs == null ? null : new object[] {
         ((double[])frameInputs[0]).Clone(), ((float[])frameInputs[1]).Clone() };
     public static bool SetFrameEnvironment(byte[] packet) => current != null && current.GuestFrameEnvironment(packet);
+    public static int ProductDemandVersion() => current?.ProductDemandVersion() ?? 0;
+    public static uint RequiredProducts() => current?.RequiredProducts() ?? 0;
+    public static byte[] ProductDemandState() => current?.ProductDemandState();
+    public static bool SetProductDemand(long epoch, uint frame, uint products) => current?.SetProductDemand(epoch,frame,products) is true;
 
     /// <summary>True keeps stock solar glare. A celestial draw that owns glare sets this false.</summary>
     public static bool NativeSunGlare { get; private set; } = true;

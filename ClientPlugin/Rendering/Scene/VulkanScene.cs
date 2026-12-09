@@ -25,6 +25,70 @@ namespace ClientPlugin.Rendering.Scene
     /// </summary>
     public sealed partial class VulkanScene : MyScene, IDisposable
     {
+        internal double MotionMessageTime { get; set; }
+        private readonly Dictionary<uint, (RenderPoseHistory History, bool Local)> motion = new();
+        private readonly HashSet<uint> moving = new();
+        private readonly List<uint> settled = new();
+        internal long InterpolatedActorPoses { get; private set; }
+
+        internal void ResetMotion()
+        {
+            SampleMotion(false, 0, 0);
+            motion.Clear();
+        }
+
+        private void CaptureMotion(MyRenderMessageUpdateRenderObject update)
+        {
+            var data = update.Data;
+            if (!data.HasWorldMatrix && !data.HasLocalMatrix) return;
+            if (MotionMessageTime <= 0)
+            {
+                ForgetMotion(update.ID);
+                return;
+            }
+            bool local = data.HasLocalMatrix;
+            if (!motion.TryGetValue(update.ID, out var sample) || sample.Local != local)
+                sample = (default, local);
+            if (sample.History.Push(local ? (MatrixD)data.LocalMatrix : data.WorldMatrix, MotionMessageTime, true))
+                moving.Add(update.ID);
+            else
+                moving.Remove(update.ID);
+            motion[update.ID] = sample;
+        }
+
+        private void ForgetMotion(uint id)
+        {
+            motion.Remove(id);
+            moving.Remove(id);
+        }
+
+        internal void SampleMotion(bool enabled, double time, double elapsed)
+        {
+            foreach (uint id in moving)
+            {
+                var sample = motion[id];
+                var pose = sample.History.Sample(enabled ? time : 0, elapsed, out bool blended);
+                var actor = actors[id].Actor;
+                if (sample.Local)
+                {
+                    var local = (Matrix)pose;
+                    actor.SetRelativeTransform(ref local);
+                }
+                else actor.SetMatrix(ref pose);
+                if (blended) InterpolatedActorPoses++;
+                else settled.Add(id);
+            }
+            foreach (uint id in settled) moving.Remove(id);
+            settled.Clear();
+        }
+
+        internal void SetCameraFrustums(Vector3D position, BoundingFrustumD near, BoundingFrustumD far)
+        {
+            Environment.CameraPosition = position;
+            Next.Frustum = near;
+            Next.LightFarFrustum = far;
+        }
+
         public Func<uint,bool> HasEntityDecals {get;set;}
         private sealed class ActorData
         {
@@ -281,7 +345,7 @@ namespace ClientPlugin.Rendering.Scene
                     {
                         if (update.Data.HasWorldMatrix) update.Data.HasLocalMatrix = false;
                         ActorData updated;
-                        if (actors.TryGetValue(update.ID, out updated)){if(update.Data.HasLocalAABB){updated.ModelBoundsOwned=false;if(!updated.Actor.HasLocalAabb || updated.Actor.LocalAabb!=update.Data.LocalAABB)MarkGeometry(updated);}updated.Actor.SetTransforms(update.Data);}
+                        if (actors.TryGetValue(update.ID, out updated)){CaptureMotion(update);if(update.Data.HasLocalAABB){updated.ModelBoundsOwned=false;if(!updated.Actor.HasLocalAabb || updated.Actor.LocalAabb!=update.Data.LocalAABB)MarkGeometry(updated);}updated.Actor.SetTransforms(update.Data);}
                     }
                     finally { update.Data.Clean(); }
                     return true;
@@ -313,7 +377,10 @@ namespace ClientPlugin.Rendering.Scene
                     var parenting = (MyRenderMessageSetParentCullObject)message;
                     ActorData child, parent;
                     if (actors.TryGetValue(parenting.ID, out child) && actors.TryGetValue(parenting.CullObjectID, out parent))
+                    {
+                        ForgetMotion(parenting.ID);
                         SetActorParent(parent.Actor, child.Actor, parenting.ChildToParent);
+                    }
                     return true;
                 case MyRenderMessageEnum.UpdateRenderComponent:
                     var component = (MyRenderMessageUpdateComponent)message;
@@ -376,8 +443,8 @@ namespace ClientPlugin.Rendering.Scene
                         instanceFields.Events|=EventEnsureOld;
                         instanceFields.InstanceStart = set.InstanceStart;
                         instanceFields.InstanceCount = set.InstanceCount;
-                        instanceActor.ModelBoundsOwned=false;
-                        instanceActor.Actor.SetLocalAabb(set.LocalAabb);
+                        // SE 1.211 stock applies the message AABB only when it is valid (Min.X <= Max.X).
+                        if(set.LocalAabb.Min.X<=set.LocalAabb.Max.X){instanceActor.ModelBoundsOwned=false;instanceActor.Actor.SetLocalAabb(set.LocalAabb);}
                         MarkGeometry(instanceActor);
                         if (set.InstanceData != null)
                         {
@@ -1105,6 +1172,7 @@ namespace ClientPlugin.Rendering.Scene
 
         private void Remove(uint id)
         {
+            ForgetMotion(id);
             ActorData actor;
             if (actors.TryGetValue(id, out actor))
             {
@@ -1124,6 +1192,8 @@ namespace ClientPlugin.Rendering.Scene
 
         public override void Clear()
         {
+            motion.Clear();
+            moving.Clear();
             WriteGpuVisibleProfile();
             // Unload runs with Build joined: flush the queued Build work and act on Build state directly.
             LatchBuildOps();FlushBuildOps();bool wasBuilding=building;building=true;

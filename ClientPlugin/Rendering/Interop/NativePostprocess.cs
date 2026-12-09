@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using ClientPlugin.Rendering.Shaders;
+using ClientPlugin.Bootstrap;
+using VRageRender;
 
 namespace ClientPlugin.Rendering.Interop;
 public sealed partial class NativeBackend
@@ -9,6 +11,8 @@ public sealed partial class NativeBackend
     private PostprocessFunctions postApi;
     private PostprocessFunctions PostApi=>postApi??(postApi=new PostprocessFunctions(GetSymbol));
     public readonly Dictionary<uint,ShaderMetadata> PostprocessLayouts=new();
+    private byte[][] shadowQualityModules;
+    private int shadowQuality=2;
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]private delegate int HbaoJitterFn(IntPtr ctx,float[] values,uint count);
     private HbaoJitterFn hbaoJitter;
     public void InitializeHbaoJitter(int? randomSeed=null){
@@ -22,21 +26,38 @@ public sealed partial class NativeBackend
         postprocessLibrary=library;
         InitializeHbaoJitter();
         for(uint i=0;i<PostprocessShaderVariants.Stages.Length;i++){var artifact=library.Load(PostprocessShaderVariants.Stages[i]);var bytes=SpirvRuntimeModule.FromArtifact(artifact);Check(PostApi.Init(context,i,bytes,(ulong)bytes.Length),context);PostprocessLayouts[i]=artifact.Layout;}
+        const int hbaoVariants = 16;
+        using(var progress = new ShaderStartupProgress("Ambient occlusion", hbaoVariants))
         using(var compiler=VulkanShaderCompiler.CreateBundled(System.IO.Path.Combine(resourceCacheDirectory,"HbaoBorder")))
         using(var batch=compiler.CreateBatch(library.HbaoBorderRequest(PostprocessShaderVariants.Stages[36]).ContentDirectory)){
-            for(uint variant=0;variant<16;variant++){
+            for(uint variant=0;variant<hbaoVariants;variant++){
                 var artifact=VulkanShaderArtifact.FromCompilation(batch.Compile(library.HbaoBorderRequest(PostprocessShaderVariants.Stages[36+variant])),"hbao-negative-border-"+variant);
                 if(artifact.Layout.SourceTransform!=HbaoBorderShaderAdapter.Contract || artifact.Layout.BaseSpirvSha256==null)throw new System.IO.InvalidDataException("HBAO border provenance missing.");
                 var bytes=SpirvRuntimeModule.FromArtifact(artifact);Check(PostApi.Init(context,128+variant,bytes,(ulong)bytes.Length),context);
+                progress.Advance();
             }
         }
         for(uint i=0;i<HighlightShaderVariants.Blurs.Length;i++){var artifact=library.Load(HighlightShaderVariants.Blurs[i]);var bytes=SpirvRuntimeModule.FromArtifact(artifact);Check(PostApi.Init(context,62+i,bytes,(ulong)bytes.Length),context);PostprocessLayouts[62+i]=artifact.Layout;}
         for(uint i=0;i<PostprocessShaderVariants.ShadowBlurs.Length;i++){var a=library.Load(PostprocessShaderVariants.ShadowBlurs[i]);var b=SpirvRuntimeModule.FromArtifact(a);Check(PostApi.Init(context,126+i,b,(ulong)b.Length),context);PostprocessLayouts[126+i]=a.Layout;}
-        var shadow=SpirvRuntimeModule.FromArtifact(library.Load("76fcba14c7221e345e678f03aa4620250f69f7c39d6ea83ed764123721fcbf89"));Check(PostApi.Shadows(context,shadow,(ulong)shadow.Length),context);
+        shadowQualityModules=Array.ConvertAll(new[]{
+            "c5c23ee56ed88764cd3133f7cc9ebab5ab0158e8f14b341ca352bf2267ddabde",
+            "a7343b8029919e5a7dbd6410f0384070f4b7ee3a976f57955758f901f9b04605",
+            "2aace5406483b37818cf7a07441f86f7a764f65726e56d0ee584732515e2681e"
+        },id=>SpirvRuntimeModule.FromArtifact(library.Load(id)));
+        var shadow=shadowQualityModules[2];Check(PostApi.Shadows(context,shadow,(ulong)shadow.Length),context);
+        shadowQuality=2;
         InitializeShadowUsage(SpirvRuntimeModule.FromArtifact(library.Load("e3018f2ed8a28163358b30cf04ed44894f1cd2c8571abdab7256bd0aa4744457")));
     }
     public void SetPostprocess(NativePostprocessConfig config)=>Check(PostApi.Set(context,ref config),context);
     public void SetShadowOptions(bool blur)=>Check(PostApi.Options(context,blur?1u:0),context);
+    public void SetShadowFilterQuality(MyRenderQualityEnum quality)
+    {
+        int tier=quality==MyRenderQualityEnum.LOW?0:quality==MyRenderQualityEnum.NORMAL?1:2;
+        if(tier==shadowQuality)return;
+        var module=shadowQualityModules[tier];
+        Check(PostApi.Shadows(context,module,(ulong)module.Length),context);
+        shadowQuality=tier;
+    }
     public void SetShadowQuality(uint resolution,float bias)=>Check(PostApi.Quality(context,resolution,bias),context);
     public void SetHbao(NativeHbaoConfig config)=>Check(PostApi.Hbao(context,ref config),context);
     public NativePostprocessStats GetPostprocessStats(){var result=new NativePostprocessStats{Size=(uint)Marshal.SizeOf(typeof(NativePostprocessStats)),AbiVersion=AbiVersion};Check(PostApi.Stats(context,ref result),context);return result;}

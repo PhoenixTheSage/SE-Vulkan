@@ -204,6 +204,9 @@ if(WIN32)
   target_link_libraries(sevk_smoke PRIVATE user32)
   add_test(NAME hwnd_presentation COMMAND sevk_smoke "${CMAKE_BINARY_DIR}/shaders" --window)
   set_tests_properties(hwnd_presentation PROPERTIES SKIP_RETURN_CODE 77)
+  add_test(NAME hwnd_immediate_stability COMMAND sevk_smoke "${CMAKE_BINARY_DIR}/shaders" --window --verify-immediate-stability)
+  set_tests_properties(hwnd_immediate_stability PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77
+    ENVIRONMENT "SE_VULKAN_PRESENT_MODE=immediate;SE_VULKAN_ASYNC_SUBMIT=1;SE_VULKAN_ASYNC_PRESENT=1;SE_VULKAN_DECOUPLED_PRESENT=1")
   add_test(NAME hwnd_async_submit_presentation COMMAND "${CMAKE_COMMAND}"
     "-DSMOKE=$<TARGET_FILE:sevk_smoke>" "-DSHADERS=${CMAKE_BINARY_DIR}/shaders"
     "-DREPORT=${CMAKE_BINARY_DIR}/hwnd-async-submit-$<CONFIG>.json"

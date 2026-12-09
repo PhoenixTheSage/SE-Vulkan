@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Reflection;
 using System.Text.Json;
 using ClientPlugin.Bootstrap;
@@ -123,6 +123,14 @@ public sealed partial class Plugin : IPlugin
     static bool frameVoxelObject;
     static bool frameTextureValidation;
     static long drawStarted, previousPresent,profileFrameSequence;
+    static readonly PropertyInfo GameActiveProperty=AccessTools.Property(typeof(MySandboxGame),"IsActive");
+    static long activeWindowSamples,inactiveWindowSamples,unknownWindowSamples;
+    static void SampleWindowActivity()
+    {
+        if(GameActiveProperty?.PropertyType!=typeof(bool)){Interlocked.Increment(ref unknownWindowSamples);return;}
+        bool active=(bool)GameActiveProperty.GetValue(GameActiveProperty.GetMethod.IsStatic?null:MySandboxGame.Static);
+        if(active)Interlocked.Increment(ref activeWindowSamples);else Interlocked.Increment(ref inactiveWindowSamples);
+    }
     readonly Stopwatch lifetime = Stopwatch.StartNew();
     Harmony harmony;
     string reports, world, expected;
@@ -337,6 +345,7 @@ public sealed partial class Plugin : IPlugin
         if(gpuAdmissionSnapshot==null&&__instance is MyVulkanRender&&Environment.GetEnvironmentVariable("SE_VULKAN_GPU_OPAQUE_TIMING")=="1")gpuAdmissionSnapshot=AuditGpuAdmission((VulkanScene)SceneField.GetValue(__instance));
         ObserveWorkloadDiagnostics(__instance);if(captureWorkloadFrame){workloadSnapshot=__instance is MyVulkanRender?AuditVulkan(__instance):AuditDx11();captureWorkloadFrame=false;}
         var native=__instance is MyVulkanRender?(NativeBackend)BackendField.GetValue(__instance):null;
+        SampleWindowActivity();
         // Pipelined Vulkan samples in the Present prefix, so every native read here is frame time.
         // Timing and present samples are read every frame; auxiliary telemetry every stride frames.
         bool telemetry=native==null||RendererCpuProfiler.Enabled||++telemetryCounter%TelemetryStride==0;
@@ -385,7 +394,14 @@ public sealed partial class Plugin : IPlugin
         MyRenderProxy.TakeScreenshot(Vector2.One,Path.Combine(folder,burstTaken.ToString("D3")+".png"),debug:false,ignoreSprites:false,showNotification:false);burstTaken++;}
     public void Update()
     {
+        AnomalyConsumerDemand.Update(false);
         if (finished) return;
+        // Config is reloaded after plugin Init. Dismiss only these startup notices
+        // in the launcher-guarded private fixture, before accepting scene samples.
+        MySandboxGame.Config.GDPRConsent=false; // Private harness profile: disable telemetry prompts.
+        MySandboxGame.Config.WelcomScreenCurrentStatus=MyConfig.WelcomeScreenStatus.AlreadySeen;
+        MyScreenManager.GetFirstScreenOfType<Sandbox.Game.Screens.MyGuiScreenWelcomeScreen>()?.CloseScreenNow();
+        MyScreenManager.GetFirstScreenOfType<Sandbox.Game.Screens.MyGuiScreenGDPR>()?.CloseScreenNow();
         if(Uncapped)LiftFrameRateCap();
         if(BurstFrames>0)CaptureBurst();
         try
@@ -434,6 +450,13 @@ public sealed partial class Plugin : IPlugin
     void Finish()
     {
         sampling=false;finished=true;
+        File.WriteAllText(Path.Combine(reports,"gui-screens.json"),JsonSerializer.Serialize(MyScreenManager.Screens.Select(screen=>new {Type=screen.GetType().FullName,State=screen.State.ToString()}).ToArray()));
+        File.WriteAllText(Path.Combine(reports,"anomaly-demand.txt"),AnomalyConsumerDemand.Status());
+        File.WriteAllText(Path.Combine(reports,"window-activity.json"),JsonSerializer.Serialize(new{Active=activeWindowSamples,Inactive=inactiveWindowSamples,Unknown=unknownWindowSamples}));
+        var captureHeader=File.ReadAllBytes(Path.Combine(reports,"view.png"));
+        int captureWidth=System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(captureHeader.AsSpan(16,4));
+        int captureHeight=System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(captureHeader.AsSpan(20,4));
+        File.WriteAllText(Path.Combine(reports,"capture-size.json"),JsonSerializer.Serialize(new{Width=captureWidth,Height=captureHeight}));
         if(nativeCriticalEnabled){lock(Gate){WriteCriticalEvidence(Frames.Count);WriteSampleCensus(Frames.Count);}}
         WriteGcWindow();WriteFrameStateAudit();
         WriteBenchmarkFrameAudit();
@@ -468,7 +491,7 @@ public sealed partial class Plugin : IPlugin
         File.WriteAllText(Path.Combine(reports,"vulkan-status.txt"),VulkanDiagnostics.Report());
         if(expected=="Vulkan"){GeometryStorageStats storage;lock(Gate)storage=geometryStorage;File.WriteAllText(Path.Combine(reports,"geometry-storage.json"),JsonSerializer.Serialize(storage,new JsonSerializerOptions{IncludeFields=true,WriteIndented=true}));}
         if(BulkModelFrames.Count>0){var rows=BulkModelFrames.ToArray();var averages=typeof(NativeModelGroupStats).GetFields().Where(f=>f.Name!="Size"&&f.Name!="AbiVersion").ToDictionary(f=>f.Name,f=>rows.Average(v=>Convert.ToDouble(f.GetValue(v))));File.WriteAllText(Path.Combine(reports,"bulk-models.json"),JsonSerializer.Serialize(new{Frames=rows.Length,Averages=averages},new JsonSerializerOptions{WriteIndented=true}));}
-        if(PresentSamples.Count>0){var rows=PresentSamples.ToArray();var values=rows.Where(r=>r.IntervalNs>0).Select(r=>r.IntervalNs/1e6).OrderBy(v=>v).ToArray();double Q(double q)=>values[(int)Math.Ceiling(q*values.Length)-1];File.WriteAllText(Path.Combine(reports,"present-completions.json"),JsonSerializer.Serialize(new{Samples=rows.Length,LostSamples=lostPresentSamples,MeanMs=values.Average(),P95Ms=Q(.95),P99Ms=Q(.99),FirstSequence=rows.First().Sequence,LastSequence=rows.Last().Sequence,Scope="Actual queue-present call completion intervals; no scanout claim and no wait for unfinished present. Benchmark telemetry enabled equally for comparison phases."},new JsonSerializerOptions{WriteIndented=true}));}
+        if(PresentSamples.Count>0){var rows=PresentSamples.ToArray();var values=rows.Where(r=>r.IntervalNs>0).Select(r=>r.IntervalNs/1e6).OrderBy(v=>v).ToArray();double Q(double q)=>values[(int)Math.Ceiling(q*values.Length)-1];File.WriteAllText(Path.Combine(reports,"present-completions.json"),JsonSerializer.Serialize(new{Samples=rows.Length,LostSamples=lostPresentSamples,IntervalsMs=values,MeanMs=values.Average(),P95Ms=Q(.95),P99Ms=Q(.99),FirstSequence=rows.First().Sequence,LastSequence=rows.Last().Sequence,Scope="Actual queue-present call completion intervals; no scanout claim and no wait for unfinished present. Benchmark telemetry enabled equally for comparison phases."},new JsonSerializerOptions{WriteIndented=true}));}
         if(JobStatsFirst!=null&&JobStatsLast!=null)try{WriteJobStats(reports);}catch(MissingMethodException){}catch(TypeLoadException){}
         if(PresentFlows.Count>1){NativePresentFlowStats[] flow;lock(Gate)flow=PresentFlows.ToArray();var first=flow[0];var last=flow[flow.Length-1];ulong completed=last.CompletedCalls-first.CompletedCalls,intervals=last.TotalIntervalNs-first.TotalIntervalNs;File.WriteAllText(Path.Combine(reports,"present-flow.json"),JsonSerializer.Serialize(new{Frames=flow.Length,Enabled=asyncPresentEnabled,CompletedCalls=completed,CompletionIntervalMeanMs=completed>0?intervals/(double)completed/1000000:-1,CompletedPresentCallFps=intervals>0?completed*1e9/intervals:0,MeanCallMs=completed>0?(last.TotalCallNs-first.TotalCallNs)/(double)completed/1000000:-1,First=first,Last=last,Scope="Native vkQueuePresentKHR call completion cadence, not scanout FPS. Counts may lag submitted frames by one. Distinct from render-thread EndFrame return cadence; GPU and completed present throughput must be verified."},new JsonSerializerOptions{IncludeFields=true,WriteIndented=true}));}
         if(expected=="Vulkan"&&RendererCpuProfiler.Enabled)
@@ -531,6 +554,11 @@ public sealed partial class Plugin : IPlugin
             var profiler=typeof(MyVulkanRender).Assembly.GetType("ClientPlugin.Diagnostics.FrameProfiler",throwOnError:true);
             NativePresentationStats presentation;lock(Gate)presentation=presentationState;
             File.WriteAllText(Path.Combine(reports,"presentation-state.json"),JsonSerializer.Serialize(presentation,new JsonSerializerOptions{IncludeFields=true,WriteIndented=true}));
+            var effectiveSettings = ClientPlugin.Bootstrap.AdvancedRenderingOptions.Definitions.ToDictionary(
+                option => option.Id,
+                option => ClientPlugin.Bootstrap.AdvancedRenderingOptions.EffectiveValue(option.Id));
+            File.WriteAllText(Path.Combine(reports, "effective-vulkan-settings.json"),
+                JsonSerializer.Serialize(effectiveSettings, new JsonSerializerOptions { WriteIndented = true }));
             object view=profiler.GetMethod("Capture",BindingFlags.Public|BindingFlags.Static).Invoke(null,new object[]{false});
             File.WriteAllText(Path.Combine(reports,"frame-profile.json"),JsonSerializer.Serialize(view,view.GetType(),new JsonSerializerOptions{IncludeFields=true,WriteIndented=true}));
         }

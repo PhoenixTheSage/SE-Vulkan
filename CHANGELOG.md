@@ -1,7 +1,18 @@
 # SE-Vulkan changelog
 
-## Unreleased
+## 1.8.0 — 2026-12-09
 
+SE 1.211.019 compatibility, smoother frame pacing and faster startup.
+
+- Add a Vulkan render-thread frame-rate waiter and a SmoothFrames settings screen; sample committed simulation poses one tick behind through a render-only pose history.
+- Warm the shader catalog and Windows performance-counter caches during Pulsar's patch pass to shorten startup, with shader startup progress reporting.
+- Honor Anomaly consumer demand for owned products and add product-demand GPU and harness regressions.
+- Add VS Code tasks to rebuild all SE plugins.
+
+- Rebind the vanilla shader catalog to the 1.211.019 `VRage.Render11.dll`. All 217 shader sources and the renderer's permutation inputs are unchanged from 1.210.014, so the 20,736-variant catalog and its supplements stay valid; the previous archive is kept as `catalog.xml.gz.se1210014.bak`.
+- Handle the three new render messages: `UpdateGeneratedTexture` rewrites a live generated texture as stock does, while `Dx12FeatureMenu` and `SetCullObjectBody` are baseline no-ops (DX11 ignores them). Message catalog, coverage script and `RenderMessages.json` now list 150 kinds.
+- Follow the camera for billboards parented to `MyBillboard.PARENT_ID_CAMERA`, matching stock `MyBillboardRenderer.TryGetParentMatrix`; these were previously dropped as having no parent actor.
+- Apply `SetInstanceBuffer` local AABBs only when they are valid, matching the 1.211 stock handler.
 - Give skinned characters bone motion vectors through Anomaly GBuffer velocity owners, matching DX11: each skinned draw binds last frame's bone palette (t16) so limbs and held tools no longer ghost under temporal upscalers.
 - Cover skinned characters in the native object-motion replay used without an Anomaly velocity owner (native FSR, DLSS, frame generation). They previously had no motion vectors there at all; the replay now re-skins them with this frame's and last frame's bone palettes.
 

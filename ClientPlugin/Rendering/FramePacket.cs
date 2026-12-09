@@ -21,6 +21,7 @@ internal sealed class FramePacket
     public MyEnvironmentLightData Light;
     public MyTextureDebugMultipliers TextureMultipliers;
     public MyRenderSettings RenderConfiguration;
+    public bool PostProcessingEnabled;
     public MyRenderDeviceSettings DeviceSettings;
     public Vector2I BackBuffer;
     public long GameplayFrame;

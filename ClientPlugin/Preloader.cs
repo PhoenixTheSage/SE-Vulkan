@@ -17,10 +17,13 @@ public sealed class Preloader
     private const string Stamp = "SE_Vulkan_Factory_ABI_1";
     public static void Initialize()
     {
+        WindowsCounterWarmup.Start();
         // Never condition this on user configuration: that path exists only once the game initializes its filesystem.
         // The factory is permanent while enabled; backend choice is read on every launch.
         if (!PulsarCompatibility.DisableLazyCache())
             BackendRuntime.SetHook(false, "Not inspected", "Pulsar LazyPreload flag could not be disabled; selection will remain DX11.");
+        else
+            ShaderCatalogWarmup.Start();
     }
     public static void Patch(AssemblyDefinition assembly)
     {

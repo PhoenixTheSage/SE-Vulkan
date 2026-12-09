@@ -1,6 +1,6 @@
 # Installed vanilla shader suite
 
-The catalog covers the current Space Engineers 1.210.014 PC renderer's installed shaders. Its scope is **SPIR-V compilation, validation and reflected layouts**. Native render-pass integration and visual verification are independent milestones. The Creative world now uses stock material/depth/lighting shaders with native HDR/depth composition; sprites and billboards retain their existing native paths.
+The catalog covers the current Space Engineers 1.211.019 PC renderer's installed shaders. All 217 shader/include/configuration files and the renderer's permutation inputs are unchanged from 1.210.014 (only the `TargetPlatform` enum moved to `VRage.Render`), so the 1.210.014 catalog was rebound to the 1.211.019 `VRage.Render11.dll` hash rather than recompiled; `build-shader-suite.ps1 -Package` reproduces it from scratch. Its scope is **SPIR-V compilation, validation and reflected layouts**. Native render-pass integration and visual verification are independent milestones. The Creative world now uses stock material/depth/lighting shaders with native HDR/depth composition; sprites and billboards retain their existing native paths.
 
 ## Inventory and reproduction
 

@@ -79,9 +79,14 @@ internal static class Program
             var restored = store.Load(out string warning);
             Check(warning == "" && restored.RequestedBackend == RendererBackend.Vulkan && restored.RetryGeneration == 2 && restored.EnableValidation, "atomic replacement round trips backend and validation");
             var exclusiveConfig = new BackendConfiguration { RequestedBackend = RendererBackend.Vulkan, ExclusiveFullscreen = true };
+            Check(restored.RenderFrameRate == 0 && restored.InterpolateMotion, "old configs default to monitor refresh and interpolation");
+            exclusiveConfig.RenderFrameRate = -1;
+            exclusiveConfig.InterpolateMotion = false;
             Check(exclusiveConfig.Copy().ExclusiveFullscreen, "exclusive fullscreen preference survives configuration copy");
             store.Save(exclusiveConfig);
-            Check(store.Load(out warning).ExclusiveFullscreen && warning == "", "exclusive fullscreen preference round trips");
+            var displayPreferences = store.Load(out warning);
+            Check(displayPreferences.ExclusiveFullscreen && warning == "", "exclusive fullscreen preference round trips");
+            Check(displayPreferences.RenderFrameRate == -1 && !displayPreferences.InterpolateMotion, "uncapped and interpolation preferences round trip");
             Check(WindowModeChoice.Offer(true, false, true) && !WindowModeChoice.Offer(false, false, true) && !WindowModeChoice.Offer(true, true, true), "exclusive fullscreen is offered only for Vulkan on Windows when fullscreen is listed");
             Check(WindowModeChoice.StoredMode(WindowModeChoice.ExclusiveKey) == 2 && WindowModeChoice.WantsExclusive(WindowModeChoice.ExclusiveKey) && WindowModeChoice.StoredMode(1) == 1, "exclusive dropdown stores the game's Fullscreen mode");
             Check(WindowModeChoice.DropdownKey(2, true, true) == WindowModeChoice.ExclusiveKey && WindowModeChoice.DropdownKey(2, true, false) == 2 && WindowModeChoice.DropdownKey(2, false, true) == 2, "DX11 hides exclusive fullscreen and shows regular Fullscreen");
@@ -296,5 +301,14 @@ internal static class Program
             Preloader.Patch(changed);
             Check(!BackendRuntime.HookReady && method.Body.Instructions.Any(i => i.OpCode == OpCodes.Newobj && i.Operand is MethodReference m && m.DeclaringType.FullName == "VRageRender.MyDX11Render"), "changed game or conflicting prepatch keeps original DX11 construction");
         }
+    }
+}
+
+// These tests exercise the Cecil hook and bootstrap state without loading the game shader catalog.
+namespace ClientPlugin.Bootstrap
+{
+    internal static class ShaderCatalogWarmup
+    {
+        internal static void Start() { }
     }
 }

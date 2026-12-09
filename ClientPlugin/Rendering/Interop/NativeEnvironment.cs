@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using ClientPlugin.Rendering.Shaders;
+using VRageRender;
 
 namespace ClientPlugin.Rendering.Interop;
 public sealed partial class NativeBackend
@@ -9,10 +10,24 @@ public sealed partial class NativeBackend
     private EnvironmentFunctions environmentApi;
     private EnvironmentFunctions EnvironmentApi=>environmentApi??(environmentApi=new EnvironmentFunctions(GetSymbol));
     public readonly Dictionary<uint,ShaderMetadata> EnvironmentLayouts=new Dictionary<uint,ShaderMetadata>();
+    private readonly byte[][][] atmosphereQualityModules=new byte[3][][];
+    private int atmosphereQuality=2;
     public void ConfigureEnvironment(VulkanShaderLibrary library)
     {
         for(uint i=0;i<EnvironmentShaderVariants.Stages.Length;++i){var artifact=library.Load(EnvironmentShaderVariants.Stages[i]);var bytes=SpirvRuntimeModule.FromArtifact(artifact);Check(EnvironmentApi.Init(context,i,bytes,(ulong)bytes.Length),context);EnvironmentLayouts[i]=artifact.Layout;}
         var probe=library.Load("1bb6f40fef889661d4a74d17f3dc6c2cdfbc083270382103ff395321ada20f05");var module=SpirvRuntimeModule.FromArtifact(probe);Check(EnvironmentApi.Init(context,9,module,(ulong)module.Length),context);EnvironmentLayouts[9]=probe.Layout;
+        atmosphereQualityModules[2]=new[]{SpirvRuntimeModule.FromArtifact(library.Load(EnvironmentShaderVariants.Stages[1])),module};
+        for(int i=0;i<2;++i)atmosphereQualityModules[i]=Array.ConvertAll(EnvironmentShaderVariants.AtmosphereQuality[i],id=>SpirvRuntimeModule.FromArtifact(library.Load(id)));
+        atmosphereQuality=2;
+    }
+    public void SetAtmosphereQuality(MyRenderQualityEnum quality)
+    {
+        int tier=quality==MyRenderQualityEnum.LOW?0:quality==MyRenderQualityEnum.NORMAL?1:2;
+        if(tier==atmosphereQuality)return;
+        var modules=atmosphereQualityModules[tier];
+        Check(EnvironmentApi.Init(context,1,modules[0],(ulong)modules[0].Length),context);
+        Check(EnvironmentApi.Init(context,9,modules[1],(ulong)modules[1].Length),context);
+        atmosphereQuality=tier;
     }
     public void QueueEnvironment(List<NativeEnvironmentDraw> draws){foreach(var draw in draws)if(draw.Constants==null || draw.Constants.Length!=144)throw new ArgumentException("Stock environment constants must contain 144 bytes.");Check(EnvironmentApi.Queue(context,draws.ToArray(),(uint)draws.Count),context);}
     private void ClearEnvironmentPackets(){if(WorldReady)Check(EnvironmentApi.Queue(context,null,0),context);}

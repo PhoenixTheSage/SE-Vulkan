@@ -173,7 +173,7 @@ struct Buffer { VkBuffer handle{}; VmaAllocation memory{}; void* mapped{}; VkDev
 thread_local const Buffer* active_buffer_destroy{};
 thread_local std::source_location active_buffer_destroy_source;
 struct Image { VkImage handle{}; VmaAllocation memory{}; VkImageView view{}; };
-struct Texture { Image image{}; VkDescriptorSet descriptor{}, sprite_descriptor{}; VkImageView attachment{}; uint32_t stream_width{},stream_height{},stream_format{}; uint32_t offscreen_width{},offscreen_height{},offscreen_levels{}; };
+struct Texture { Image image{}; VkDescriptorSet descriptor{}, sprite_descriptor{}; VkImageView attachment{}; std::array<VkImageView,2> detail_views{}; uint32_t stream_width{},stream_height{},stream_format{}; uint32_t offscreen_width{},offscreen_height{},offscreen_levels{}; };
 struct Mesh { Buffer vertices{}, indices{}; uint32_t index_count{}, vertex_stride{};
     VkDeviceSize vertex_offset{},index_offset{};uint32_t vertex_page{},index_page{};
     VmaVirtualAllocation vertex_allocation{},index_allocation{};
@@ -1113,7 +1113,23 @@ struct Renderer {uint32_t recipe_generation=1;
         if (t.descriptor) vkFreeDescriptorSets(device, descriptors, 1, &t.descriptor);
         if (t.sprite_descriptor) vkFreeDescriptorSets(device, descriptors, 1, &t.sprite_descriptor);
         if (t.attachment) vkDestroyImageView(device,t.attachment,nullptr);
+        for(auto view:t.detail_views)if(view)vkDestroyImageView(device,view,nullptr);
         destroy_image(t.image); t = {};
+    }
+    uint32_t model_mip_skip{};
+    VkImageView model_texture_view(uint64_t id) const {
+        const auto& texture=textures.at(id);
+        auto detail=model_mip_skip?texture.detail_views[model_mip_skip-1]:VK_NULL_HANDLE;
+        return detail?detail:texture.image.view;
+    }
+    void set_model_texture_quality(uint32_t skip) {
+        if(recording||skip>2)throw std::runtime_error("invalid model texture quality");
+        if(skip==model_mip_skip)return;
+        model_mip_skip=skip;
+        recycle_cached_materials();
+        opaque_stock.materials_dirty={true,true};
+        saved_shadows=false;shadow_image_mask=0;
+        std::fill(std::begin(spots.frozen_ready),std::end(spots.frozen_ready),0);
     }
     void release_geometry(std::vector<GeometryPage>& pages,uint32_t page,VmaVirtualAllocation allocation){
         auto& p=pages.at(page);vmaVirtualFree(p.block,allocation);VmaStatistics stats{};vmaGetVirtualBlockStatistics(p.block,&stats);
@@ -1842,8 +1858,9 @@ struct Renderer {uint32_t recipe_generation=1;
                 bool generated = (display_flags & 2) != 0;
                 // Display bit 32 (HdrRender AllowTearing) also prefers IMMEDIATE; DX11 tears only without vsync too.
                 bool tearing = (display_flags & 32) != 0;
-                // SE_VULKAN_PRESENT_MODE=immediate prefers IMMEDIATE without vsync (diagnostic: the present chain, C1).
-                if(const char* forced=std::getenv("SE_VULKAN_PRESENT_MODE");forced&&std::strcmp(forced,"immediate")==0)tearing=true;
+                // The diagnostic override below does not arm the display service.
+                // Otherwise BeginFrame treats it as a released tearing request
+                // and recreates an identical swapchain on every frame.
                 if ((generated || tearing) && std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_IMMEDIATE_KHR) != modes.end()) mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
                 else if (std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_MAILBOX_KHR) != modes.end()) mode = VK_PRESENT_MODE_MAILBOX_KHR;
                 else if (std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_IMMEDIATE_KHR) != modes.end()) mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
@@ -2046,6 +2063,15 @@ struct Renderer {uint32_t recipe_generation=1;
         try {
             std::memcpy(staging.mapped, data, static_cast<size_t>(bytes)); check(vmaFlushAllocation(allocator, staging.memory, 0, bytes), "flush texture staging");
             texture.image = make_image(width, height, selected, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT,mip_count);
+            if(width>32&&height>32&&mip_count>1){
+                VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+                view.image=texture.image.handle;view.viewType=VK_IMAGE_VIEW_TYPE_2D;view.format=selected;
+                for(uint32_t skip=1;skip<=2;++skip){
+                    uint32_t first=std::min(skip,mip_count-1);
+                    view.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,first,mip_count-first,0,1};
+                    check(vkCreateImageView(device,&view,nullptr,&texture.detail_views[skip-1]),"create model texture detail view");
+                }
+            }
             immediate([&](VkCommandBuffer cmd) {
                 barrier(cmd, texture.image.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT,
                     VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,mip_count);
@@ -2229,7 +2255,7 @@ struct Renderer {uint32_t recipe_generation=1;
         reflex_frame=reflex_output();reflex_deferred_primary=reflex_frame.parent!=0;
         if(!reflex_deferred_primary){VkCommandBufferBeginInfo begin{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO }; begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             check(vkBeginCommandBuffer(slot.command, &begin), "begin frame command"); frame_mark("frame begin");}
-        frame_meshes.clear(); frame_sprites.clear(); frame_lines[0].clear(); frame_lines[1].clear(); critical.open_recording(); recording=true; frame_owner=std::this_thread::get_id(); if(!build_stages)scene_owner.store(frame_owner,std::memory_order_relaxed); /* two build stages: the launch thread opens frames, stage A owns the scene */ guest.resources_open=true; lap(7); return 0;
+        frame_meshes.clear(); frame_sprites.clear(); frame_lines[0].clear(); frame_lines[1].clear(); critical.open_recording(); recording=true; frame_owner=std::this_thread::get_id(); if(!build_stages)scene_owner.store(frame_owner,std::memory_order_relaxed); /* two build stages: the launch thread opens frames, stage A owns the scene */ guest.resources_open=true; guest.demand_valid=false; lap(7); return 0;
     }
     // Acquires the slot's swapchain image. begin_frame (can_resize) recreates the swapchain on
     // OUT_OF_DATE and retries once; end_frame cannot resize an open frame, so it marks the surface
@@ -2963,6 +2989,7 @@ int32_t SEVK_CALL sevk_create(const SevkCreateInfo* info, void** context) {
     catch (...) { global_error = "unknown error creating Vulkan context"; delete renderer; return -1; }
 }
 int32_t SEVK_CALL sevk_set_texture_anisotropy(void* context, uint32_t samples) { return call(context, [&](Renderer& r) { r.set_anisotropy(samples); return 0; }); }
+int32_t SEVK_CALL sevk_set_model_texture_quality(void* context, uint32_t mip_skip) { return call(context,[&](Renderer& r){r.set_model_texture_quality(mip_skip);return 0;}); }
 int32_t SEVK_CALL sevk_resize(void* context, uint32_t width, uint32_t height, uint32_t vsync) { return call(context, [&](Renderer& r) { r.resize(width,height,vsync != 0); return 0; }); }
 int32_t SEVK_CALL sevk_resize_output(void* context,uint32_t width,uint32_t height,uint32_t logical_width,uint32_t logical_height,uint32_t vsync) { return call(context,[&](Renderer& r) { r.resize_output(width,height,logical_width,logical_height,vsync!=0);return 0; }); }
 int32_t SEVK_CALL sevk_set_exclusive_fullscreen(void* context, uint32_t enabled, void* monitor) { return call(context, [&](Renderer& r) {
@@ -3416,6 +3443,26 @@ int32_t SEVK_CALL sevk_guest_frame_environment(void* ctx,const SevkGuestEnvironm
     const auto copied=*environment;
     return call(ctx,[&](Renderer& r){r.guest_frame_environment(copied);return 0;});
 }
+uint32_t SEVK_CALL sevk_guest_product_demand_version(void){return 1;}
+int32_t SEVK_CALL sevk_guest_required_products(void* ctx){
+    return call(ctx,[](Renderer& r){return int32_t((r.ngx_active()||r.fsr_active()||(r.display_flags&(2|4))?33u:0u) | (r.gbuffer_velocity_probe?1u:0u));});
+}
+int32_t SEVK_CALL sevk_guest_product_demand_state(void* ctx,SevkGuestProductDemandState* state){
+    if(!state || state->size!=sizeof(*state) || state->abi_version!=1)return -1;
+    return call(ctx,[&](Renderer& r){
+        state->resource_epoch=r.guest.demand_epoch;state->frame_index=r.guest.demand_frame;
+        state->products=r.guest.demand_products;
+        state->valid=r.guest.demand_valid && r.guest.demand_frame==uint32_t(r.stats.submitted_frames);
+        state->motion_wanted=r.object_motion_wanted();return 0;
+    });
+}
+int32_t SEVK_CALL sevk_guest_product_demand(void* ctx,const SevkGuestProductDemand* demand){
+    static_assert(sizeof(SevkGuestProductDemand)==32,"guest demand packet is 32 bytes");
+    if(!demand || demand->size!=sizeof(*demand) || demand->abi_version!=1 ||
+        (demand->products&~127u) || demand->reserved[0] || demand->reserved[1])return -1;
+    const auto copied=*demand;
+    return call(ctx,[&](Renderer& r){r.guest_product_demand(copied);return 0;});
+}
 int32_t SEVK_CALL sevk_guest_execution_status(void* ctx,SevkGuestExecutionStatus* status){
     if(!status || status->size!=sizeof(*status) || status->abi_version!=SEVK_ABI_VERSION)return -1;
     return call(ctx,[&](Renderer& r){
@@ -3437,7 +3484,7 @@ int32_t SEVK_CALL sevk_guest_depth_views(void* ctx,const uint64_t* images,const 
 uint32_t SEVK_CALL sevk_guest_depth_ready(void* ctx){
     uint32_t ready=0;call(ctx,[&](Renderer& r){ready=r.guest.depth_ready;return 0;});return ready;
 }
-int32_t SEVK_CALL sevk_guest_reset(void* ctx){return call(ctx,[](Renderer& r){r.guest.passes.clear();r.guest.has_early_owned=r.guest.has_global_clear=false;r.clear_stage_bindings();++r.guest.catalog_epoch;return 0;});}
+int32_t SEVK_CALL sevk_guest_reset(void* ctx){return call(ctx,[](Renderer& r){r.guest.passes.clear();r.guest.demand_valid=false;r.guest.has_early_owned=r.guest.has_global_clear=false;r.clear_stage_bindings();++r.guest.catalog_epoch;return 0;});}
 uint32_t SEVK_CALL sevk_guest_catalog_mask(void* ctx){uint32_t mask=0;call(ctx,[&](Renderer& r){VkImageView v{};VkImage i{};uint32_t w{},h{};for(uint32_t b=0;b<3;b++)if(r.guest_catalog_view(0xFFFF00000000000Aull+b,v,i,w,h))mask|=1u<<b;return 0;});return mask;}
 int32_t SEVK_CALL sevk_guest_create_pipeline(void* ctx,const void* vs,uint64_t vs_bytes,const char* vs_entry,const void* ps,uint64_t ps_bytes,const char* ps_entry,uint64_t* pipeline){
     return call(ctx,[&](Renderer& r){if(!pipeline)throw std::runtime_error("null guest pipeline");*pipeline=r.guest_create_pipeline(vs,vs_bytes,vs_entry,ps,ps_bytes,ps_entry);return 0;});

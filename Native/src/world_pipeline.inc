@@ -212,7 +212,10 @@ WorldPipeline build_world_pipeline(uint32_t id,const void* vertex,uint64_t vb,co
 }
 void init_world_pipeline(uint32_t id,const void* vertex,uint64_t vb,const void* pixel,uint64_t pb){
     const uint32_t source_id=world_unfade(id);bool decal=world_blended_decal(id);
-    if(recording || id>=world.pipelines.size() || (!decal && (source_id>=116 || (source_id>=32 && (source_id%32)>=22) || (source_id>=86 && source_id<96) || (source_id>=96 && source_id%32>=20))))throw std::runtime_error("invalid world pipeline id/state");wait(next_completion);init_world_layouts();bool probe=source_id>=64 && source_id<86;if(probe)require_probe_format();bool highlight=source_id>=96 && source_id<116;if(highlight && !highlights.layout){highlights.layout=world_layout(true,false,false,true);highlights.pipeline_layout=world_pipeline_layout(highlights.layout);}if(probe && !probes.material_layout){probes.material_layout=world_layout(true,false,true);probes.material_pipeline_layout=world_pipeline_layout(probes.material_layout);}
+    if(recording || id>=world.pipelines.size() || (!decal && (source_id>=116 || (source_id>=32 && (source_id%32)>=22) || (source_id>=86 && source_id<96) || (source_id>=96 && source_id%32>=20))))throw std::runtime_error("invalid world pipeline id/state");
+    // The stock quality selector cannot replace a guest-owned pipeline.
+    if(world_voxel(source_id%32)&&!post.geometry.empty()&&post.geometry[2*id+1].generation)return;
+    wait(next_completion);init_world_layouts();bool probe=source_id>=64 && source_id<86;if(probe)require_probe_format();bool highlight=source_id>=96 && source_id<116;if(highlight && !highlights.layout){highlights.layout=world_layout(true,false,false,true);highlights.pipeline_layout=world_pipeline_layout(highlights.layout);}if(probe && !probes.material_layout){probes.material_layout=world_layout(true,false,true);probes.material_pipeline_layout=world_pipeline_layout(probes.material_layout);}
     uint32_t distance_fade_at=world.distance_fade_at;
     auto candidate=build_world_pipeline(id,vertex,vb,pixel,pb,distance_fade_at);
     world_destroy_pipeline(world.pipelines[id]);world.pipelines[id]=candidate;

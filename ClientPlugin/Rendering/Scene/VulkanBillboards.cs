@@ -34,7 +34,7 @@ namespace ClientPlugin.Rendering.Scene
         public VulkanBillboards(VulkanScene scene, NativeBackend backend) { this.scene = scene; this.backend = backend; }
 
         public void Draw(MySharedData shared){Collect(shared);Latch();Prepare();EmitPackets(backend.BillboardPackets);}
-        public void Latch(){(frame,collected)=(collected,frame);(matrices,collectedMatrices)=(collectedMatrices,matrices);(hiddenParent,collectedHidden)=(collectedHidden,hiddenParent);haveShared=collectedShared;}
+        public void Latch(){(frame,collected)=(collected,frame);(matrices,collectedMatrices)=(collectedMatrices,matrices);(hiddenParent,collectedHidden)=(collectedHidden,hiddenParent);haveShared=collectedShared;cameraWorld=collectedCameraWorld;}
         // Frame split (milestone 1): Apply collects at its end; Build appends what was generated since (flares) and emits.
         public void DrawCollected(){DrainGenerated(frame);Prepare();EmitPackets(backend.BillboardPackets);}
         // Fork (job graph, plan 2.2): the render thread collects at the serial point; a worker then runs
@@ -49,6 +49,8 @@ namespace ClientPlugin.Rendering.Scene
         // The collected frame's view-projections, copied so Build never reads the game's read buffer.
         private Dictionary<int, MyBillboardViewProjection> matrices = new Dictionary<int, MyBillboardViewProjection>(), collectedMatrices = new Dictionary<int, MyBillboardViewProjection>();
         private bool haveShared, collectedShared;
+        // The collected frame's camera world (stock InvViewD) for SE 1.211 camera-parented billboards.
+        private MatrixD cameraWorld = MatrixD.Identity, collectedCameraWorld = MatrixD.Identity;
         public long AheadFrames { get; private set; }
         public long AheadFallbacks { get; private set; }
         public static bool Verify = System.Environment.GetEnvironmentVariable("SE_VULKAN_EFFECTS_VERIFY") == "1";
@@ -79,7 +81,7 @@ namespace ClientPlugin.Rendering.Scene
         public void Collect(MySharedData shared)
         {
             var into = collected;
-            into.Clear(); collectedMatrices.Clear(); collectedShared = shared != null;
+            into.Clear(); collectedMatrices.Clear(); collectedShared = shared != null; collectedCameraWorld = scene.CameraWorld;
             if (shared != null)
             {
                 foreach (MyBillboard billboard in shared.Billboards.Read.Billboards) into.Add(Copy(billboard));
@@ -92,18 +94,24 @@ namespace ClientPlugin.Rendering.Scene
                 if(HudPreview==null)
                     HudPreview=new { b.Material,b.BlendType,b.Position0,b.Position1,b.Position2,b.Position3,b.Color,b.ColorIntensity,b.ParentID,b.CustomViewProjection };
             }
-            ResolveParents(into, collectedHidden);
+            ResolveParents(into, collectedHidden, collectedCameraWorld);
         }
         // Parented billboards follow a game actor that Apply moves and destroys: resolve them while collecting, into
         // world space, exactly as emission and the sort key did. A missing or hidden parent keeps its place in the
         // (unstable) sort and is skipped at emission.
         private HashSet<MyBillboard> hiddenParent = new HashSet<MyBillboard>(), collectedHidden = new HashSet<MyBillboard>();
-        private static void ResolveParents(List<MyBillboard> frame, HashSet<MyBillboard> hiddenParent)
+        private static void ResolveParents(List<MyBillboard> frame, HashSet<MyBillboard> hiddenParent, MatrixD cameraWorld)
         {
             hiddenParent.Clear();
             foreach (MyBillboard billboard in frame)
             {
                 if (billboard.ParentID == uint.MaxValue) continue;
+                if (billboard.ParentID == MyBillboard.PARENT_ID_CAMERA)
+                {
+                    billboard.ParentID = uint.MaxValue;
+                    ToCameraWorld(billboard, ref billboard.Position0, ref billboard.Position1, ref billboard.Position2, ref billboard.Position3, ref cameraWorld);
+                    continue;
+                }
                 MyActor actor = MyIDTracker<MyActor>.FindByID(billboard.ParentID);
                 billboard.ParentID = uint.MaxValue;
                 if (actor == null) { hiddenParent.Add(billboard); continue; }
@@ -138,7 +146,7 @@ namespace ClientPlugin.Rendering.Scene
             frame.Sort((a, b) =>
             {
                 int bucket = Bucket(a.BlendType).CompareTo(Bucket(b.BlendType));
-                return bucket != 0 ? bucket : Vector3D.DistanceSquared(WorldPosition(b), camera).CompareTo(Vector3D.DistanceSquared(WorldPosition(a), camera));
+                return bucket != 0 ? bucket : Vector3D.DistanceSquared(WorldPosition(b, cameraWorld), camera).CompareTo(Vector3D.DistanceSquared(WorldPosition(a, cameraWorld), camera));
             });
             frame.AddRange(hudFrame);
         }
@@ -156,7 +164,8 @@ namespace ClientPlugin.Rendering.Scene
                 if(billboard.CustomViewProjection!=-1){if(billboard.CustomViewProjection<0 || billboard.CustomViewProjection>=32 || !haveShared || !matrices.TryGetValue(billboard.CustomViewProjection,out var custom)){Unsupported++;continue;}billboardCamera=custom.CameraPosition;}
                 MyTransparentMaterial material = MyTransparentMaterials.GetMaterial(billboard.Material);
                 Vector3D a = billboard.Position0, b = billboard.Position1, c = billboard.Position2, d = billboard.Position3;
-                if (billboard.ParentID != uint.MaxValue)
+                if (billboard.ParentID == MyBillboard.PARENT_ID_CAMERA) ToCameraWorld(billboard, ref a, ref b, ref c, ref d, ref cameraWorld);
+                else if (billboard.ParentID != uint.MaxValue)
                 {
                     MyActor actor = MyIDTracker<MyActor>.FindByID(billboard.ParentID);
                     if (actor == null || !VulkanScene.IsVisible(actor)) continue;
@@ -231,9 +240,21 @@ namespace ClientPlugin.Rendering.Scene
             return true;
         }
         private static int Bucket(MyBillboard.BlendTypeEnum blend) => blend == MyBillboard.BlendTypeEnum.AdditiveBottom ? 0 : blend == MyBillboard.BlendTypeEnum.Standard ? 1 : (int)blend;
-        private static Vector3D WorldPosition(MyBillboard billboard)
+        // SE 1.211 MyBillboardRenderer.TryGetParentMatrix: a PARENT_ID_CAMERA billboard follows the main camera (InvViewD)
+        // when it uses the main view projection; with a custom view projection its positions stay untransformed.
+        private static void ToCameraWorld(MyBillboard billboard, ref Vector3D a, ref Vector3D b, ref Vector3D c, ref Vector3D d, ref MatrixD cameraWorld)
+        {
+            if (billboard.CustomViewProjection != -1) return;
+            a = Vector3D.Transform(a, cameraWorld);
+            if (billboard.LocalType == MyBillboard.LocalTypeEnum.Line) b = Vector3D.TransformNormal(b, cameraWorld);
+            else if (billboard.LocalType == MyBillboard.LocalTypeEnum.Custom)
+            { b = Vector3D.Transform(b, cameraWorld); c = Vector3D.Transform(c, cameraWorld); d = Vector3D.Transform(d, cameraWorld); }
+        }
+        private static Vector3D WorldPosition(MyBillboard billboard, MatrixD cameraWorld)
         {
             if (billboard.ParentID == uint.MaxValue) return billboard.Position0;
+            if (billboard.ParentID == MyBillboard.PARENT_ID_CAMERA)
+                return billboard.CustomViewProjection == -1 ? Vector3D.Transform(billboard.Position0, cameraWorld) : billboard.Position0;
             MyActor actor = MyIDTracker<MyActor>.FindByID(billboard.ParentID);
             return actor == null ? billboard.Position0 : Vector3D.Transform(billboard.Position0, actor.WorldMatrix);
         }

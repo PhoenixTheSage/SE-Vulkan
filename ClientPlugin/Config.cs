@@ -37,6 +37,18 @@ public sealed class Config : INotifyPropertyChanged
         AdvancedRendering.Set(id, enabled);
         Changed(nameof(AdvancedRendering));
     }
+    internal int RenderFrameRate
+    {
+        get => values.RenderFrameRate;
+        set { if (values.RenderFrameRate == value) return; values.RenderFrameRate = value; Changed(); }
+    }
+    internal bool InterpolateMotion
+    {
+        get => values.InterpolateMotion;
+        set { if (values.InterpolateMotion == value) return; values.InterpolateMotion = value; Changed(); }
+    }
+    [Button("Smooth Frames", "Set the Vulkan frame cap and interpolate motion between simulation ticks.")]
+    public void ShowSmoothFrames() => SmoothFramesScreen.Show();
     [Button("Advanced", "Configure Vulkan rendering and scheduling. Changes apply at the next game restart.")]
     public void ShowAdvanced() => AdvancedRenderingPage.Show();
     [Button("Show Status", "Show bootstrap, Vulkan layers and visual-system coverage.")]

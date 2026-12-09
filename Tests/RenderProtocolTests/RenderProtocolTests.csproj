@@ -3,6 +3,7 @@
   <ItemGroup>
     <Compile Include="../../ClientPlugin/Rendering/RenderFrameProtocol.cs" Link="Production/RenderFrameProtocol.cs" />
     <Compile Include="../../ClientPlugin/Rendering/RenderFrameClock.cs" Link="Production/RenderFrameClock.cs" />
+    <Compile Include="../../ClientPlugin/Rendering/RenderPoseHistory.cs" Link="Production/RenderPoseHistory.cs" />
     <Reference Include="VRage.Render"><HintPath>$(Bin64Dir)VRage.Render.dll</HintPath></Reference>
     <Reference Include="VRage.Library"><HintPath>$(Bin64Dir)VRage.Library.dll</HintPath></Reference>
     <Reference Include="VRage.Math"><HintPath>$(Bin64Dir)VRage.Math.dll</HintPath></Reference>

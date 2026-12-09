@@ -23,6 +23,45 @@ public sealed partial class NativeBackend
     static GuestResourceFn guestResource;
     static GuestResourceFn guestExecution;
     static GuestResourceFn guestEnvironment;
+    static GuestResourceFn guestProductDemand;
+    int productDemandVersion=-1;
+    static GuestDropFn guestRequiredProducts;
+    internal uint RequiredProducts()
+    {
+        if(ProductDemandVersion()<1)return 0;
+        guestRequiredProducts ??= Marshal.GetDelegateForFunctionPointer<GuestDropFn>(GetSymbol("sevk_guest_required_products"));
+        int products=guestRequiredProducts(context);
+        if(products<0)Check(products,context);
+        return (uint)products;
+    }
+    internal byte[] ProductDemandState()
+    {
+        if(ProductDemandVersion()<1)return null;
+        var fn=Marshal.GetDelegateForFunctionPointer<GuestResourceFn>(GetSymbol("sevk_guest_product_demand_state"));
+        var bytes=new byte[32];Buffer.BlockCopy(new uint[]{32,1},0,bytes,0,8);
+        var pin=GCHandle.Alloc(bytes,GCHandleType.Pinned);
+        try{Check(fn(context,pin.AddrOfPinnedObject()),context);return bytes;}
+        finally{pin.Free();}
+    }
+    internal int ProductDemandVersion()
+    {
+        if (context == IntPtr.Zero) return 0;
+        if(productDemandVersion>=0)return productDemandVersion;
+        try { return productDemandVersion=(int)Marshal.GetDelegateForFunctionPointer<GuestFeaturesFn>(GetSymbol("sevk_guest_product_demand_version"))(); }
+        catch(EntryPointNotFoundException){return productDemandVersion=0;}
+    }
+    internal bool SetProductDemand(long epoch, uint frame, uint products)
+    {
+        if (context == IntPtr.Zero || epoch != GuestEpoch || ProductDemandVersion() < 1 || (products & ~127u) != 0) return false;
+        guestProductDemand ??= Marshal.GetDelegateForFunctionPointer<GuestResourceFn>(GetSymbol("sevk_guest_product_demand"));
+        var packet = new byte[32];
+        Buffer.BlockCopy(new uint[] {32,1},0,packet,0,8);
+        Buffer.BlockCopy(BitConverter.GetBytes(epoch),0,packet,8,8);
+        Buffer.BlockCopy(new[] {frame,products},0,packet,16,8);
+        var pin=GCHandle.Alloc(packet,GCHandleType.Pinned);
+        try { Check(guestProductDemand(context,pin.AddrOfPinnedObject()),context); return true; }
+        finally { pin.Free(); }
+    }
     internal bool GuestFrameEnvironment(byte[] packet)
     {
         if (context == IntPtr.Zero || packet == null || packet.Length != 96) return false;

@@ -29,11 +29,17 @@ public sealed class VulkanFoliage : IDisposable
     public void BeginFrame()=>packets.Clear();
     // Set while voxel emission runs on a worker; see VulkanVoxelMaterials.OffOwner.
     internal bool OffOwner;
+    internal Action BeforeResourceChange;
+    private void PrepareResourceChange()
+    {
+        if(OffOwner)throw new VulkanVoxels.OwnerThreadRequired();
+        BeforeResourceChange?.Invoke();
+    }
     public void EndFrame()=>backend.QueueFoliage(packets,table);
     private Material Get(byte id)
     {
         if(resident.TryGetValue(id,out var cached)&&cached.Version==materials.Version)return cached;
-        if(OffOwner)throw new VulkanVoxels.OwnerThreadRequired();
+        PrepareResourceChange();
         if(cached!=null){backend.RemoveResource(5,cached.Color);backend.RemoveResource(5,cached.Normal);resident.Remove(id);}
         if(!materials.TryGetFoliage(id,out var definition) || definition.Entries==null || definition.Entries.Length==0)throw new InvalidDataException("Foliage definition missing for material "+id);
         if(definition.Entries.Length>256)throw new InvalidDataException("Foliage texture count exceeds atlas limit.");
@@ -48,14 +54,14 @@ public sealed class VulkanFoliage : IDisposable
         var streams=new List<Stream>();
         try{byte[] ids={triple.I0,triple.I1,triple.I2};for(int slot=0;slot<3;++slot){byte id=ids[slot];if(id==255 || !materials.TryGetFoliage(id,out var definition) || !(definition.Density>0) || (definition.Entries==null || definition.Entries.Length==0))continue;
             var points=GeneratePoints(vertices,indices,slot,id,definition.Density*Density/(1<<lod),1<<lod,actor);
-            if(points.Length==0)continue;var stream=new Stream{Mesh=next++,Material=id};backend.UploadFoliage(stream.Mesh,points);streams.Add(stream);GeneratedPoints+=points.Length;
+            if(points.Length==0)continue;PrepareResourceChange();var stream=new Stream{Mesh=next++,Material=id};backend.UploadFoliage(stream.Mesh,points);streams.Add(stream);GeneratedPoints+=points.Length;
         }return streams;}catch{Retire(streams);throw;}
     }
     public void Draw(List<Stream> streams,MatrixD matrix,float dither)
     {
         foreach(var stream in streams){var material=Get(stream.Material);packets.Add(new NativeFoliageDraw{Size=168,Kind=material.Kind,Mesh=stream.Mesh,Color=material.Color,Normal=material.Normal,Constants=Shaders.WorldConstants.Object(backend.EnvironmentLayouts[4],matrix,Vector3.One,Vector3.Zero,1,dither)});}
     }
-    public void Retire(List<Stream> streams){if(streams==null)return;foreach(var stream in streams)backend.RemoveResource(3,stream.Mesh);streams.Clear();}
+    public void Retire(List<Stream> streams){if(streams==null||streams.Count==0)return;PrepareResourceChange();foreach(var stream in streams)backend.RemoveResource(3,stream.Mesh);streams.Clear();}
     public void Clear(){packets.Clear();foreach(var m in resident.Values){backend.RemoveResource(5,m.Color);backend.RemoveResource(5,m.Normal);}resident.Clear();Array.Clear(table,0,table.Length);}
     public void Dispose()=>Clear();
     // Source: FoliageStreaming.hlsl. Copy triangle distribution and Park-Miller

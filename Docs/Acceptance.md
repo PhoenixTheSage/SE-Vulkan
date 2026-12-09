@@ -80,3 +80,10 @@ installed media's native cadence, A/V offset within 100 ms and no continuing
 allocation growth during a ten-minute loop. Missing Linux runtime evidence or
 matched-timestamp comparisons leave cross-platform parity open. See
 `NativeMedia.md` and `Validation.md` for implementation and actual evidence.
+## Stock Graphics menu
+
+The graphics preset applies the same individual settings as Custom. The game owns the field-of-view and damage-effect settings. Vulkan uses the resulting camera projection and receives the stock particle and decal messages. Model detail uses the stock model LOD settings message. Voxel detail uses the game clipmap and its selected LOD quality.
+
+Texture Quality changes the model mip views and voxel atlas tier. Anisotropy selects the material sampler. Shadow Quality selects cascade and reflector reach, including the disabled tier. Shader Quality selects the stock voxel and atmosphere shaders, cascade filter and shadow texture sizes, particle emission settings and decal budgets. The active stock AlphaMasked shaders have identical compiled modules across their quality defines. FXAA, ambient occlusion, light quality, grass density and distance, vegetation distance fade, and flare intensity reach their corresponding render passes.
+
+The Postprocessing checkbox controls optional exposure adaptation, bloom, tone mapping, and chromatic and vignette effects. FXAA and ambient occlusion retain their own controls. HDR display extensions retain control of their display transform.

@@ -105,7 +105,29 @@ try
         Reject(batch.VerifyBatchToolchain, "tools changed", "batch tool mutations are detected before accepting its report");
         File.Delete(Path.Combine(toolCopy, "batch-tool-change.dll"));
     }
-    Check(!Directory.EnumerateFileSystemEntries(Path.Combine(testDirectory, "Cache", "Snapshots")).Any(), "disposing a batch removes only its owned source snapshot");
+    string snapshots = Path.Combine(testDirectory, "Cache", "Snapshots");
+    Check(!Directory.EnumerateFileSystemEntries(snapshots).Any(), "disposing a batch removes only its owned source snapshot");
+    using (var batch = compiler.CreateBatch(content))
+        batch.Compile(request);
+    using (var batch = compiler.CreateBatch(content))
+    {
+        int preparationRequests = 0;
+        VulkanShaderCompiler.StartupCacheMiss = () => preparationRequests++;
+        try
+        {
+            var warm = batch.Compile(request);
+            Check(warm.CacheHit && !Directory.EnumerateFiles(snapshots, "*", SearchOption.AllDirectories).Any(),
+                "a fresh batch reuses validated modules without staging include files");
+            Check(preparationRequests == 0, "a warm batch does not open shader preparation progress");
+            Check(batch.Compile(request, cacheOnly: true)?.CacheHit == true, "cache-only prefetch accepts a validated module");
+            File.WriteAllBytes(warm.SpirvPath, new byte[20]);
+            Check(batch.Compile(request, cacheOnly: true) == null && preparationRequests == 0,
+                "cache-only prefetch leaves a corrupt module for normal compilation");
+            Check(!batch.Compile(request).CacheHit, "the batch input index rejects a corrupt module and recompiles it");
+            Check(preparationRequests == 1, "shader preparation starts when the cached module needs rebuilding");
+        }
+        finally { VulkanShaderCompiler.StartupCacheMiss = null; }
+    }
     var stockHashes=Directory.GetFiles(content,"*",SearchOption.AllDirectories).ToDictionary(
         p=>Path.GetRelativePath(content,p).Replace('\\','/'),p=>Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(p))).ToLowerInvariant());
     byte[] replacement=System.Text.Encoding.UTF8.GetBytes("#include <Generated/pack.h>\n#define SCALE PACK_SCALE\n");

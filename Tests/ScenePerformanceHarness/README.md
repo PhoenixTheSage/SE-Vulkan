@@ -1,4 +1,45 @@
+## Anomaly owned-product comparison (2026-11-05)
+
+`Run-AnomalyDemand.ps1` runs three interleaved Vulkan-only / Anomaly-only /
+idle-plugin-stack rounds. Supply the ordinary `World`, `UserData`, `Bin64` and
+`Pulsar` paths and a `BenchmarkFrame` pointing to an authenticated Pertam interior
+`matched-frame.json`. The runner pins Release Vulkan, native, Anomaly and harness
+binaries, the loader profile, and the frame input under its evidence directory.
+Use `-BenchmarkProfile` to restore a captured profile and `-BenchmarkAssets`
+to supply a private shader package for the installed game. Do not rebuild or
+change companion binaries, consumer sources/assets or settings during the set.
+The private launch manifests retain effective settings and hashes; original
+world/profile data are not changed. `IdleEffects` changes only private copied
+consumer settings. Enabled-effect runs remain separate correctness gates.
+
+Every sample uses 1920x1080 windowed rendering, optimized product defaults
+with asynchronous submission requested explicitly, VSync off,
+uncapped rendering, a 45-second warmup and 30-second sample. Windows are visible;
+the private profile suppresses welcome/telemetry prompts. Captured dimensions,
+engine activity, remaining GUI screens and exact camera/environment audits must
+pass. Review at least one capture from each lane before accepting the set.
+
+The aggregate uses raw completed native queue-Present intervals (serialized after
+sampling), including pooled P95, rather than asynchronous render submission
+intervals. This does not measure physical scanout. Diagnostics/profiling are
+separate runs. A numeric pass can still be presentation-limited: inspect
+`native-performance.json`, `present-flow.json` and effective display settings
+before attributing any throughput difference to Anomaly. `-DiagnosticImmediatePresent`
+requests immediate presentation for a separate comparison and verifies that
+the swapchain actually selected it. Older comparisons with
+startup overlays, inherited 5120x1440 dimensions, hidden windows or unlocked
+camera inputs remain diagnostic/rejected evidence.
+
 # Private saved-scene performance comparison
+
+`-BenchmarkAnomaly <Anomaly.dll> -AnomalyProject <root>` pins an ordinary
+Anomaly-only lane, or replaces the source-built Anomaly in `-UserPlugins`.
+`-IdleEffects` disables rendering effects only in private copied settings.
+The launcher now explicitly selects windowed mode unless fullscreen was requested;
+an inherited borderless mode otherwise uses the monitor's actual dimensions.
+Always verify `capture-size.json` and the PNG, not the requested dimensions alone.
+`anomaly-demand.txt` records producer requirements and compatibility holds after
+sampling stops. Earlier runs without those files require direct PNG/status checks.
 
 `Run-Isolated.ps1` copies an explicitly selected saved world and the current
 Interim profile into `TestResults/ScenePerformance`. It preserves graphics

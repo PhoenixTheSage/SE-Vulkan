@@ -51,6 +51,7 @@ public class Plugin : IPlugin
     static void PopulateStatusPage(object page)
     {
         PluginStatusPage.AddButton(page, "Show Profiler", Config.Current.ShowProfiler, "Open frame timing diagnostics.");
+        PluginStatusPage.AddButton(page, "Smooth Frames", Config.Current.ShowSmoothFrames, "Configure Vulkan frame rate and motion interpolation.");
         PluginStatusPage.AddButton(page, "Advanced", Config.Current.ShowAdvanced, "Configure Vulkan rendering and scheduling.");
         PluginStatusPage.AddButton(page, "Write report to log", Config.Current.WriteReport, "Write the status snapshot to the game log.");
     }

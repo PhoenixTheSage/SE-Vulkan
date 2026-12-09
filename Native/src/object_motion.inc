@@ -78,8 +78,20 @@ float motion_distance_fade(const WorldSlot& slot,uint32_t pipeline){
 // SE_VULKAN_MOTION_ON_DEMAND=0 replays every frame.
 bool motion_on_demand=true;
 bool object_motion_wanted(){
-    return !motion_on_demand||ngx_active()||fsr_active()||(display_flags&(2|4))||gbuffer_velocity_probe!=0
-        ||!guest.pipelines.empty()||!guest.passes.empty()||!guest.stage_bindings.empty()||!tenant.pipelines.empty();
+    bool native_consumer=!motion_on_demand||ngx_active()||fsr_active()||(display_flags&(2|4))||gbuffer_velocity_probe!=0;
+    if(native_consumer)return true;
+    // No demand declaration (including an older Anomaly) keeps the original admission.
+    if(!guest.demand_valid || guest.demand_frame!=uint32_t(stats.submitted_frames))
+        return !guest.pipelines.empty()||!guest.passes.empty()||!guest.stage_bindings.empty()||!tenant.pipelines.empty();
+    if(guest.demand_products&1u)return true;
+    // A submitted raw-motion read remains authoritative even if its host omitted demand.
+    for(const auto& pass:guest.passes)for(auto image:pass.sampled)if(image==kGuestMotion)return true;
+    if(guest.bindings_frame==uint32_t(stats.submitted_frames))for(const auto& entry:guest.stage_bindings){
+        if(entry.second.velocity==kGuestMotion)return true;
+        for(auto image:entry.second.images)if(image==kGuestMotion)return true;
+    }
+    for(const auto& binding:tenant.bindings)if(binding.kind==4 && binding.id==kGuestMotion)return true;
+    return false;
 }
 // Without a consumer, GBuffer velocity owners may still have written the target; hand it to sampling
 // as the replay would, and drop history so a later consumer starts from a reset.
@@ -134,6 +146,18 @@ void render_object_motion(VkCommandBuffer cmd,WorldSlot& slot){
         vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,world.motion_layout,0,1,&world.motion_sets[slot_index],0,nullptr);
     }
     if(ready&&history){
+        // Skinned replay draws read this frame's and last frame's object_.bone_matrix from the host object
+        // copies; both are copied into the current slot so no submitted frame reads another slot's buffers.
+        auto skinned_replay=[&](const WorldDraw& draw){const auto& pipe=world.pipelines[draw.packet.pipeline];
+            return world.motion_pipe[4]&&pipe.bones!=0xFFFFFFFFu&&uint64_t(draw.gpu_object_at)+pipe.bones+kSkinPaletteBytes<=std::min(slot.host_objects.size(),previous.host_objects.size());};
+        uint32_t palette_capacity=0,palette_cursor=0;auto& palette=world.motion_palettes[slot_index];
+        for(const auto& draw:world.current().draws){const auto& packet=draw.packet;
+            if(!(packet.flags&(4096|8192))&&world_unfade(packet.pipeline)<20&&world_unfade(packet.pipeline)%5==1&&packet.instance_count&&draw.geometry&&!(written&&world.pipelines[packet.pipeline].velocity)&&skinned_replay(draw))++palette_capacity;}
+        if(palette_capacity){
+            world_buffer(palette,uint64_t(palette_capacity)*world.motion_palette_stride,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            VkDescriptorBufferInfo info{palette.handle,0,2*kSkinPaletteBytes};VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            write.dstSet=world.motion_palette_sets[slot_index];write.dstBinding=128;write.descriptorCount=1;write.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;write.pBufferInfo=&info;vkUpdateDescriptorSets(device,1,&write,0,nullptr);
+        }
         VkPipeline bound{};VkBuffer bound_vertex{},bound_index{},bound_current{},bound_previous{};VkDeviceSize bound_vertex_at{},bound_index_at{},bound_instance_at{};WorldRasterCache raster{};
         for(uint32_t i:world.current().order){
             const auto& draw=world.current().draws[i];const auto& packet=draw.packet;if((packet.flags&(4096|8192)) || world_unfade(packet.pipeline)>=20 || !packet.instance_count || !draw.geometry)continue;
@@ -149,18 +173,13 @@ void render_object_motion(VkCommandBuffer cmd,WorldSlot& slot){
             world_model_raster(cmd,packet.pipeline,packet.flags,false,VK_CULL_MODE_NONE,false,&raster);
             ObjectMotionPush push{};std::memcpy(push.rows,curr,sizeof(curr));std::memcpy(push.rows[3],prev,sizeof(prev));push.screen[0]=float(extent.width);push.screen[1]=float(extent.height);push.screen[2]=motion_distance_fade(slot,packet.pipeline);push.screen[3]=motion_distance_fade(previous,packet.pipeline);
             vkCmdPushConstants(cmd,world.motion_layout,VK_SHADER_STAGE_VERTEX_BIT,0,sizeof(push),&push);
-        // Skinned replay draws read this frame's and last frame's object_.bone_matrix from the host object
-        // copies; both are copied into the current slot so no submitted frame reads another slot's buffers.
-        auto skinned_replay=[&](const WorldDraw& draw){const auto& pipe=world.pipelines[draw.packet.pipeline];
-            return world.motion_pipe[4]&&pipe.bones!=0xFFFFFFFFu&&uint64_t(draw.gpu_object_at)+pipe.bones+kSkinPaletteBytes<=std::min(slot.host_objects.size(),previous.host_objects.size());};
-        uint32_t palette_capacity=0,palette_cursor=0;auto& palette=world.motion_palettes[slot_index];
-        for(const auto& draw:world.current().draws){const auto& packet=draw.packet;
-            if(!(packet.flags&(4096|8192))&&world_unfade(packet.pipeline)<20&&world_unfade(packet.pipeline)%5==1&&packet.instance_count&&draw.geometry&&!(written&&world.pipelines[packet.pipeline].velocity)&&skinned_replay(draw))++palette_capacity;}
-        if(palette_capacity){
-            world_buffer(palette,uint64_t(palette_capacity)*world.motion_palette_stride,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-            VkDescriptorBufferInfo info{palette.handle,0,2*kSkinPaletteBytes};VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            write.dstSet=world.motion_palette_sets[slot_index];write.dstBinding=128;write.descriptorCount=1;write.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;write.pBufferInfo=&info;vkUpdateDescriptorSets(device,1,&write,0,nullptr);
-        }
+            if(kind==4){
+                if(palette_cursor>=palette_capacity)throw std::runtime_error("object motion palette outside its prepared frame budget");
+                uint32_t offset=palette_cursor++*world.motion_palette_stride;auto* target=static_cast<uint8_t*>(palette.mapped)+offset;
+                std::memcpy(target,slot.host_objects.data()+draw.gpu_object_at+pipe.bones,kSkinPaletteBytes);
+                std::memcpy(target+kSkinPaletteBytes,previous.host_objects.data()+draw.gpu_object_at+pipe.bones,kSkinPaletteBytes);
+                vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,world.motion_layout,1,1,&world.motion_palette_sets[slot_index],1,&offset);
+            }
             VkBuffer buffers[]{draw.geometry->vertices.handle,slot.instances.handle,slot.history_instances.handle};VkDeviceSize at[]{draw.geometry->vertex_offset,draw.instance_at,draw.instance_at};
             uint32_t streams=instanced?3u:1u;
             if(bound_vertex!=buffers[0] || bound_index!=draw.geometry->indices.handle || bound_vertex_at!=at[0] || bound_index_at!=draw.geometry->index_offset || (instanced && (bound_current!=buffers[1] || bound_previous!=buffers[2] || bound_instance_at!=at[1]))){
@@ -169,17 +188,11 @@ void render_object_motion(VkCommandBuffer cmd,WorldSlot& slot){
             }
             vkCmdDrawIndexed(cmd,draw.geometry->index_count,packet.instance_count,0,0,0);
         }
+        if(palette_cursor)check(vmaFlushAllocation(allocator,palette.memory,0,uint64_t(palette_cursor)*world.motion_palette_stride),"flush object motion palettes");
     }
     if(ready && pass_ready_now() && slot.projections.handle && slot.history_projection.handle && world.motion_pipe[1] && pass_scene.history_instances[slot_index].handle){
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,world.motion_pipe[1]);
         ObjectMotionPush push{};push.rows[0][0]=push.rows[1][1]=push.rows[2][2]=push.rows[3][0]=push.rows[4][1]=push.rows[5][2]=1;push.screen[0]=float(extent.width);push.screen[1]=float(extent.height);
-            if(kind==4){
-                if(palette_cursor>=palette_capacity)throw std::runtime_error("object motion palette outside its prepared frame budget");
-                uint32_t offset=palette_cursor++*world.motion_palette_stride;auto* target=static_cast<uint8_t*>(palette.mapped)+offset;
-                std::memcpy(target,slot.host_objects.data()+draw.gpu_object_at+pipe.bones,kSkinPaletteBytes);
-                std::memcpy(target+kSkinPaletteBytes,previous.host_objects.data()+draw.gpu_object_at+pipe.bones,kSkinPaletteBytes);
-                vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,world.motion_layout,1,1,&world.motion_palette_sets[slot_index],1,&offset);
-            }
         vkCmdPushConstants(cmd,world.motion_layout,VK_SHADER_STAGE_VERTEX_BIT,0,sizeof(push),&push);
         const auto& groups=pass_groups();
         for(uint32_t i=0;i<groups.size();++i){const auto& group=groups[i];if(group.key.view!=0 || group.kind!=native_pass::Kind::Colour || !group.count() || pass_scene.history_offsets.at(i)==UINT32_MAX)continue;
@@ -188,7 +201,6 @@ void render_object_motion(VkCommandBuffer cmd,WorldSlot& slot){
             VkBuffer buffers[]{mesh.vertices.handle,pass_scene.instances[slot_index].handle,pass_scene.history_instances[slot_index].handle};VkDeviceSize offsets[]{mesh.vertex_offset,pass_scene.offsets.at(i),pass_scene.history_offsets[i]};
             vkCmdBindVertexBuffers(cmd,0,3,buffers,offsets);vkCmdBindIndexBuffer(cmd,mesh.indices.handle,mesh.index_offset,VK_INDEX_TYPE_UINT32);
             vkCmdDrawIndexed(cmd,group.key.count,group.count(),group.key.first,0,0);
-        if(palette_cursor)check(vmaFlushAllocation(allocator,palette.memory,0,uint64_t(palette_cursor)*world.motion_palette_stride),"flush object motion palettes");
         }
     }
     if(indexed_ready)record_indexed_motion(cmd,slot);

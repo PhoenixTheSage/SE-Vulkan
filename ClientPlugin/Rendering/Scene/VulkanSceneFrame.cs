@@ -35,6 +35,9 @@ public sealed partial class VulkanScene
     public bool ApplyBuildOrder{get=>ApplyBuildOrderEnabled;set=>ApplyBuildOrderEnabled=value;}
     // Build's copy of Environment (camera, frame time, delta).
     public MyEnvironment FrameView;
+    // Apply-side camera world (stock MyEnvironmentMatrices.InvViewD); SE 1.211 billboards parented to
+    // MyBillboard.PARENT_ID_CAMERA resolve against it when collected.
+    public MatrixD CameraWorld = MatrixD.Identity;
     // Lights selected for a frame: Apply fills one (SubmitLights, PrepareExcludedActors, spot marks during the
     // update); Build reads the latched one and adds its own spot marks. Native light submission is Build's.
     sealed class LightFrame

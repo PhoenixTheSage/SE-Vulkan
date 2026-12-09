@@ -90,6 +90,24 @@ partial class Program
         }
         int ChangedPixels(byte[] a,byte[] b)=>Enumerable.Range(0,a.Length/4).Count(i=>Math.Abs(a[i*4]-b[i*4])+Math.Abs(a[i*4+1]-b[i*4+1])+Math.Abs(a[i*4+2]-b[i*4+2])>12);
         if(meshDecalsOnly){MeshDecalChecks(backend,projection,light,new[]{Vertex(-1,-1),Vertex(1,-1),Vertex(0,1)},Check);File.WriteAllText("TestResults/MeshDecalGpuTests/result.json",System.Text.Json.JsonSerializer.Serialize(new{Checks=checks,ValidationErrors=backend.GetStats().ValidationErrors,Scope="80 shader/blend variants; GBuffer/depth, native recipes, indirect and supported prepared submission"}));Console.WriteLine(checks+" mesh-decal checks passed.");return 0;}
+        byte[] DetailMip(int size,int channel)
+        {
+            var pixels=new byte[size*size*4];
+            for(int i=channel;i<pixels.Length;i+=4)pixels[i]=180;
+            return pixels;
+        }
+        backend.UploadTextureMips(10,64,64,0,new[]{DetailMip(64,0),DetailMip(32,1),DetailMip(16,2)},true);
+        int detailPixel=(32*64+32)*4;
+        ulong detailUploadBytes=backend.GetStats().UploadedBytes;
+        foreach(var (quality,channel) in new[]{(MyTextureQuality.HIGH,0),(MyTextureQuality.MEDIUM,1),(MyTextureQuality.LOW,2),(MyTextureQuality.HIGH,0)})
+        {
+            backend.SetModelTextureQuality(quality);
+            byte[] pixels=Render(world:MatrixD.CreateScale(4,4,1));
+            Check(pixels[detailPixel+channel]>pixels[detailPixel+(channel+1)%3]+25
+                &&pixels[detailPixel+channel]>pixels[detailPixel+(channel+2)%3]+25,$"{quality} selects the expected model texture mip");
+        }
+        Check(backend.GetStats().UploadedBytes==detailUploadBytes,"model texture quality changes reuse the resident image");
+        backend.UploadTexture(10,1,1,0,new byte[]{180,180,180,0},true);
         NativeLight TileLight(float x,float y,float z,float range,float intensity=5)=>new(){PositionRange=new[]{x,y,z,range},ColorIntensity=new[]{.2f,1f,.3f,intensity},DirectionCone=new[]{0f,0f,-1f,.8f}};
         byte[] TileFrame(bool enabled,NativeLight[] source){backend.SetLightTiles(enabled);backend.SetLights(source);return Render();}
         Check(Marshal.SizeOf<NativeLightTileStats>()==64,"light tile stats ABI packing");

@@ -32,7 +32,22 @@ public sealed partial class VulkanVoxels : IDisposable
     public long Draws {get;private set;}
     public long LodChanges {get;private set;}
     public string LodStatus=>string.Join(",",actors.Values.SelectMany(a=>a.Cells).Where(c=>c.Visible).GroupBy(c=>c.Lod).OrderBy(g=>g.Key).Select(g=>g.Key+":"+g.Count()));
-    public VulkanVoxels(NativeBackend backend,VulkanTextureCache textures=null){this.backend=backend;var cache=textures??new VulkanTextureCache(backend);Materials=new VulkanVoxelMaterials(backend,cache);Foliage=new VulkanFoliage(backend,cache,Materials);}
+    private readonly Action beforeResourceChange;
+    public VulkanVoxels(NativeBackend backend,VulkanTextureCache textures=null,Action beforeResourceChange=null)
+    {
+        this.backend=backend;
+        this.beforeResourceChange=beforeResourceChange;
+        var cache=textures??new VulkanTextureCache(backend);
+        Materials=new VulkanVoxelMaterials(backend,cache){BeforeResourceChange=BeforeResourceChange};
+        Foliage=new VulkanFoliage(backend,cache,Materials){BeforeResourceChange=BeforeResourceChange};
+    }
+    // A queued draw can still reference the old resources until the preceding launch
+    // hands off recording. Native resource calls then wait for recording to finish.
+    private void BeforeResourceChange()
+    {
+        RequireOwner();
+        beforeResourceChange?.Invoke();
+    }
     private void RequireOwner(){int current=Thread.CurrentThread.ManagedThreadId;if(thread==0)thread=current;if(thread!=current)throw new InvalidOperationException("Voxel scene callback must run on the render owner thread.");}
     // Frame split (milestone 4, slice 3): voxels are Build state. Their messages run in Apply: Process validates against
     // the Apply ID set, copies what the message carries and queues it in issue order. FlushMessages replays the queue on
@@ -301,19 +316,27 @@ public sealed partial class VulkanVoxels : IDisposable
         private void Apply(MyVertexFormatVoxelSingleData[] vertices,uint[] indices,MyVoxelMeshPartIndex[] parts,BoundingBox bounds)
         {
             if(dead||Actor.Dead)return;var uploaded=new List<Part>();
+            if(Parts.Count!=0||Array.Exists(parts,part=>part.IndexCount!=0))Actor.Scene.BeforeResourceChange();
             try
             {
                 foreach(var part in parts)
                 {
                     if(part.StartIndex<0||part.IndexCount<0||part.IndexCount%3!=0||part.StartIndex>indices.Length-part.IndexCount)throw new InvalidOperationException("Invalid voxel material index range.");if(part.IndexCount==0)continue;
-                    var map=new Dictionary<uint,uint>();var packed=new List<MyVertexFormatVoxelSingleData>();var own=new uint[part.IndexCount];
-                    for(int i=0;i<own.Length;++i){uint original=indices[part.StartIndex+i];if(original>=vertices.Length)throw new InvalidOperationException("Voxel index out of bounds.");if(!map.TryGetValue(original,out uint mapped)){mapped=(uint)packed.Count;map.Add(original,mapped);packed.Add(vertices[original]);}own[i]=mapped;}
-                    var native=new Part{Mesh=Actor.Scene.nextMesh++,Material=part.Materials,Vertices=packed.ToArray(),Indices=own};Actor.Scene.backend.UploadVoxelMesh(native.Mesh,native.Vertices,own);uploaded.Add(native);
+                    var native=new Part{Mesh=Actor.Scene.nextMesh++,Material=part.Materials,Vertices=vertices,Indices=indices};
+                    // The worker already produces cell-local indices. A single
+                    // full-range part can use its owned buffers directly.
+                    if(parts.Length!=1||part.StartIndex!=0||part.IndexCount!=indices.Length)
+                    {
+                        var map=new Dictionary<uint,uint>();var packed=new List<MyVertexFormatVoxelSingleData>();var own=new uint[part.IndexCount];
+                        for(int i=0;i<own.Length;++i){uint original=indices[part.StartIndex+i];if(original>=vertices.Length)throw new InvalidOperationException("Voxel index out of bounds.");if(!map.TryGetValue(original,out uint mapped)){mapped=(uint)packed.Count;map.Add(original,mapped);packed.Add(vertices[original]);}own[i]=mapped;}
+                        native.Vertices=packed.ToArray();native.Indices=own;
+                    }
+                    Actor.Scene.backend.UploadVoxelMesh(native.Mesh,native.Vertices,native.Indices);uploaded.Add(native);
                 }
                 foreach(var old in Parts){Actor.Scene.Foliage.Retire(old.Foliage);Actor.Scene.backend.RemoveResource(3,old.Mesh);}Parts.Clear();Parts.AddRange(uploaded);Bounds=bounds;Actor.Scene.MeshUpdates++;
             }
             catch{foreach(var part in uploaded)Actor.Scene.backend.RemoveResource(3,part.Mesh);throw;}
         }
-        public void Dispose(){if(dead)return;dead=true;foreach(var part in Parts){Actor.Scene.Foliage.Retire(part.Foliage);Actor.Scene.backend.RemoveResource(3,part.Mesh);}Parts.Clear();Visible=false;}
+        public void Dispose(){if(dead)return;if(Parts.Count!=0)Actor.Scene.BeforeResourceChange();dead=true;foreach(var part in Parts){Actor.Scene.Foliage.Retire(part.Foliage);Actor.Scene.backend.RemoveResource(3,part.Mesh);}Parts.Clear();Visible=false;}
     }
 }
