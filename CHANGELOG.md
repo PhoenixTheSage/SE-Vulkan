@@ -1,5 +1,10 @@
 # SE-Vulkan changelog
 
+## 1.8.1 — 2026-12-10
+
+- Turn decoupled present off by default. With driver 621.01 its worker's present call blocked for about 15 ms, and the render thread waited on it. In the Pertam orbit lane, frame cadence improved from 15.8 ms to 6.3-6.4 ms and the present call from 15.1 ms to 0.36 ms. `SE_VULKAN_DECOUPLED_PRESENT=1` turns it back on.
+- Keep the GPU-driven opaque cull's spot-signature buffer in VRAM. It was in the host-visible BAR heap, which Windows moves to system memory when Resizable BAR is off; that made the cull 14 times slower (2.5 ms instead of 0.37 ms). In the Pertam orbit lane the render thread now takes about 2.6 ms, with a 4.6 ms cadence, with and without Anomaly idle.
+
 ## 1.8.0 — 2026-12-09
 
 SE 1.211.019 compatibility, smoother frame pacing and faster startup.

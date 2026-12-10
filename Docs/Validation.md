@@ -984,3 +984,23 @@ Late packet-list samples and producer hooks added after JIT compilation were
 misleading during diagnosis: the former saw already-consumed queues and the latter
 could miss inlined calls. Temporary Master producer hooks were removed. Audit-only
 ownership counters and full-screen sprite snapshots retain the deciding evidence.
+
+## Render-thread regression on Pertam, 2026-12-09
+
+All lanes: hidden window, fullscreen, uncapped, Pertam-Orbit, product defaults, async submit, matched frame F38C63F2.
+
+| Lane | Interval ms | CpuMean ms | Present call ms | GPU ms |
+|---|---|---|---|---|
+| HEAD 1.8.0 (decoupled present on) | 15.82 | 13.74 | 15.07 | 5.60 |
+| Decoupled present off, no Anomaly (2 runs) | 6.30 / 6.40 | 4.55 / 4.54 | 0.36 | 5.48 / 5.50 |
+| Decoupled present off, Anomaly idle (2 runs) | 5.01 / 6.42 | 2.95 / 4.69 | 0.38 / 0.36 | 3.44 / 5.61 |
+| Decoupled off, CPU opaque path (no GPU opaque) | 4.69 | 1.54 | 0.38 | 2.65 |
+| Both fixes, no Anomaly (2 runs) | 4.61 / 4.61 | 2.63 / 2.58 | 0.35 | 3.19 / 3.20 |
+| Both fixes, Anomaly idle (2 runs) | 4.59 / 4.71 | 2.60 / 2.55 | 0.36 | 3.21 / 3.20 |
+
+Findings:
+
+1. **The decoupled present worker caused the jump to about 15 ms.** Its `vkQueuePresentKHR` now blocks for about 15 ms. The fault follows the decoupled worker, not the queue family: `SE_VULKAN_PRESENT_FAMILY=0` did not help. The render thread waits on it through the worker's two-task queue. Vulkan 1.4.357 (driver 621.01) since November 5. The default is now off.
+2. **The GPU-driven opaque compute cull is 14 times slower than in November.** It now takes 2.54 ms against 0.34 ms. Stage 9 (MembershipCounts) alone went from 64 µs to 2,285 µs, with the same SPIR-V. Its buffers use `GpuOpaqueDeviceLocal`, which places them in the DEVICE_LOCAL|HOST_VISIBLE BAR heap. On this box Resizable BAR is now off: BAR1 is 256 MiB, with 227 MiB already used at idle. Dropping the policy, so the buffers go to plain host memory, makes the cull worse (5.8 ms; 81.7 ms cadence). The remaining over-4.17 ms CpuMean is GPU back-pressure from this 5.5 ms GPU frame; the variance between runs follows the GPU time.
+3. **Fix: `spot_signatures` lives in VRAM.** It is about 3 KB per actor and only the GPU uses it, yet it sat in the BAR heap. Allocating it as a GPU working buffer, zero-filled on the GPU, brings MembershipCounts back to 116 µs and the whole cull to about 0.37 ms. The GPU frame drops to 3.2 ms and the render thread to about 2.6 ms, with or without Anomaly idle. Two earlier attempts crashed with an access violation in `NativeBackend.PublishGpuScene`. The same one-line change ran cleanly three times on 2026-12-10, once with a native crash tracer armed. The earlier crashes were not reproduced, and their cause is not known.
+4. The other opaque inputs (families, parts, selectors, per-slot actors and views) still use the BAR heap, because the CPU writes them in place. They are small, and the cull is back at its November cost, so they are left as they are.

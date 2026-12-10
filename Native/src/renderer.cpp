@@ -705,7 +705,10 @@ struct Renderer {uint32_t recipe_generation=1;
     // submitting, about 0.45 ms of wait a frame. In this mode the frame composes into a per-slot output image and
     // never touches the swapchain or the present queue: a worker acquires, copies the output in on a second queue of
     // the same family, and presents, in order, up to two frames behind. Frame generation keeps the direct path.
-    bool decoupled_present_enabled=env_flag("SE_VULKAN_DECOUPLED_PRESENT",true),frame_decoupled{};VkQueue present_queue{};uint32_t queue_family_queues{},present_family{UINT32_MAX};bool present_family_split=env_flag("SE_VULKAN_PRESENT_FAMILY",true);
+    // Default off since 2026-12-09: on driver 621.01 (Vulkan 1.4.357) the worker's vkQueuePresentKHR blocks about
+    // 15 ms and the render thread inherits it through the two-task queue (Pertam hidden lane: cadence 15.8 ms on,
+    // 6.75 ms off; present call 15.1 ms on, 0.36 ms off). SE_VULKAN_DECOUPLED_PRESENT=1 restores it for testing.
+    bool decoupled_present_enabled=env_flag("SE_VULKAN_DECOUPLED_PRESENT",false),frame_decoupled{};VkQueue present_queue{};uint32_t queue_family_queues{},present_family{UINT32_MAX};bool present_family_split=env_flag("SE_VULKAN_PRESENT_FAMILY",true);
     bool present_cross_family()const{return present_queue&&present_family!=UINT32_MAX&&present_family!=queue_family;}
     struct DecoupledPresent{Image output[2];bool initialized[2]{};VkExtent2D size{};VkCommandPool pool{};std::vector<VkCommandBuffer> commands;std::vector<uint64_t> command_done;
         std::vector<VkSemaphore> acquire;uint32_t ring{};VkSemaphore timeline{};uint64_t value{},slot_value[2]{};

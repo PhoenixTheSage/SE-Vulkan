@@ -127,7 +127,7 @@ void init_opaque_reference(const SevkOpaqueReferenceConfig& c,bool shared_geomet
         s.role_parts=opaque_reference_buffer(role_parts.size()*4ull,storage,role_parts.data());
         s.sources=opaque_reference_buffer(c.source_count*64ull,storage,c.source_instances);
         if(!shared_geometry){s.vertices=opaque_reference_buffer(c.vertex_count*12ull,VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,c.vertices);s.indices=opaque_reference_buffer(c.index_count*4ull,VK_BUFFER_USAGE_INDEX_BUFFER_BIT,c.indices);}
-        s.selectors=opaque_reference_buffer(c.actor_count*sizeof(SevkOpaqueSelector),storage);s.spot_signatures=opaque_reference_buffer(c.actor_count*64ull*48,storage);
+        s.selectors=opaque_reference_buffer(c.actor_count*sizeof(SevkOpaqueSelector),storage);s.spot_signatures=opaque_reference_buffer(c.actor_count*64ull*48,storage,nullptr,true); // GPU-only (written and read by the cull): VRAM, not the BAR heap, which WDDM demotes when Resizable BAR is off
         s.object_inputs.reset(c.actor_count);
         for(auto& slot:s.slots){slot.versions.resize(c.actor_count);slot.appearance_versions.resize(c.actor_count);
             if(gpu_owned_inputs)slot.parts=opaque_reference_buffer(c.part_count*sizeof(SevkOpaquePart),storage,s.gpu_part_inputs.data());
