@@ -46,7 +46,8 @@ int main(int argc,char** argv){
     auto cleanup=[&]{if(context){sevk_destroy(context);context=nullptr;}if(window){DestroyWindow(window);window=nullptr;}};
     try{
         SevkProbe probe{};probe.size=sizeof(probe);
-        ok(sevk_probe(&probe),nullptr);
+        // Like the other GPU smokes, a host with no Vulkan 1.4 loader/device (hosted CI runners) is a skip, not a failure.
+        if(sevk_probe(&probe)!=0){std::cout<<"GPU test unavailable: "<<probe.detail<<'\n';return 77;}
         std::cout<<"GPU: "<<probe.device_name<<" validation available="<<probe.validation_available<<std::endl;
         if(argc>2&&std::string(argv[2])=="--require-validation")require(probe.validation_available!=0,"Reflex validation gate requires the private Khronos layer");
         bool asynchronous=argc>3&&std::string(argv[3])=="--async";

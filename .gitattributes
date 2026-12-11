@@ -1,0 +1,3 @@
+# Files read by bash (MSYS2 on Windows CI checks out with autocrlf): keep LF so no \r reaches commands or URLs.
+*.sh text eol=lf
+*.tsv text eol=lf

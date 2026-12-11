@@ -3,6 +3,8 @@ on: [push, pull_request, workflow_dispatch]
 jobs:
   native:
     strategy:
+      # Report every platform/configuration instead of cancelling the rest on the first failure.
+      fail-fast: false
       matrix:
         os: [windows-2022, ubuntu-24.04]
         configuration: [Debug, Release]
