@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import struct
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 import rpmfile
@@ -35,7 +36,22 @@ index = json.loads(indexfile.read_text()) if indexfile.exists() else {}
 
 def fetch(url, path, checksum=None):
     if not path.exists():
-        urllib.request.urlretrieve(url, path)
+        try:
+            urllib.request.urlretrieve(url, path)
+        except urllib.error.HTTPError as error:
+            # AlmaLinux moves a minor release's packages to the vault when the next one ships.
+            # The locked SHA-256 below still decides whether the vault copy is the same file.
+            if error.code != 404 or "/almalinux/9/" not in url or not checksum:
+                raise
+            for minor in range(20, -1, -1):
+                try:
+                    urllib.request.urlretrieve(url.replace("/almalinux/9/", f"/vault/9.{minor}/"), path)
+                    break
+                except urllib.error.HTTPError as missing:
+                    if missing.code != 404:
+                        raise
+            else:
+                raise
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     if checksum and digest != checksum:
         raise RuntimeError(f"Checksum mismatch: {path.name}")

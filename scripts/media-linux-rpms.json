@@ -1,7 +1,7 @@
 {
   "alsa-lib-devel": {
     "name": "alsa-lib-devel",
-    "url": "https://repo.almalinux.org/almalinux/9/AppStream/x86_64/os/Packages/alsa-lib-devel-1.2.15.3-1.el9.x86_64.rpm",
+    "url": "https://repo.almalinux.org/vault/9.8/AppStream/x86_64/os/Packages/alsa-lib-devel-1.2.15.3-1.el9.x86_64.rpm",
     "sha256": "49c73a5ba7b7409b40508a36d5c7ec7d51e9273305f8d3999827a696a7c9126c",
     "source_rpm": "alsa-lib-1.2.15.3-1.el9.src.rpm",
     "license": "LGPL-2.1-or-later",
@@ -67,7 +67,7 @@
   },
   "alsa-lib": {
     "name": "alsa-lib",
-    "url": "https://repo.almalinux.org/almalinux/9/AppStream/x86_64/os/Packages/alsa-lib-1.2.15.3-1.el9.x86_64.rpm",
+    "url": "https://repo.almalinux.org/vault/9.8/AppStream/x86_64/os/Packages/alsa-lib-1.2.15.3-1.el9.x86_64.rpm",
     "sha256": "38da884c4b381b330fd8e4d0af0554b272f5d0955a99f647e2b4fb7af3778e61",
     "source_rpm": "alsa-lib-1.2.15.3-1.el9.src.rpm",
     "license": "LGPL-2.1-or-later",
@@ -142,7 +142,7 @@
   },
   "dbus-libs": {
     "name": "dbus-libs",
-    "url": "https://repo.almalinux.org/almalinux/9/BaseOS/x86_64/os/Packages/dbus-libs-1.12.20-8.el9.x86_64.rpm",
+    "url": "https://repo.almalinux.org/vault/9.8/BaseOS/x86_64/os/Packages/dbus-libs-1.12.20-8.el9.x86_64.rpm",
     "sha256": "4113248f231b84002e87ce15b021b9cf5dfce3a26539fd432f0c2af99f1c976e",
     "source_rpm": "dbus-1.12.20-8.el9.src.rpm",
     "license": "(GPLv2+ or AFL) and GPLv2+",
@@ -152,7 +152,7 @@
   },
   "glib2": {
     "name": "glib2",
-    "url": "https://repo.almalinux.org/almalinux/9/BaseOS/x86_64/os/Packages/glib2-2.68.4-19.el9_8.9.x86_64.rpm",
+    "url": "https://repo.almalinux.org/vault/9.8/BaseOS/x86_64/os/Packages/glib2-2.68.4-19.el9_8.9.x86_64.rpm",
     "sha256": "bd8cea4da3de121b653e44640b10d4c83883e039ef28ca76cd16c79e6ac25c62",
     "source_rpm": "glib2-2.68.4-19.el9_8.9.src.rpm",
     "license": "LGPLv2+",
@@ -186,7 +186,7 @@
   },
   "libbrotli": {
     "name": "libbrotli",
-    "url": "https://repo.almalinux.org/almalinux/9/BaseOS/x86_64/os/Packages/libbrotli-1.0.9-9.el9_7.x86_64.rpm",
+    "url": "https://repo.almalinux.org/vault/9.8/BaseOS/x86_64/os/Packages/libbrotli-1.0.9-9.el9_7.x86_64.rpm",
     "sha256": "3d24c430a1edb4d196bbec70cd59e3580421f91c8ad0c25451b9cc7130cfe66a",
     "source_rpm": "brotli-1.0.9-9.el9_7.src.rpm",
     "license": "MIT",
@@ -198,7 +198,7 @@
   },
   "libpng": {
     "name": "libpng",
-    "url": "https://repo.almalinux.org/almalinux/9/BaseOS/x86_64/os/Packages/libpng-1.6.37-15.el9_8.x86_64.rpm",
+    "url": "https://repo.almalinux.org/vault/9.8/BaseOS/x86_64/os/Packages/libpng-1.6.37-15.el9_8.x86_64.rpm",
     "sha256": "00aaedecb801b34c23295f2789eff68dacda52c6cffdd50175d41082143fafd7",
     "source_rpm": "libpng-1.6.37-15.el9_8.src.rpm",
     "license": "zlib",
@@ -208,7 +208,7 @@
   },
   "libsndfile": {
     "name": "libsndfile",
-    "url": "https://repo.almalinux.org/almalinux/9/AppStream/x86_64/os/Packages/libsndfile-1.0.31-9.el9_8.1.x86_64.rpm",
+    "url": "https://repo.almalinux.org/vault/9.8/AppStream/x86_64/os/Packages/libsndfile-1.0.31-9.el9_8.1.x86_64.rpm",
     "sha256": "edcbaa987b7c20b174b3926b058bccae7154608e31188e657ba3bf619d868eb0",
     "source_rpm": "libsndfile-1.0.31-9.el9_8.1.src.rpm",
     "license": "LGPLv2+ and GPLv2+ and BSD",
@@ -252,7 +252,7 @@
   },
   "systemd-libs": {
     "name": "systemd-libs",
-    "url": "https://repo.almalinux.org/almalinux/9/BaseOS/x86_64/os/Packages/systemd-libs-252-67.el9_8.6.alma.1.x86_64.rpm",
+    "url": "https://repo.almalinux.org/vault/9.8/BaseOS/x86_64/os/Packages/systemd-libs-252-67.el9_8.6.alma.1.x86_64.rpm",
     "sha256": "26a43dea5c28b30633de77567891ac6009ccf50cd14be5795e11a800c69ce896",
     "source_rpm": "systemd-252-67.el9_8.6.alma.1.src.rpm",
     "license": "LGPLv2+ and MIT",
@@ -338,7 +338,7 @@
   },
   "libmount": {
     "name": "libmount",
-    "url": "https://repo.almalinux.org/almalinux/9/BaseOS/x86_64/os/Packages/libmount-2.37.4-25.el9.x86_64.rpm",
+    "url": "https://repo.almalinux.org/vault/9.8/BaseOS/x86_64/os/Packages/libmount-2.37.4-25.el9.x86_64.rpm",
     "sha256": "064515c3238b52a90bbe4203e00f6f3ec59b63347749d6e15504db18a840a3d9",
     "source_rpm": "util-linux-2.37.4-25.el9.src.rpm",
     "license": "LGPLv2+",
@@ -358,7 +358,7 @@
   },
   "libselinux": {
     "name": "libselinux",
-    "url": "https://repo.almalinux.org/almalinux/9/BaseOS/x86_64/os/Packages/libselinux-3.6-3.el9.x86_64.rpm",
+    "url": "https://repo.almalinux.org/vault/9.8/BaseOS/x86_64/os/Packages/libselinux-3.6-3.el9.x86_64.rpm",
     "sha256": "636371a0ead5a8c5e5dfcad34c35d95d1ad2c328a654fa2c2cbd12b7bd6948c3",
     "source_rpm": "libselinux-3.6-3.el9.src.rpm",
     "license": "Public Domain",
@@ -410,7 +410,7 @@
   },
   "openssl-libs": {
     "name": "openssl-libs",
-    "url": "https://repo.almalinux.org/almalinux/9/BaseOS/x86_64/os/Packages/openssl-libs-3.5.8-2.el9_8.x86_64.rpm",
+    "url": "https://repo.almalinux.org/vault/9.8/BaseOS/x86_64/os/Packages/openssl-libs-3.5.8-2.el9_8.x86_64.rpm",
     "sha256": "0dc8692e5eb52946e5dca0f3f885f4c05a19451d19cf728506f305eae4d97dbf",
     "source_rpm": "openssl-3.5.8-2.el9_8.src.rpm",
     "license": "Apache-2.0",
@@ -452,7 +452,7 @@
   },
   "xz-libs": {
     "name": "xz-libs",
-    "url": "https://repo.almalinux.org/almalinux/9/BaseOS/x86_64/os/Packages/xz-libs-5.2.5-8.el9_0.x86_64.rpm",
+    "url": "https://repo.almalinux.org/vault/9.8/BaseOS/x86_64/os/Packages/xz-libs-5.2.5-8.el9_0.x86_64.rpm",
     "sha256": "b75e6d24dd17688b0047572858f1e0bd5d3edcc9bba31075235e307eeb6195d3",
     "source_rpm": "xz-5.2.5-8.el9_0.src.rpm",
     "license": "Public Domain",
@@ -462,7 +462,7 @@
   },
   "libblkid": {
     "name": "libblkid",
-    "url": "https://repo.almalinux.org/almalinux/9/BaseOS/x86_64/os/Packages/libblkid-2.37.4-25.el9.x86_64.rpm",
+    "url": "https://repo.almalinux.org/vault/9.8/BaseOS/x86_64/os/Packages/libblkid-2.37.4-25.el9.x86_64.rpm",
     "sha256": "bbe73d4d33c18ac14bccb9775889bd470ff9696b0335b488dab843c3469081ab",
     "source_rpm": "util-linux-2.37.4-25.el9.src.rpm",
     "license": "LGPLv2+",
@@ -482,7 +482,7 @@
   },
   "libstdc++": {
     "name": "libstdc++",
-    "url": "https://repo.almalinux.org/almalinux/9/BaseOS/x86_64/os/Packages/libstdc++-11.5.0-14.el9.alma.1.x86_64.rpm",
+    "url": "https://repo.almalinux.org/vault/9.8/BaseOS/x86_64/os/Packages/libstdc++-11.5.0-14.el9.alma.1.x86_64.rpm",
     "sha256": "3864ac910193a6d28bb18049c73b36ca1414445a691904f57a97520daba5fa77",
     "source_rpm": "gcc-11.5.0-14.el9.alma.1.src.rpm",
     "license": "GPLv3+ and GPLv3+ with exceptions and GPLv2+ with exceptions and LGPLv2+ and BSD",
@@ -503,7 +503,7 @@
   },
   "glib2-devel": {
     "name": "glib2-devel",
-    "url": "https://repo.almalinux.org/almalinux/9/AppStream/x86_64/os/Packages/glib2-devel-2.68.4-19.el9_8.9.x86_64.rpm",
+    "url": "https://repo.almalinux.org/vault/9.8/AppStream/x86_64/os/Packages/glib2-devel-2.68.4-19.el9_8.9.x86_64.rpm",
     "sha256": "ef8482a9dcbe1121d98a2c630dbb1f5624699f84bba017c7b57a90c575a964d0",
     "source_rpm": "glib2-2.68.4-19.el9_8.9.src.rpm",
     "license": "LGPLv2+",
@@ -544,7 +544,7 @@
   },
   "libselinux-devel": {
     "name": "libselinux-devel",
-    "url": "https://repo.almalinux.org/almalinux/9/AppStream/x86_64/os/Packages/libselinux-devel-3.6-3.el9.x86_64.rpm",
+    "url": "https://repo.almalinux.org/vault/9.8/AppStream/x86_64/os/Packages/libselinux-devel-3.6-3.el9.x86_64.rpm",
     "sha256": "a110ba426f226b421593dcfd70dea188726a81cef689fd30054c3d4b599e9a19",
     "source_rpm": "libselinux-3.6-3.el9.src.rpm",
     "license": "Public Domain",
@@ -577,7 +577,7 @@
   },
   "libmount-devel": {
     "name": "libmount-devel",
-    "url": "https://repo.almalinux.org/almalinux/9/AppStream/x86_64/os/Packages/libmount-devel-2.37.4-25.el9.x86_64.rpm",
+    "url": "https://repo.almalinux.org/vault/9.8/AppStream/x86_64/os/Packages/libmount-devel-2.37.4-25.el9.x86_64.rpm",
     "sha256": "b1dcc6170ebee3da9dd42fbd255dfaca2034ad4b24b77fc0174bebacd08c8e75",
     "source_rpm": "util-linux-2.37.4-25.el9.src.rpm",
     "license": "LGPLv2+",
@@ -587,7 +587,7 @@
   },
   "libblkid-devel": {
     "name": "libblkid-devel",
-    "url": "https://repo.almalinux.org/almalinux/9/AppStream/x86_64/os/Packages/libblkid-devel-2.37.4-25.el9.x86_64.rpm",
+    "url": "https://repo.almalinux.org/vault/9.8/AppStream/x86_64/os/Packages/libblkid-devel-2.37.4-25.el9.x86_64.rpm",
     "sha256": "7161ff9477390544320dce60d4d5bd360840751baf09f9605ee8aa9ea5ff6e65",
     "source_rpm": "util-linux-2.37.4-25.el9.src.rpm",
     "license": "LGPLv2+",
@@ -639,7 +639,7 @@
   },
   "brotli-devel": {
     "name": "brotli-devel",
-    "url": "https://repo.almalinux.org/almalinux/9/AppStream/x86_64/os/Packages/brotli-devel-1.0.9-9.el9_7.x86_64.rpm",
+    "url": "https://repo.almalinux.org/vault/9.8/AppStream/x86_64/os/Packages/brotli-devel-1.0.9-9.el9_7.x86_64.rpm",
     "sha256": "7931809458a64e3df2ff19cd0e5fa6636a8cdcb12feedb48238483aca33fb60b",
     "source_rpm": "brotli-1.0.9-9.el9_7.src.rpm",
     "license": "MIT",
@@ -651,7 +651,7 @@
   },
   "libpng-devel": {
     "name": "libpng-devel",
-    "url": "https://repo.almalinux.org/almalinux/9/AppStream/x86_64/os/Packages/libpng-devel-1.6.37-15.el9_8.x86_64.rpm",
+    "url": "https://repo.almalinux.org/vault/9.8/AppStream/x86_64/os/Packages/libpng-devel-1.6.37-15.el9_8.x86_64.rpm",
     "sha256": "438f04793570a1aa313dc9425066d4d5f5fda692eb89508c5204e5117e4952e2",
     "source_rpm": "libpng-1.6.37-15.el9_8.src.rpm",
     "license": "zlib",
