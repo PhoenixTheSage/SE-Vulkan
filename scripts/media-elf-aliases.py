@@ -17,4 +17,8 @@ for stem, candidates in groups.items():
             raise RuntimeError("Invalid ELF SONAME")
         destination = directory / name
         if destination != source:
+            # The staging copy may leave an alias as a hard link to the source; copying onto it would
+            # copy a file onto itself (a sharing violation on Windows), so replace it.
+            if destination.exists() or destination.is_symlink():
+                destination.unlink()
             shutil.copy2(source, destination)
