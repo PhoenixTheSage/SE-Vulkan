@@ -56,7 +56,7 @@ try
     Check(first.Metadata.ExecutionModel == 5 && first.Metadata.WorkgroupSizeX == 1 && first.Metadata.WorkgroupSizeY == 1 && first.Metadata.WorkgroupSizeZ == 1 && first.Metadata.Capabilities.Contains(1),
         "reflection records compute execution model, workgroup dimensions and required capabilities");
     Check(compiler.Compile(request).CacheHit, "identical preprocessed content reuses a validated cache entry");
-    string jobsDirectory = Path.Combine(testDirectory, "Cache", "Jobs");
+    string jobsDirectory = Path.Combine(VulkanShaderCompiler.StagingRoot(Path.Combine(testDirectory, "Cache")), "Jobs");
     Directory.Delete(jobsDirectory, true);
     Check(new VulkanShaderCompiler(toolCopy, Path.Combine(testDirectory, "Cache")).Compile(request).CacheHit && !Directory.Exists(jobsDirectory),
         "unchanged inputs resolve from the input index without a DXC job");
@@ -105,7 +105,7 @@ try
         Reject(batch.VerifyBatchToolchain, "tools changed", "batch tool mutations are detected before accepting its report");
         File.Delete(Path.Combine(toolCopy, "batch-tool-change.dll"));
     }
-    string snapshots = Path.Combine(testDirectory, "Cache", "Snapshots");
+    string snapshots = Path.Combine(VulkanShaderCompiler.StagingRoot(Path.Combine(testDirectory, "Cache")), "Snapshots");
     Check(!Directory.EnumerateFileSystemEntries(snapshots).Any(), "disposing a batch removes only its owned source snapshot");
     using (var batch = compiler.CreateBatch(content))
         batch.Compile(request);
@@ -189,7 +189,21 @@ try
     });
     Check(installedVertex.Metadata.Descriptors.Any(d => d.RegisterClass == 'b') && installedVertex.Metadata.Interface.Any(d => d.Direction == "Input"),
         "installed sprite vertex HLSL preserves constant-buffer layout and vertex inputs");
-    Check(!Directory.EnumerateFileSystemEntries(Path.Combine(testDirectory, "Cache", "Jobs")).Any(), "compile workspaces are removed after success and failure");
+    // A deep user-data folder (long -appdata or user name) once put staged vanilla includes past DXC's path limit.
+    // 180 characters keeps the cache's own outputs under MAX_PATH while a cache-local snapshot would exceed it.
+    string deepCache = Path.Combine(testDirectory, "Deep");
+    while (deepCache.Length < 180) deepCache = Path.Combine(deepCache, new string('d', Math.Min(40, 180 - deepCache.Length)));
+    using (var deep = new VulkanShaderCompiler(toolCopy, deepCache))
+    using (var deepBatch = deep.CreateBatch(installed))
+    {
+        var deepVertex = deepBatch.Compile(new VulkanShaderRequest
+        {
+            SourcePath = Path.Combine(installed, "Primitives", "Sprites.hlsl"), ContentDirectory = installed, Profile = "vs_5_0", EntryPoint = "__vertex_shader"
+        });
+        Check(deepVertex.Metadata.Dependencies.Count > 4 && (OperatingSystem.IsWindows() ? !VulkanShaderCompiler.StagingRoot(deepCache).StartsWith(deepCache, StringComparison.OrdinalIgnoreCase) : true),
+            "a cache path near MAX_PATH stages DXC inputs outside it and still resolves installed includes");
+    }
+    Check(!Directory.EnumerateFileSystemEntries(Path.Combine(VulkanShaderCompiler.StagingRoot(Path.Combine(testDirectory, "Cache")), "Jobs")).Any(), "compile workspaces are removed after success and failure");
     Console.WriteLine("Shader compiler checks passed: " + assertions + ".");
 }
 finally

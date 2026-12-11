@@ -28,6 +28,11 @@ public sealed class VulkanShaderCompiler : IDisposable
     private static readonly XmlSerializer MetadataSerializer = new XmlSerializer(typeof(ShaderMetadata));
     private readonly string toolsDirectory;
     private readonly string cacheDirectory;
+    // Where DXC's inputs are staged (Jobs, Snapshots). Compiled outputs and the index stay in cacheDirectory.
+    private readonly string stagingDirectory;
+    // dxc.exe is not long-path aware: an include whose full path reaches this length is reported as
+    // "file not found" (measured with the bundled DXC: from 258 characters on).
+    internal const int DxcMaxPath = 258;
     private readonly string dxc;
     private readonly string validator;
     private readonly int timeoutMilliseconds;
@@ -45,7 +50,7 @@ public sealed class VulkanShaderCompiler : IDisposable
         if (disposed) throw new ObjectDisposedException(nameof(VulkanShaderCompiler));
         var batch = new VulkanShaderCompiler(toolsDirectory, cacheDirectory, timeoutMilliseconds);
         batch.batchContentDirectory = Path.GetFullPath(contentDirectory);
-        batch.batchDirectory = Path.Combine(cacheDirectory, "Snapshots", Guid.NewGuid().ToString("N"));
+        batch.batchDirectory = Path.Combine(stagingDirectory, "Snapshots", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(batch.batchDirectory);
         try
         {
@@ -62,7 +67,7 @@ public sealed class VulkanShaderCompiler : IDisposable
     {
         // The owner waits for all batch workers before disposing this snapshot.
         disposed = true;
-        if (batchDirectory != null && Path.GetDirectoryName(batchDirectory) == Path.Combine(cacheDirectory, "Snapshots") && Directory.Exists(batchDirectory)) Directory.Delete(batchDirectory, true);
+        if (batchDirectory != null && Path.GetDirectoryName(batchDirectory) == Path.Combine(stagingDirectory, "Snapshots") && Directory.Exists(batchDirectory)) Directory.Delete(batchDirectory, true);
     }
 
     public void VerifyBatchToolchain()
@@ -77,6 +82,7 @@ public sealed class VulkanShaderCompiler : IDisposable
         if (IntPtr.Size != 8) throw new PlatformNotSupportedException("The bundled Vulkan shader tools require a 64-bit process.");
         this.toolsDirectory = Path.GetFullPath(toolsDirectory ?? throw new ArgumentNullException(nameof(toolsDirectory)));
         this.cacheDirectory = Path.GetFullPath(cacheDirectory ?? throw new ArgumentNullException(nameof(cacheDirectory)));
+        stagingDirectory = StagingRoot(this.cacheDirectory);
         if (processTimeoutMilliseconds < 1000 || processTimeoutMilliseconds > 60000) throw new ArgumentOutOfRangeException(nameof(processTimeoutMilliseconds));
         timeoutMilliseconds = processTimeoutMilliseconds;
         bool windows = Path.DirectorySeparatorChar == '\\';
@@ -94,6 +100,18 @@ public sealed class VulkanShaderCompiler : IDisposable
             foreach (string executable in new[] { dxc, validator })
                 File.SetUnixFileMode(executable, File.GetUnixFileMode(executable) | UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute);
 #endif
+    }
+
+    // The cache usually lives under the game's user-data folder, which a long -appdata path or user name can
+    // push past DXC's path limit once a job folder and an include tree are added. On Windows, stage under the
+    // per-user temp folder instead: it is short, private to the user and needs nothing kept. Each cache gets its
+    // own folder there, named by a hash of its path. Linux has no such limit and a shared /tmp is not private,
+    // so it keeps staging inside the cache.
+    public static string StagingRoot(string cacheDirectory)
+    {
+        string full = Path.GetFullPath(cacheDirectory);
+        if (Path.DirectorySeparatorChar != '\\') return full;
+        return Path.Combine(Path.GetTempPath(), "sevk", Hash(Encoding.UTF8.GetBytes(full.TrimEnd('\\').ToUpperInvariant())).Substring(0, 8));
     }
 
     public static VulkanShaderCompiler CreateBundled(string cacheDirectory)
@@ -133,7 +151,7 @@ public sealed class VulkanShaderCompiler : IDisposable
         VulkanShaderResult indexed = ReadIndexed(indexPath, request, profile, toolchain);
         if (indexed != null || cacheOnly) return indexed;
         StartupCacheMiss?.Invoke();
-        string jobs = Path.Combine(cacheDirectory, "Jobs");
+        string jobs = Path.Combine(stagingDirectory, "Jobs");
         Directory.CreateDirectory(jobs);
         string job = Path.Combine(jobs, Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(job);
@@ -568,6 +586,8 @@ public sealed class VulkanShaderCompiler : IDisposable
                     return target == null ? match.Value : match.Groups[1].Value + "\"" + target.Staged + "\"";
                 });
                 string path = Path.Combine(job, copy.Staged.Replace('/', Path.DirectorySeparatorChar));
+                if (Path.DirectorySeparatorChar == '\\' && path.Length >= DxcMaxPath)
+                    throw new PathTooLongException("Staged shader include is " + path.Length + " characters; DXC cannot open paths of " + DxcMaxPath + " or more. Shorten the TEMP folder path: " + path);
                 Directory.CreateDirectory(Path.GetDirectoryName(path));
                 File.WriteAllText(path, text, new UTF8Encoding(false));
             }

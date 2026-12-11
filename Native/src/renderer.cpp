@@ -1840,7 +1840,13 @@ struct Renderer {uint32_t recipe_generation=1;
         if (!width || !height) { suspended = true; extent = { width, height }; stats.surface_ready = 0; return; }
         VkFormat previous = color_format;
         if (surface) {
-            VkSurfaceCapabilitiesKHR caps{}; check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, &caps), "query surface capabilities");
+            VkSurfaceCapabilitiesKHR caps{};
+            // The game destroys its window while the frame-build thread may still be resizing (shutdown, window
+            // recreation). A lost surface suspends output like a zero-size window; match_surface_extent polls
+            // while suspended and resumes if the surface comes back.
+            VkResult capsResult = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, &caps);
+            if (capsResult == VK_ERROR_SURFACE_LOST_KHR) { suspended = true; extent = {}; stats.surface_ready = 0; return; }
+            check(capsResult, "query surface capabilities");
             if (caps.currentExtent.width != UINT32_MAX) extent = caps.currentExtent;
             else extent = { std::clamp(width, caps.minImageExtent.width, caps.maxImageExtent.width), std::clamp(height, caps.minImageExtent.height, caps.maxImageExtent.height) };
             present_extent = extent;

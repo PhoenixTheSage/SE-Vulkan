@@ -1,5 +1,13 @@
 # SE-Vulkan changelog
 
+## 1.9.2 — 2026-12-10
+
+Fixes found by installing 1.9.1 the way PluginHub does.
+
+- Stage DXC inputs in a short per-user temp folder (`%TEMP%\sevk\<hash>`) on Windows instead of inside the shader cache. DXC cannot open include paths of 258 characters or more and reports them as "file not found", so a deep user-data folder (a long `-appdata` path or user name) stopped startup at the HBAO shaders. A staged path that would still be too long now fails with a clear message. Linux keeps staging inside the cache.
+- Do not crash when the game window goes away while the renderer is resizing its swapchain. A lost surface now suspends output like a minimized window; before, closing the game could end in a crash report ("query surface capabilities failed").
+- Windows startup harness: `Run-HubInstall.ps1` installs the plugin through Pulsar from a PluginHub manifest (GitHub source build plus the release asset zip) and runs the startup smoke against it.
+
 ## 1.9.1 — 2026-12-10
 
 PluginHub readiness and the Linux build.
