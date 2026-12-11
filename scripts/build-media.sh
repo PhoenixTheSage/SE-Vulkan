@@ -64,7 +64,9 @@ materialize_links() {
 install_meson() {
     if [[ ${SEVK_MEDIA_CROSS_LINUX:-0} == 1 ]]; then
         meson install -C "$1" --destdir="$(cygpath -m "$build/install-stage")"
-        cp -a "$build/install-stage/sevk-media/." "$prefix/"
+        # Copy symlinks as files (-L): MSYS2 without winsymlinks:native cannot create a link before its
+        # target exists, and materialize_links turns every Linux .so link into a file regardless.
+        cp -a -L "$build/install-stage/sevk-media/." "$prefix/"
         # pkg-config is a build-host tool; point installed target metadata at
         # the private staging directory without embedding a host runtime path.
         for pc in "$prefix"/lib/pkgconfig/*.pc; do sed -i "s|/sevk-media|$prefix|g" "$pc"; done
