@@ -17,3 +17,5 @@ file(WRITE "${CMAKE_BINARY_DIR}/zig-ar.cmd" "@\"${zig_native}\" ar %*\r\n")
 set(CMAKE_AR "${CMAKE_BINARY_DIR}/zig-ar.cmd")
 set(CMAKE_C_ARCHIVE_FINISH "")
 set(CMAKE_CXX_ARCHIVE_FINISH "")
+# CMake 3.27+ asks GNU-style linkers for --dependency-file; zig's linker rejects that argument.
+set(CMAKE_LINK_DEPENDS_USE_LINKER FALSE)
