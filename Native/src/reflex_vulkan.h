@@ -8,6 +8,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <span>
+#include <type_traits>
 #include "reflex_attribution.h"
 
 // Official VK_NV_low_latency2 binding. Anomaly owns policy and frame identity;
@@ -91,7 +92,9 @@ public:
     // conservative read/write tracking of latency markers versus acquire/
     // present. The spec permits their overlap. Never hold this over a semaphore
     // wait, command recording, GPU submission or an asynchronous handoff.
-    template<class Fn> auto host_call(Fn&& fn) {
+    // The return type is spelled out: reset_locked() above calls this before its
+    // definition, which clang rejects for a deduced (auto) return type.
+    template<class Fn> std::invoke_result_t<Fn&> host_call(Fn&& fn) {
         std::unique_lock guard(host_gate,std::defer_lock);
         if(validation_host_calls.load(std::memory_order_relaxed))guard.lock();
         return fn();

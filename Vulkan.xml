@@ -7,11 +7,11 @@
   <Tooltip>Native Vulkan 1.4 rendering for Space Engineers 1. Restart required to change renderer.</Tooltip>
   <Description>Experimental native Vulkan 1.4 renderer. Select DX11 or Vulkan in Display and restart. The Pulsar status panel reports startup recovery, hooks, device and feature support, frame evidence and remaining visual systems. A separate Vulkan-compatible Pulsar profile is required; DX11 graphics plugins cause recovery to DX11. First playable Creative-scene acceptance and full visual parity are tracked separately.</Description>
   <SourceDirectories><Directory>ClientPlugin</Directory></SourceDirectories>
-  <AssetFolder>Assets</AssetFolder>
+  <!-- Development manifest: local and -sources builds resolve the repository's Assets folder.
+       The PluginHub manifest replaces this with per-platform release archives
+       (RuntimeWindows/RuntimeLinux: Url + Sha256 + Extract, Placement="Bin"); see README "PluginHub release assets". -->
+  <Asset Name="AssetFolder" Path="Assets/" />
   <Runtimes>CLR,CoreCLR</Runtimes>
   <Platforms>Windows,Linux</Platforms>
-  <NuGetReferences>
-    <PackageReference Include="Lib.Harmony" Version="2.4.2" />
-    <PackageReference Include="Mono.Cecil" Version="0.11.6" />
-  </NuGetReferences>
+  <!-- No NuGetReferences: Pulsar ships and references Lib.Harmony 2.4.2 and Mono.Cecil 0.11.6 itself. -->
 </PluginData>

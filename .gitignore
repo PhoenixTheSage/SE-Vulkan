@@ -381,3 +381,6 @@ MigrationBackup/
 /Assets/Shaders/Vanilla/
 /Assets/Tools/
 /TestResults/
+
+# Release asset archives written by scripts/package-assets.py
+/dist/

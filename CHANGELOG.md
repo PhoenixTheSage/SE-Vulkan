@@ -1,5 +1,15 @@
 # SE-Vulkan changelog
 
+## 1.9.1 — 2026-12-10
+
+PluginHub readiness and the Linux build.
+
+- Fix the Linux native build. Clang rejected the Reflex session's `host_call` because it was called before its deduced return type was defined (MSVC accepted it), so `libse_vulkan_native.so` had not built since 1.7.0. The return type is now explicit.
+- Package the runtime assets for PluginHub with `scripts/package-assets.py`: the native library, SPIR-V, stock shader catalog, DXC/SPIRV-Tools and media runtime. It writes one byte-reproducible zip per platform plus `release-manifest.json`, and refuses a native library missing any declared export. Pulsar downloads the zip for the running platform from the `assets-<version>` GitHub release, checks its SHA-256 and extracts it beside `plugin.dll`. See README "PluginHub release assets".
+- Report the real version in Pulsar source builds: the hard-coded assembly version was still 1.7.0.
+- Use a GUID-based Harmony id for runtime patches instead of the bare `Vulkan`, so it cannot collide with another plugin.
+- `Vulkan.xml`: declare assets with `<Asset Name="AssetFolder" …/>`, because Pulsar ignores a bare `<AssetFolder>` element. Drop the Lib.Harmony and Mono.Cecil NuGet references, since Pulsar ships and references both.
+
 ## 1.9.0 — 2026-12-10
 
 - Cache whether any GPU-opaque part needs distance fade when parts are published, instead of scanning every part each frame while recording (about 0.37 ms of recording per frame).

@@ -71,6 +71,21 @@ Known limitations and pending effects are listed in status and the coverage regi
 
 Publication requires a real SE-Vulkan project commit and immutable native-asset hashes. The local manifest deliberately contains no placeholder commit or fabricated release hashes.
 
+### PluginHub release assets
+
+The native library, SPIR-V, stock shader catalog, DXC/SPIRV-Tools and media runtime are not in git. PluginHub installs get them as one zip per platform, attached to a GitHub release. This follows the CometWorks linux-compat model.
+
+1. Build the native libraries from the commit being pinned, without deploying into `Assets/`. Windows: `./scripts/build-native.ps1 -Configuration Release -BuildDirectory <dir>`. Linux: `./scripts/build-native.ps1 -Configuration Release -CrossLinux`.
+2. Package the archives: `python scripts/package-assets.py --tag assets-<version> --native-win <dir>/Release/se_vulkan_native.dll --native-linux Native/build-linux/libse_vulkan_native.so --compiled <dir>/shaders`. This writes `dist/se-vulkan-assets-{win-x64,linux-x64}.zip` and `dist/release-manifest.json`. It refuses any native library missing an export declared in `Native/include`. The archives are byte-reproducible: they use a fixed timestamp, sorted entries and fixed modes.
+3. Upload the two zips and the manifest to the `assets-<version>` release. Copy each archive's `url` and `sha256` from `release-manifest.json` into the hub manifest:
+
+   ```xml
+   <Asset Name="RuntimeWindows" Url="…/se-vulkan-assets-win-x64.zip" Sha256="…" Extract="true" Placement="Bin" Platforms="Windows" />
+   <Asset Name="RuntimeLinux"   Url="…/se-vulkan-assets-linux-x64.zip" Sha256="…" Extract="true" Placement="Bin" Platforms="Linux" />
+   ```
+
+Pulsar downloads the archive for the running platform when the plugin loads. It checks the hash and extracts the archive into the plugin's `Bin` folder beside `plugin.dll`. `NativeBackend` and `BootstrapAssets` already search that folder, so no runtime code change is needed. A new native build, shader catalog or media runtime needs a new release tag and new hashes. Never replace an asset under an existing tag, because installed hashes would stop matching.
+
 ## Local workstation setup
 
 ### Plugin version

@@ -55,21 +55,32 @@ def pe(data):
     return result
 
 
-assets = []
-for relative, kind in (("Assets/Native/win-x64/se_vulkan_native.dll", "PE"),
-                       ("Assets/Native/linux-x64/libse_vulkan_native.so", "ELF"),
-                       ("Assets/Tools/linux-x64/bin/dxc", "ELF-tool"),
-                       ("Assets/Tools/linux-x64/bin/spirv-val", "ELF-tool")):
-    data = (root / relative).read_bytes()
+def missing_exports(data, kind):
+    """Required native C ABI exports absent from a PE ("PE") or ELF ("ELF") image."""
     exports = pe(data) if kind == "PE" else elf(data)
-    if not kind.endswith("tool"):
-        assert required <= exports, f"Missing ABI exports in {relative}: {required - exports}"
-    glibc = sorted(set(value.decode() for value in re.findall(rb"GLIBC_[0-9.]+", data)))
-    assets.append(dict(path=relative, sha256=hashlib.sha256(data).hexdigest().upper(), bytes=len(data),
-                       format=kind, architecture="x86-64", abi_exports=sorted(required & exports), glibc=glibc))
-report = dict(abi=1, required_exports=len(required), assets=assets,
-              linux_execution="Pending: Windows host has no WSL/Linux installation.")
-output = root / "TestResults/Native-FinalAssets.json"
-output.parent.mkdir(exist_ok=True)
-output.write_text(json.dumps(report, indent=2) + "\n")
-print(f"PASS: x64 PE/ELF, {len(required)} native C ABI exports on both platforms, Linux tool ELF packaging. {output}")
+    return required - exports
+
+
+def main():
+    assets = []
+    for relative, kind in (("Assets/Native/win-x64/se_vulkan_native.dll", "PE"),
+                           ("Assets/Native/linux-x64/libse_vulkan_native.so", "ELF"),
+                           ("Assets/Tools/linux-x64/bin/dxc", "ELF-tool"),
+                           ("Assets/Tools/linux-x64/bin/spirv-val", "ELF-tool")):
+        data = (root / relative).read_bytes()
+        exports = pe(data) if kind == "PE" else elf(data)
+        if not kind.endswith("tool"):
+            assert required <= exports, f"Missing ABI exports in {relative}: {required - exports}"
+        glibc = sorted(set(value.decode() for value in re.findall(rb"GLIBC_[0-9.]+", data)))
+        assets.append(dict(path=relative, sha256=hashlib.sha256(data).hexdigest().upper(), bytes=len(data),
+                           format=kind, architecture="x86-64", abi_exports=sorted(required & exports), glibc=glibc))
+    report = dict(abi=1, required_exports=len(required), assets=assets,
+                  linux_execution="Pending: Windows host has no WSL/Linux installation.")
+    output = root / "TestResults/Native-FinalAssets.json"
+    output.parent.mkdir(exist_ok=True)
+    output.write_text(json.dumps(report, indent=2) + "\n")
+    print(f"PASS: x64 PE/ELF, {len(required)} native C ABI exports on both platforms, Linux tool ELF packaging. {output}")
+
+
+if __name__ == "__main__":
+    main()

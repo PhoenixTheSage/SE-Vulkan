@@ -9,8 +9,8 @@ using VRage.Plugins;
 
 // Define assembly version when compiled by Pulsar
 #if !LOCAL_BUILD
-[assembly: AssemblyVersion("1.7.0.0")]
-[assembly: AssemblyFileVersion("1.7.0.0")]
+[assembly: AssemblyVersion("1.9.1.0")]
+[assembly: AssemblyFileVersion("1.9.1.0")]
 #endif
     
 namespace ClientPlugin;
@@ -28,7 +28,8 @@ public class Plugin : IPlugin
         Instance = this;
         Instance.settingsGenerator = new SettingsGenerator();
 
-        var harmony = new Harmony(Name);
+        // Unique owner id: a bare "Vulkan" could collide with another plugin's Harmony id.
+        var harmony = new Harmony("AE72EBB8-F4A8-4ADB-A400-19CC46FDAB79.Runtime");
         harmony.PatchCategory(Assembly.GetExecutingAssembly(), "Runtime");
         VulkanDiagnostics.Set("Bootstrap", BackendRuntime.HookReady ? SubsystemState.Ready : SubsystemState.Unavailable, BackendRuntime.SelectionSummary);
     }
