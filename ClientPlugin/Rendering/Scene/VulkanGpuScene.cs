@@ -25,8 +25,12 @@ public sealed partial class VulkanScene {
     bool gpuSparseActive;
     public bool GpuOwnedInputsEnabled {get;}=System.Environment.GetEnvironmentVariable("SE_VULKAN_GPU_OPAQUE_OWNED_INPUTS")=="1";
     byte[] gpuNewObjectDefaults;object gpuNewObjectLayout;
-    public object GetGpuSceneStats()=>new{Enabled=backend.GpuSceneEnabled,Ready=backend.GpuSceneReady,Active=gpuActive,Actors=actors.Values.Count(a=>a.GpuOwned),NewActors=actors.Values.Count(a=>a.GpuOwned&&!a.GpuOld),OldActors=actors.Values.Count(a=>a.GpuOwned&&a.GpuOld),FallbackActors=actors.Values.Count(a=>a.Model!=null&&!a.GpuOwned),NativeCpuActors=actors.Values.Count(a=>a.PassOwned),ManagedFallbackActors=actors.Values.Count(a=>a.Model!=null&&!a.GpuOwned&&!a.PassOwned),ManagedFallbackReasons=actors.Values.Where(a=>a.Model!=null&&!a.GpuOwned&&!a.PassOwned).GroupBy(a=>a.SkinMatrices!=null?"skeletal":a.Dithering!=0?"deformed/dithered":HasHighlight(a.Id)?"highlight":buildLights.Excluded.Contains(a.Id)?"exclusion":!GpuModelSupported(a.Model)?"mixed/unsupported techniques":a.GpuFallbackReason??"source/admission").ToDictionary(g=>g.Key,g=>g.Count()),Families=gpuFamilies.Count,Sources=gpuSources.Count,SparseAppearance=GpuSparseAppearanceEnabled,RawGpuMaterialOverrides=actors.Values.Where(a=>a.GpuOwned).Sum(a=>(long)a.Materials.Count),ResidentGpuAppearanceEntries=actors.Values.Where(a=>a.GpuOwned).Sum(a=>(long)a.GpuAppearanceCount),MaximumGpuAppearanceEntries=actors.Values.Where(a=>a.GpuOwned).Select(a=>a.GpuAppearanceCount).DefaultIfEmpty().Max(),Epoch=gpuEpoch};
-    static bool GpuModelSupported(VulkanModel model)=>model.SharedMesh!=0&&model.Parts.Count!=0&&model.Parts.All(p=>p.Technique==MyMeshDrawTechnique.MESH||p.Technique==MyMeshDrawTechnique.ALPHA_MASKED||p.Technique==MyMeshDrawTechnique.ALPHA_MASKED_SINGLE_SIDED||p.Technique==MyMeshDrawTechnique.DECAL_CUTOUT);
+    public object GetGpuSceneStats()=>new{Enabled=backend.GpuSceneEnabled,Ready=backend.GpuSceneReady,Active=gpuActive,Actors=actors.Values.Count(a=>a.GpuOwned),NewActors=actors.Values.Count(a=>a.GpuOwned&&!a.GpuOld),OldActors=actors.Values.Count(a=>a.GpuOwned&&a.GpuOld),FallbackActors=actors.Values.Count(a=>a.Model!=null&&!a.GpuOwned),NativeCpuActors=actors.Values.Count(a=>a.PassOwned),ManagedFallbackActors=actors.Values.Count(a=>a.Model!=null&&!a.GpuOwned&&!a.PassOwned),ManagedFallbackReasons=actors.Values.Where(a=>a.Model!=null&&!a.GpuOwned&&!a.PassOwned).GroupBy(a=>a.SkinMatrices!=null?"skeletal":a.Dithering!=0?"deformed/dithered":HasHighlight(a.Id)?"highlight":buildLights.Excluded.Contains(a.Id)?"exclusion":!GpuModelSupported(a.Model)?"mixed/unsupported techniques":a.GpuFallbackReason??"source/admission").ToDictionary(g=>g.Key,g=>g.Count()),Families=gpuFamilies.Count,Sources=gpuSources.Count,SparseAppearance=GpuSparseAppearanceEnabled,RawGpuMaterialOverrides=actors.Values.Where(a=>a.GpuOwned).Sum(a=>(long)a.Materials.Count),ResidentGpuAppearanceEntries=actors.Values.Where(a=>a.GpuOwned).Sum(a=>(long)a.GpuAppearanceCount),MaximumGpuAppearanceEntries=actors.Values.Where(a=>a.GpuOwned).Select(a=>a.GpuAppearanceCount).DefaultIfEmpty().Max(),Epoch=gpuEpoch,RootPoses=GpuRootPosesActive,RootTracks=gpuRoots.Count,RootBoundActors=actors.Values.Count(a=>a.GpuRootBound),RootSkips=GpuRootSkips,RootPoseSends=GpuRootPoseSends,RootVerifyChecks=GpuRootVerifyChecks,RootVerifyMaxError=GpuRootVerifyMaxError};
+    static bool GpuModelSupported(VulkanModel model){
+        if(model.SharedMesh==0||model.Parts.Count==0)return false;if(model.GpuSupportMesh==model.SharedMesh&&model.GpuSupportParts==model.Parts.Count)return model.GpuSupport;
+        bool supported=true;foreach(var p in model.Parts)if(p.Technique!=MyMeshDrawTechnique.MESH&&p.Technique!=MyMeshDrawTechnique.ALPHA_MASKED&&p.Technique!=MyMeshDrawTechnique.ALPHA_MASKED_SINGLE_SIDED&&p.Technique!=MyMeshDrawTechnique.DECAL_CUTOUT){supported=false;break;}
+        model.GpuSupportMesh=model.SharedMesh;model.GpuSupportParts=model.Parts.Count;model.GpuSupport=supported;return supported;
+    }
     bool GpuActorSupported(ActorData data)=>data.Model!=null&&data.SkinMatrices==null&&data.Dithering==0&&!HasHighlight(data.Id)&&!buildLights.Excluded.Contains(data.Id)&&GpuModelSupported(data.Model)&&data.Model.LodDistances.Length<=16&&(GpuSparseAppearanceEnabled||data.Materials.Count<=31);
     HashSet<string> GpuRelevantMaterials(ActorData data){
         var key=(data.Model,data.StaticInstances!=null);if(gpuRelevantMaterials.TryGetValue(key,out var cached))return cached;
@@ -54,8 +58,9 @@ public sealed partial class VulkanScene {
             }admitted[lod]=parts;
         }for(int lod=0;lod<levels.Length;lod++)levels[lod]=backend.RegisterGpuModel(admitted[lod],old,orders?[lod]);found=backend.RegisterGpuFamily(distances,levels);gpuFamilies.Add(key,found);gpuFamilyMaterials.Add(found,relevant);return found;
     }
+    uint GpuPoseFlags(ActorData data,ActorFrame actorFrame,bool old,uint type)=>(actorFrame.Visible?1u:0u)|(old?2u:0u)|(data.DynamicShadow?8u:0u)|((data.Flags&(RenderFlags.CastShadows|RenderFlags.SkipInDepth))==RenderFlags.CastShadows?16u:0u)|(type==3||type==4?32u:0u)|((data.Flags&RenderFlags.SkipInMainView)!=0?64u:0u)|((data.Flags&RenderFlags.SkipInForward)!=0?128u:0u);
     unsafe NativeGpuSceneActor GpuInput(ActorData data,bool old,uint type,ulong family,ulong source,List<NativeGpuOpaqueAppearance> appearances,bool replaceAppearance=true){
-        var actorFrame=BuildFrameOf(data);var matrix=actorFrame.World;var bounds=data.Bounds;var pose=new NativeGpuOpaqueActor{Owner=data.Id,Generation=1,Scale=(float)actorFrame.ForwardScale,Flags=(actorFrame.Visible?1u:0u)|(old?2u:0u)|(data.DynamicShadow?8u:0u)|((data.Flags&(RenderFlags.CastShadows|RenderFlags.SkipInDepth))==RenderFlags.CastShadows?16u:0u)|(type==3||type==4?32u:0u)|((data.Flags&RenderFlags.SkipInMainView)!=0?64u:0u)|((data.Flags&RenderFlags.SkipInForward)!=0?128u:0u)};if(!(pose.Scale>0))pose.Scale=1;
+        var actorFrame=BuildFrameOf(data);var matrix=actorFrame.World;var bounds=data.Bounds;var pose=new NativeGpuOpaqueActor{Owner=data.Id,Generation=1,Scale=(float)actorFrame.ForwardScale,Flags=GpuPoseFlags(data,actorFrame,old,type)};if(!(pose.Scale>0))pose.Scale=1;
         pose.Translation[0]=matrix.M41;pose.Translation[1]=matrix.M42;pose.Translation[2]=matrix.M43;pose.Minimum[0]=bounds.Min.X;pose.Minimum[1]=bounds.Min.Y;pose.Minimum[2]=bounds.Min.Z;pose.Maximum[0]=bounds.Max.X;pose.Maximum[1]=bounds.Max.Y;pose.Maximum[2]=bounds.Max.Z;
         pose.Basis[0]=(float)matrix.M11;pose.Basis[1]=(float)matrix.M21;pose.Basis[2]=(float)matrix.M31;pose.Basis[3]=(float)matrix.M12;pose.Basis[4]=(float)matrix.M22;pose.Basis[5]=(float)matrix.M32;pose.Basis[6]=(float)matrix.M13;pose.Basis[7]=(float)matrix.M23;pose.Basis[8]=(float)matrix.M33;
         var rgb=data.Color.ToVector3();pose.Colour[0]=rgb.X;pose.Colour[1]=rgb.Y;pose.Colour[2]=rgb.Z;pose.Colour[3]=1;ulong key=new HalfVector4(new Vector4(data.Hsv+colorizeHsv,0)).PackedValue;pose.KeyColour[0]=(uint)key;pose.KeyColour[1]=(uint)(key>>32);
@@ -63,6 +68,7 @@ public sealed partial class VulkanScene {
         NativeGpuOpaqueSelector selector;if(old)selector=data.Lod.Export();else{var s=data.NewLod.Export();selector=new(){Current=s.Current,Other=s.Previous,Transition=s.Transition,Start=s.Start,Initialized=s.Initialized};selector.LastCamera[0]=data.NewViewCamera.X;selector.LastCamera[1]=data.NewViewCamera.Y;selector.LastCamera[2]=data.NewViewCamera.Z;}
         var input=new NativeGpuSceneActor{Handle=data.GpuHandle,Family=family,Source=source,SourceCount=old?(uint)(data.GpuSourceBytes?.Length/64??1):1,Group=data.OcclusionGroup?.QueryId??0,Input=pose,Selector=selector,AppearanceFirst=(uint)appearances.Count};
         if(replaceAppearance){appearances.Add(GpuAppearance(uint.MaxValue,data.Color,1,true));foreach(var m in data.Materials){if(GpuSparseAppearanceEnabled&&!gpuFamilyMaterials[family].Contains(m.Key))continue;appearances.Add(GpuAppearance(PassMaterialId(m.Key),m.Value.Color??data.Color,m.Value.Emissivity,(m.Value.Flags.Add&RenderFlags.SkipInMainView)==0&&(m.Value.Flags.Remove&RenderFlags.Visible)==0));}input.AppearanceCount=(uint)appearances.Count-input.AppearanceFirst;data.GpuAppearanceCount=input.AppearanceCount;}else input.AppearanceCount=uint.MaxValue;
+        BindGpuRoot(data,actorFrame,ref input);
         byte[] objectData;
         if(GpuOwnedInputsEnabled){
             // NEW defaults belong to the pass binding. OLD appearance defaults
@@ -73,7 +79,7 @@ public sealed partial class VulkanScene {
         }else{var relative=matrix;relative.Translation-=FrameView.CameraPosition;objectData=WorldConstants.Object(backend.WorldLayouts[type],relative,rgb,data.Hsv+colorizeHsv,1,0);if(!old)objectData=WorldConstants.Object(backend.WorldLayouts[0],MatrixD.Identity,Vector3.One,Vector3.Zero,0,0);}
         for(int i=0;i<128;i++)input.Object[i]=objectData[i];return input;
     }
-    void RemoveGpuActor(ActorData data,bool handoff=true){if(data.GpuHandle==0)return;if(handoff){var s=backend.GetGpuSelector(data.GpuHandle);if(data.GpuOld)data.Lod.Import(s);else{data.NewLod.Import(new(){Current=s.Current,Previous=s.Other,Transition=s.Transition,Start=s.Start,Initialized=s.Initialized});unsafe{data.NewViewCamera=new Vector3D(s.LastCamera[0],s.LastCamera[1],s.LastCamera[2]);}data.HaveNewViewCamera=s.Initialized!=0;}}backend.RemoveGpuResource(2,data.GpuHandle);data.GpuHandle=0;data.GpuOwned=false;UntrackGpuVisibleActor(data);SyncIndexMembership(data);if(backend.StableMainOrderEnabled)backend.RemoveResidentMainOwner(data.Id);nativePassDirty.Add(data);gpuTopologyDirty=true;if(data.HaveShadowPose){MarkSpots(data.ShadowCenter,data.ShadowRadius,false);MarkSpots(data.ShadowCenter,data.ShadowRadius,true);}}
+    void RemoveGpuActor(ActorData data,bool handoff=true){if(data.GpuHandle==0)return;if(handoff){var s=backend.GetGpuSelector(data.GpuHandle);if(data.GpuOld)data.Lod.Import(s);else{data.NewLod.Import(new(){Current=s.Current,Previous=s.Other,Transition=s.Transition,Start=s.Start,Initialized=s.Initialized});unsafe{data.NewViewCamera=new Vector3D(s.LastCamera[0],s.LastCamera[1],s.LastCamera[2]);}data.HaveNewViewCamera=s.Initialized!=0;}}backend.RemoveGpuResource(2,data.GpuHandle);data.GpuHandle=0;data.GpuOwned=false;UnbindGpuRoot(data);UntrackGpuVisibleActor(data);SyncIndexMembership(data);if(backend.StableMainOrderEnabled)backend.RemoveResidentMainOwner(data.Id);nativePassDirty.Add(data);gpuTopologyDirty=true;if(data.HaveShadowPose){MarkSpots(data.ShadowCenter,data.ShadowRadius,false);MarkSpots(data.ShadowCenter,data.ShadowRadius,true);}}
     readonly HashSet<ActorData> gpuOwnedActors=new();readonly List<ActorData> gpuOwnedStale=new();
     static readonly bool GpuVisibleFast=System.Environment.GetEnvironmentVariable("SE_VULKAN_GPU_OPAQUE_VISIBLE_FAST")!="0";
     static readonly bool GpuVisibleVerify=System.Environment.GetEnvironmentVariable("SE_VULKAN_GPU_OPAQUE_VISIBLE_VERIFY")=="1";
@@ -84,23 +90,78 @@ public sealed partial class VulkanScene {
         if(GpuVisibleVerify&&result!=(frustum==null||frustum.Contains(bounds)!=ContainmentType.Disjoint))throw new InvalidOperationException("GPU-owned game-visible frustum mismatch");
         return result;
     }
+    // Reused each frame: new lists grown to a few hundred 400-byte updates and copied by ToArray allocated about 0.7 MB a frame.
+    readonly List<NativeGpuSceneActor> gpuUpdateList=new();readonly List<NativeGpuOpaqueAppearance> gpuAppearanceList=new();
+    NativeGpuSceneActor[] gpuUpdateArray=Array.Empty<NativeGpuSceneActor>();NativeGpuOpaqueAppearance[] gpuAppearanceArray=Array.Empty<NativeGpuOpaqueAppearance>();
+    NativeGpuOpaqueAppearance[] GpuAppearanceArray(){var list=gpuAppearanceList;if(gpuAppearanceArray.Length<list.Count)gpuAppearanceArray=new NativeGpuOpaqueAppearance[list.Count*2];list.CopyTo(gpuAppearanceArray);return gpuAppearanceArray;}
+    // Root-relative poses (SE_VULKAN_GPU_ROOT_POSES=0 turns them off). A moving grid moves every block actor under it:
+    // about 345 of the 370 pose commits a frame on Pertam, from about 11 roots. A bound actor commits its pose relative
+    // to its root once; afterwards a root move sends one root pose and the native registry recomposes the children,
+    // exactly as the game does (child world = relative x root world). Needs GPU-owned inputs: the GPU writes the
+    // object rows from the pose.
+    static readonly bool GpuRootPosesEnabled=System.Environment.GetEnvironmentVariable("SE_VULKAN_GPU_ROOT_POSES")!="0";
+    static readonly bool GpuRootPosesVerify=System.Environment.GetEnvironmentVariable("SE_VULKAN_GPU_ROOT_POSES_VERIFY")=="1";
+    bool GpuRootPosesActive=>GpuRootPosesEnabled&&GpuOwnedInputsEnabled;
+    sealed class GpuRootTrack {public VRage.Render.Scene.MyActor Root;public int Children;public int SentIndex=-1;}
+    readonly Dictionary<uint,GpuRootTrack> gpuRoots=new();NativeGpuRootPose[] gpuRootPoseArray=new NativeGpuRootPose[16];
+    public long GpuRootSkips{get;private set;}public long GpuRootPoseSends{get;private set;}public long GpuRootVerifyChecks{get;private set;}public double GpuRootVerifyMaxError{get;private set;}
+    unsafe void BindGpuRoot(ActorData data,ActorFrame frame,ref NativeGpuSceneActor input){
+        if(!GpuRootPosesActive||!frame.RootValid||!frame.HasLocalAabb||frame.GroupRoot==null){UnbindGpuRoot(data);return;}
+        uint id=frame.GroupRoot.ID;if(!data.GpuRootBound||data.GpuRootId!=id){UnbindGpuRoot(data);if(!gpuRoots.TryGetValue(id,out var track))gpuRoots.Add(id,track=new GpuRootTrack{Root=frame.GroupRoot});track.Children++;data.GpuRootBound=true;data.GpuRootId=id;}
+        var r=frame.RootRelative;input.RootOwner=id;input.RootFlags=1;input.RootScale=frame.RootScale;
+        double[] rows={r.M11,r.M12,r.M13,r.M21,r.M22,r.M23,r.M31,r.M32,r.M33,r.M41,r.M42,r.M43};for(int i=0;i<12;i++)input.RootRelative[i]=rows[i];
+        var box=frame.LocalAabb;input.RootLocalMin[0]=box.Min.X;input.RootLocalMin[1]=box.Min.Y;input.RootLocalMin[2]=box.Min.Z;input.RootLocalMax[0]=box.Max.X;input.RootLocalMax[1]=box.Max.Y;input.RootLocalMax[2]=box.Max.Z;
+        data.GpuRootRelative=r;data.GpuRootScale=frame.RootScale;data.GpuRootLocal=box;
+    }
+    void UnbindGpuRoot(ActorData data){
+        if(!data.GpuRootBound)return;data.GpuRootBound=false;
+        if(gpuRoots.TryGetValue(data.GpuRootId,out var track)&&--track.Children<=0)gpuRoots.Remove(data.GpuRootId);
+    }
+    // A pose-only commit the root pose already covers: same root, relative chain, local box, scale and every other
+    // pose input. Anything else commits as before.
+    bool GpuRootCovers(ActorData data,ActorFrame frame,bool old,uint type,ulong family,ulong source,uint count)=>
+        data.GpuRootBound&&frame.RootValid&&frame.HasLocalAabb&&frame.GroupRoot!=null&&frame.GroupRoot.ID==data.GpuRootId&&frame.RootRelative==data.GpuRootRelative&&frame.RootScale==data.GpuRootScale&&frame.LocalAabb==data.GpuRootLocal
+        &&data.GpuOld==old&&data.GpuType==type&&data.GpuFamily==family&&data.GpuSource==source&&data.GpuPoseCount==count&&data.GpuPoseFlags==(GpuPoseFlags(data,frame,old,type)|(old&&frame.HasParent?4u:0u))&&data.GpuPoseGroup==(data.OcclusionGroup?.QueryId??0);
+    unsafe void SendGpuRootPoses(){
+        int n=0;
+        foreach(var track in gpuRoots.Values){
+            if(!buildActors.TryGetValue(track.Root.ID,out var rootData))continue;var frame=BuildFrameOf(rootData);if(frame.Destroyed||frame.WorldIndex==track.SentIndex)continue;
+            track.SentIndex=frame.WorldIndex;var m=frame.World;var pose=new NativeGpuRootPose{Owner=track.Root.ID,Scale=frame.ForwardScale};
+            double[] rows={m.M11,m.M12,m.M13,m.M21,m.M22,m.M23,m.M31,m.M32,m.M33,m.M41,m.M42,m.M43};for(int i=0;i<12;i++)pose.World[i]=rows[i];
+            if(n==gpuRootPoseArray.Length)Array.Resize(ref gpuRootPoseArray,n*2);gpuRootPoseArray[n++]=pose;
+        }
+        if(n!=0){backend.SetGpuRootPoses(gpuRootPoseArray,n);GpuRootPoseSends+=n;}
+    }
+    // SE_VULKAN_GPU_ROOT_POSES_VERIFY=1: the largest translation difference between a skipped actor's composed pose and
+    // its own world matrix.
+    void VerifyGpuRootPose(ActorData data,ActorFrame frame){
+        if(!buildActors.TryGetValue(frame.GroupRoot.ID,out var rootData))return;var composed=frame.RootRelative*BuildFrameOf(rootData).World;
+        double error=Math.Max(Math.Abs(composed.M41-frame.World.M41),Math.Max(Math.Abs(composed.M42-frame.World.M42),Math.Abs(composed.M43-frame.World.M43)));
+        for(int r=0;r<3;r++)for(int c=0;c<3;c++)error=Math.Max(error,Math.Abs(composed[r,c]-frame.World[r,c]));
+        GpuRootVerifyChecks++;if(error>GpuRootVerifyMaxError)GpuRootVerifyMaxError=error;
+    }
     void CommitGpuActors(){
         bool enabled=GpuOpaqueOwnershipEnabled&&backend.GpuSceneEnabled&&backend.GpuSceneReady;if(enabled!=gpuActive){gpuActive=enabled;if(enabled){RefreshGroupBounds();gpuDirty.UnionWith(buildActors.Values);}else ClearGpuOwnership();}if(!enabled)return;
         if(gpuSparseActive!=GpuSparseAppearanceEnabled){gpuSparseActive=GpuSparseAppearanceEnabled;foreach(var actor in buildActors.Values){actor.GpuBindingDirty=true;actor.GpuAppearanceDirty=true;gpuDirty.Add(actor);}}
         if(!backend.SharedModelGeometryEnabled||ShadowSystem==null||!ShadowSystem.StockSchedulingEnabled||!ShadowSystem.StockFittingEnabled||!GroupOcclusionEnabled)throw new InvalidOperationException("GPU opaque scene requires stock shared geometry, shadow policies and root occlusion");
         foreach(uint id in gpuPreviousExclusions)if(!buildLights.Excluded.Contains(id)&&buildActors.TryGetValue(id,out var d))gpuDirty.Add(d);foreach(uint id in buildLights.Excluded)if(!gpuPreviousExclusions.Contains(id)&&buildActors.TryGetValue(id,out var d))gpuDirty.Add(d);gpuPreviousExclusions.Clear();gpuPreviousExclusions.UnionWith(buildLights.Excluded);
-        var updates=new List<NativeGpuSceneActor>();var appearances=new List<NativeGpuOpaqueAppearance>();foreach(var data in gpuDirty){if(BuildFrameOf(data).Destroyed||!buildActors.ContainsKey(data.Id))continue;if(!GpuActorSupported(data)){RemoveGpuActor(data);continue;}
+        var updates=gpuUpdateList;var appearances=gpuAppearanceList;updates.Clear();appearances.Clear();foreach(var data in gpuDirty){if(BuildFrameOf(data).Destroyed||!buildActors.ContainsKey(data.Id))continue;if(!GpuActorSupported(data)){RemoveGpuActor(data);continue;}
             bool old=KnownStockOldPipeline(data)||data.StaticInstances!=null||data.InstanceBuffer!=uint.MaxValue;uint type=0,count=1;byte[] bytes=null;bool dither=false;if(old){var previous=data.RenderModel;data.RenderModel=data.Model;PrepareInstances(data,out type,out count,out bytes,out dither);data.RenderModel=previous;if(type==1||dither||count==0){RemoveGpuActor(data);continue;}}
             if(data.GpuOwned&&data.GpuOld!=old)RemoveGpuActor(data);
             try{ulong family=GpuFamily(data,old,type);ulong source=0;if(old){if(bytes==null){if(gpuIdentitySource==0){var identity=new byte[64];BitConverter.GetBytes(1f).CopyTo(identity,0);BitConverter.GetBytes(1f).CopyTo(identity,20);BitConverter.GetBytes(1f).CopyTo(identity,40);gpuIdentitySource=backend.RegisterGpuSource(identity,false);}source=gpuIdentitySource;}else{if(type==3&&Enumerable.Range(0,bytes.Length/64).Any(i=>bytes[i*64+15]!=0)){RemoveGpuActor(data);continue;}if(!gpuSources.TryGetValue(bytes,out source)){source=backend.RegisterGpuSource(bytes,type==3||type==4);gpuSources.Add(bytes,source);}data.GpuSourceBytes=bytes;}}
-                if(data.PassHandle!=0)RemoveNativePassActor(data,gpu:false);data.GpuSourceBytes=bytes;var input=GpuInput(data,old,type,family,source,appearances,data.GpuHandle==0||data.GpuBindingDirty||data.GpuAppearanceDirty);input.SourceCount=count;if(data.GpuHandle==0){data.GpuHandle=backend.RegisterGpuActor(ref input,appearances.ToArray());data.GpuOwned=true;data.GpuOld=old;gpuTopologyDirty=true;TrackGpuVisibleActor(data);SyncIndexMembership(data);}else updates.Add(input);
+                if(data.GpuHandle!=0&&!data.GpuBindingDirty&&!data.GpuAppearanceDirty&&GpuRootPosesActive&&GpuRootCovers(data,BuildFrameOf(data),old,type,family,source,count)){if(GpuRootPosesVerify)VerifyGpuRootPose(data,BuildFrameOf(data));GpuRootSkips++;continue;}
+                if(data.PassHandle!=0)RemoveNativePassActor(data,gpu:false);data.GpuSourceBytes=bytes;var input=GpuInput(data,old,type,family,source,appearances,data.GpuHandle==0||data.GpuBindingDirty||data.GpuAppearanceDirty);input.SourceCount=count;if(data.GpuHandle==0){data.GpuHandle=backend.RegisterGpuActor(ref input,GpuAppearanceArray(),appearances.Count);data.GpuOwned=true;data.GpuOld=old;gpuTopologyDirty=true;TrackGpuVisibleActor(data);SyncIndexMembership(data);}else updates.Add(input);
                 // Same key the traversal would declare for this actor's root, kept resident as for pass-owned actors.
-                if(backend.StableMainOrderEnabled)backend.SetResidentMainOwner(data.Id,(data.Flags&RenderFlags.SkipInMainView)==0?MainGroupKey(data,true):null);data.GpuFamily=family;data.GpuSource=source;data.GpuType=type;data.GpuBindingDirty=false;data.GpuAppearanceDirty=false;data.GpuFallbackReason=null;
+                if(backend.StableMainOrderEnabled)backend.SetResidentMainOwner(data.Id,(data.Flags&RenderFlags.SkipInMainView)==0?MainGroupKey(data,true):null);data.GpuFamily=family;data.GpuSource=source;data.GpuType=type;data.GpuPoseCount=count;data.GpuPoseFlags=input.Input.Flags;data.GpuPoseGroup=input.Group;data.GpuBindingDirty=false;data.GpuAppearanceDirty=false;data.GpuFallbackReason=null;
             }catch(InvalidOperationException error){data.GpuFallbackReason=error.Message;RemoveGpuActor(data);}
-        }gpuDirty.Clear();if(updates.Count!=0)backend.UpdateGpuActors(updates.ToArray(),appearances.ToArray());
+        }gpuDirty.Clear();if(updates.Count!=0){if(gpuUpdateArray.Length<updates.Count)gpuUpdateArray=new NativeGpuSceneActor[updates.Count*2];updates.CopyTo(gpuUpdateArray);backend.UpdateGpuActors(gpuUpdateArray,updates.Count,GpuAppearanceArray(),appearances.Count);}
+        if(GpuRootPosesActive)SendGpuRootPoses();
     }
+    // Every GPU-owned actor is tracked in gpuOwnedActors (registration and RemoveGpuActor), so this replaces a LINQ
+    // count over every build actor each frame.
+    bool AnyGpuOwnedActor(){foreach(var a in gpuOwnedActors)if(a.GpuOwned&&buildActors.TryGetValue(a.Id,out var current)&&ReferenceEquals(current,a))return true;return false;}
     unsafe void PublishGpuScene(){
-        if(!gpuActive)return;using var profile=ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.NativePassPublication);var owned=buildActors.Values.Count(a=>a.GpuOwned);if(owned==0){if(gpuTopologyDirty)ClearGpuOwnership();return;}
+        if(!gpuActive)return;using var profile=ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.NativePassPublication);if(!AnyGpuOwnedActor()){if(gpuTopologyDirty)ClearGpuOwnership();return;}
         NativePassFrame frame;NativeGpuOpaqueView[] packed;
         using(ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.GpuFrameInputs)){
         var views=BuildNativeViews(out frame);packed=new NativeGpuOpaqueView[views.Count];
@@ -121,5 +182,5 @@ public sealed partial class VulkanScene {
         }
         using(ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.GpuVisibilityPublication))backend.PublishGpuVisibility(results);
     }
-    void ClearGpuOwnership(){foreach(var data in buildActors.Values)RemoveGpuActor(data);if(gpuActive||gpuFamilies.Count!=0)backend.ClearGpuScene();gpuFamilies.Clear();gpuFamilyMaterials.Clear();gpuRelevantMaterials.Clear();gpuSources.Clear();gpuIdentitySource=0;gpuDirty.Clear();gpuPreviousExclusions.Clear();gpuActive=false;gpuTopologyDirty=false;}
+    void ClearGpuOwnership(){foreach(var data in buildActors.Values)RemoveGpuActor(data);if(gpuActive||gpuFamilies.Count!=0)backend.ClearGpuScene();gpuFamilies.Clear();gpuFamilyMaterials.Clear();gpuRelevantMaterials.Clear();gpuSources.Clear();gpuRoots.Clear();gpuIdentitySource=0;gpuDirty.Clear();gpuPreviousExclusions.Clear();gpuActive=false;gpuTopologyDirty=false;}
 }

@@ -1,5 +1,13 @@
 # SE-Vulkan changelog
 
+## 1.9.0 — 2026-12-10
+
+- Cache whether any GPU-opaque part needs distance fade when parts are published, instead of scanning every part each frame while recording (about 0.37 ms of recording per frame).
+- Cheaper GPU-scene commits for moving grids (about 370 actor pose updates a frame on Pertam): reuse the update buffers instead of allocating about 0.7 MB a frame, cache each model's GPU technique support, keep validated appearance tables without copying or re-checking them in the native registry, and move rather than copy queued resident actors. The frame-build stage fell from about 4.25 to 4.03 ms.
+- Root-relative GPU poses for moving grids (`SE_VULKAN_GPU_ROOT_POSES=0` turns them off). A block actor's pose is committed once relative to its grid root; when the grid moves, the plugin sends one root pose and the native registry recomposes the blocks the way the game does. On Pertam this replaces about 345 of the 370 per-frame pose commits with about 3 root poses, and the frame-build commit step fell from 0.80 to about 0.5 ms. `SE_VULKAN_GPU_ROOT_POSES_VERIFY=1` compares each composed pose with the game's world matrix (2.7 million checks, maximum difference 0).
+- Build the GPU-opaque recording batch lists in a pool job started when stage B latches the frame, joined when the recording applies it, instead of on the recording thread (about 0.31 ms a frame; `SE_VULKAN_GPU_OPAQUE_LATCH_MEMBERSHIP=0` turns it off, `SE_VULKAN_GPU_OPAQUE_LATCH_VERIFY=1` checks the lists against an uncached rebuild). Pertam frame interval with it: 4.01–4.13 ms with and without Anomaly idle, against 4.18–4.42 ms in paired runs without it.
+- Pertam, paired against 1.8.1 (plugin and native): frame interval 4.23–4.28 ms against 4.64–4.69 ms without Anomaly, and 4.22–4.31 ms against 4.73–4.77 ms with Anomaly idle.
+
 ## 1.8.1 — 2026-12-10
 
 - Turn decoupled present off by default. With driver 621.01 its worker's present call blocked for about 15 ms, and the render thread waited on it. In the Pertam orbit lane, frame cadence improved from 15.8 ms to 6.3-6.4 ms and the present call from 15.1 ms to 0.36 ms. `SE_VULKAN_DECOUPLED_PRESENT=1` turns it back on.

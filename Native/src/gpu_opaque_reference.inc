@@ -3,8 +3,10 @@ struct OpaqueReferenceControl {SevkOpaqueFrame frame;uint32_t actor_count,family
 static_assert(sizeof(SevkOpaqueActor)==320&&sizeof(SevkOpaqueFamily)==80&&sizeof(SevkOpaquePart)==196);
 static_assert(sizeof(SevkOpaqueView)==296&&sizeof(SevkOpaqueFrame)==80&&sizeof(SevkOpaqueSelector)==56);
 static_assert(sizeof(SevkOpaqueReference)==80&&sizeof(SevkOpaqueSelection)==16&&sizeof(OpaqueReferenceControl)==120);
+// The latched-membership job reads a queued frame and writes the membership caches: join it before either changes.
+void join_opaque_membership(bool rethrow=true){auto& s=opaque_reference;if(!s.membership_job)return;auto job=std::move(s.membership_job);if(rethrow)job->wait();else job->join();}
 void cleanup_opaque_reference(){
-    auto& s=opaque_reference;
+    join_opaque_membership(false);auto& s=opaque_reference;
     for(auto& slot:s.slots)for(auto* b:{&slot.actors,&slot.views,&slot.selections,&slot.groups,&slot.references,&slot.args,&slot.draws,&slot.counts,&slot.stock_objects,&slot.stock_colour,&slot.stock_depth,&slot.stock_draws,&slot.scan,&slot.object_inputs,&slot.parts,&slot.runs})destroy_buffer(*b);
     for(auto* b:{&s.families,&s.parts,&s.sources,&s.vertices,&s.indices,&s.selectors,&s.spot_signatures,&s.role_parts})destroy_buffer(*b);
     if(s.compute_timing)vkDestroyQueryPool(device,s.compute_timing,nullptr);
@@ -81,7 +83,7 @@ void init_opaque_reference(const SevkOpaqueReferenceConfig& c,bool shared_geomet
         c.source_count>gpu_opaque::storage_range/64||c.vertex_count>gpu_opaque::storage_range/12||c.index_count>gpu_opaque::storage_range/4||c.reference_capacity>gpu_opaque::storage_range/128-1||
         uint64_t(c.draw_capacity)*c.view_count>gpu_opaque::storage_range/32)throw std::runtime_error("invalid/admission-disabled opaque reference configuration: enabled="+std::to_string(opaque_caps.enabled)+", actors="+std::to_string(c.actor_count)+", families="+std::to_string(c.family_count)+", parts="+std::to_string(c.part_count)+", views="+std::to_string(c.view_count)+", sources="+std::to_string(c.source_count)+", references="+std::to_string(c.reference_capacity)+", draws="+std::to_string(c.draw_capacity)+", batches="+std::to_string(c.reserved)+", textures="+std::to_string(c.material_count));
     if(opaque_reference.next_ready||opaque_reference.queued[0].ready||opaque_reference.queued[1].ready){std::fprintf(stderr,"GPU-scene publication drops frames: next %d queued %d/%d latched %llu applied %llu\n",int(opaque_reference.next_ready),int(opaque_reference.queued[0].ready),int(opaque_reference.queued[1].ready),(unsigned long long)gpu_frames_latched,(unsigned long long)gpu_frames_applied);std::fflush(stderr);}
-    wait(next_completion);auto previous=std::move(opaque_reference);opaque_reference={};auto& s=opaque_reference;
+    join_opaque_membership();wait(next_completion);auto previous=std::move(opaque_reference);opaque_reference={};auto& s=opaque_reference;
     try{
         s.stock_geometry=shared_geometry;
         s.view_batches=std::getenv("SE_VULKAN_GPU_OPAQUE_VIEW_BATCHES")&&std::string(std::getenv("SE_VULKAN_GPU_OPAQUE_VIEW_BATCHES"))=="1";
@@ -114,7 +116,7 @@ void init_opaque_reference(const SevkOpaqueReferenceConfig& c,bool shared_geomet
         s.depths.resize(c.view_count);
         s.families=opaque_reference_buffer(c.family_count*sizeof(SevkOpaqueFamily),storage,c.families);
         s.parts=opaque_reference_buffer(c.part_count*sizeof(SevkOpaquePart),storage,s.part_inputs.data());
-        s.gpu_part_inputs=s.part_inputs;
+        s.gpu_part_inputs=s.part_inputs;refresh_opaque_distance_fade();
         s.recording_families=gpu_opaque::recording_family_batches(s.part_inputs,c.family_count);
         // Internal immutable selected-LOD lists. Public family/part ABI and
         // original part identities remain unchanged for coverage/readback.
@@ -244,13 +246,15 @@ void opaque_reference_dependency(VkCommandBuffer cmd,VkPipelineStageFlags2 sourc
     VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};barrier.srcStageMask=source;barrier.srcAccessMask=src;barrier.dstStageMask=destination;barrier.dstAccessMask=dst;
     VkDependencyInfo info{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};info.memoryBarrierCount=1;info.pMemoryBarriers=&barrier;vkCmdPipelineBarrier2(cmd,&info);
 }
+void refresh_opaque_distance_fade(){auto& s=opaque_reference;
+    s.needs_distance_fade=std::any_of(s.gpu_part_inputs.begin(),s.gpu_part_inputs.end(),[](const auto& part){return (part.flags&1u) && part.padding;});}
 OpaqueReferenceControl opaque_reference_control(){
     auto& s=opaque_reference;
     // The standalone reference has no stock Frame.hlsli. Only derived OLD
     // depth-fade casters consume this signature; keep their layout check strict.
-    bool needs_distance_fade=std::any_of(s.gpu_part_inputs.begin(),s.gpu_part_inputs.end(),
-        [](const auto& part){return (part.flags&1u) && part.padding;});
-    uint32_t distance_fade=needs_distance_fade?world_distance_fade_bits():0u;
+    // needs_distance_fade is derived when gpu_part_inputs is replaced (refresh_opaque_distance_fade). Scanning every
+    // part here each frame cost about 0.37 ms of recording on Pertam.
+    uint32_t distance_fade=s.needs_distance_fade?world_distance_fade_bits():0u;
     return {s.frame,uint32_t(s.actors.size()),uint32_t(s.family_inputs.size()),s.part_count,s.view_count,s.reference_capacity,s.draw_capacity,0,s.batch_count,distance_fade,0};
 }
 // Plan 4 milestone 2. Build writes the pending frame inputs and its host rows (scene calls, alongside a recording).
@@ -260,7 +264,7 @@ OpaqueReferenceControl opaque_reference_control(){
 // at the world queue (capture_queued_view) and apply when the recording starts; one build thread does both at
 // begin_frame, where no recording is in flight.
 void latch_opaque_reference_queued(uint32_t submission){
-    auto& s=opaque_reference;if(!s.next_ready)return;auto& q=s.queued[submission&1u];
+    auto& s=opaque_reference;if(!s.next_ready)return;join_opaque_membership();auto& q=s.queued[submission&1u];
     if(q.ready){std::fprintf(stderr,"GPU-scene latch overwrites submission %u (latched %llu applied %llu)\n",submission&1u,(unsigned long long)gpu_frames_latched,(unsigned long long)gpu_frames_applied);std::fflush(stderr);}
     q.frame=s.next_frame;q.view_count=s.next_view_count;q.views.swap(s.next_views);q.view_map=gpu_resident.next_view_map;q.ready=true;s.next_ready=false;
     // Appearance commits move spans (the arena revision): copy it whole. Otherwise only changed actor rows and headers.
@@ -269,13 +273,21 @@ void latch_opaque_reference_queued(uint32_t submission){
         std::memcpy(s.latched_objects.bytes.data()+a*gpu_opaque::appearance_header_stride,s.object_inputs.bytes.data()+a*gpu_opaque::appearance_header_stride,128);}
     if(q.actors.size()!=s.latched_actors.size()){q.actors=s.latched_actors;q.versions=s.latched_versions;}
     else for(size_t a=0;a<q.actors.size();a++)if(q.versions[a]!=s.latched_versions[a]){q.actors[a]=s.latched_actors[a];q.versions[a]=s.latched_versions[a];}
+    // The frame's recording batch lists, built by a pool job started here and joined when the recording applies the
+    // frame, instead of on the recording thread (RecordingMembership, about 0.31 ms a frame on Pertam).
+    q.batches_ready=false;
+    if(s.view_batches&&opaque_latch_membership()){auto job=std::make_shared<sevk_jobs::Group>();auto* queued=&q;
+        sevk_jobs::shared().submit(*job,sevk_jobs::Upload,sevk_jobs::Priority::High,[this,queued]{auto& r=opaque_reference;
+            opaque_recording_membership(queued->actors,queued->versions,queued->views,r.latch_batches,false);queued->batches=r.latch_batches;queued->batches_ready=true;});
+        s.membership_job=std::move(job);}
     s.latched=true;s.latch_unbegun=true;++gpu_frames_latched;record_cv.notify_all();
 }
 void apply_opaque_reference_queued(uint32_t submission){
     auto& s=opaque_reference;auto& q=s.queued[submission&1u];
     // A published GPU scene recording without its latched frame draws no GPU-owned objects (a dropped frame).
     if(!q.ready){if(gpu_resident.published&&opaque_stock.ready&&gpu_frames_missed++<20){std::fprintf(stderr,"GPU-scene frame missed: submission %u queued %d/%d next_ready %d latched %u applied %llu\n",submission&1u,int(s.queued[0].ready),int(s.queued[1].ready),int(s.next_ready),unsigned(gpu_frames_latched),(unsigned long long)gpu_frames_applied);std::fflush(stderr);}return;}
-    ++gpu_frames_applied;
+    ++gpu_frames_applied;join_opaque_membership();
+    if(q.batches_ready){s.recording_batches.swap(q.batches);q.batches_ready=false;s.batches_applied=true;}
     s.frame=q.frame;s.view_count=q.view_count;s.views.swap(q.views);gpu_resident.view_map=q.view_map;s.frame_ready=true;s.rec_actors.swap(q.actors);s.rec_versions.swap(q.versions);q.ready=false;
 }
 void latch_opaque_reference_frame(){if(build_stages)return;latch_opaque_reference_queued(0);apply_opaque_reference_queued(0);}

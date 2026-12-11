@@ -22,6 +22,9 @@ public sealed partial class VulkanScene
         public BoundingBoxD Bounds;
         // The nearest root ancestor (occlusion group key), or null.
         public MyActor GroupRoot;
+        // This actor's pose relative to GroupRoot: the product of the game's relative transforms up the parent chain
+        // (the game composes child worlds the same way), valid only when every link has a valid relative transform.
+        public MatrixD RootRelative;public float RootScale;public bool RootValid;
         MatrixD inverse;int inverseIndex=-1;
         // Build-only cache of the inverse world matrix (the game's MyActor.WorldMatrixInv).
         public MatrixD WorldInv{get{if(inverseIndex!=WorldIndex){MatrixD.Invert(ref World,out inverse);inverseIndex=WorldIndex;}return inverse;}}
@@ -31,6 +34,7 @@ public sealed partial class VulkanScene
         {
             World=source.World;WorldIndex=source.WorldIndex;ForwardScale=source.ForwardScale;LocalAabb=source.LocalAabb;HasLocalAabb=source.HasLocalAabb;
             HasParent=source.HasParent;Visible=source.Visible;Destroyed=source.Destroyed;Bounds=source.Bounds;GroupRoot=source.GroupRoot;
+            RootRelative=source.RootRelative;RootScale=source.RootScale;RootValid=source.RootValid;
         }
         // MyActor.CalculateCameraDistanceSquared for a parented actor.
         public float ParentedCameraDistanceSquared(Vector3D camera)=>(float)LocalAabb.DistanceSquared(Vector3D.Transform(camera,WorldInv));
@@ -75,7 +79,16 @@ public sealed partial class VulkanScene
         }
         frame.Visible=IsVisible(actor);
         frame.GroupRoot=GroupRootOf(actor);
+        frame.RootValid=!frame.Destroyed&&frame.GroupRoot!=null&&RootRelativeOf(actor,frame.GroupRoot,out frame.RootRelative,out frame.RootScale);
         frame.Bounds=data.Bounds;
+    }
+    static bool RootRelativeOf(IMyActor actor,MyActor root,out MatrixD relative,out float scale){
+        relative=MatrixD.Identity;scale=1;
+        for(IMyActor node=actor;node!=root;node=node.Parent){
+            if(node==null||!node.RelativeTransformValid)return false;
+            var link=node.RelativeTransform;MatrixD linkD=link;relative=relative*linkD;scale*=link.Forward.Length();
+        }
+        return true;
     }
     static MyActor GroupRootOf(MyActor actor){if(actor.IsDestroyed)return null;for(IMyActor node=actor.Parent;node!=null;node=node.Parent)if(node is MyActor root&&root.IsRoot())return root;return null;}
     void LatchActorFrames(){launchParity=buildParity;buildParity=applyParity;applyParity=(applyParity+1)%ActorFrameSlots;}

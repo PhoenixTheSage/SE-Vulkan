@@ -16,7 +16,10 @@ namespace ClientPlugin.Rendering.Interop;
     public uint Size,AbiVersion;public ulong Handle,Family,Source,Group;
     public uint SourceFirst,SourceCount,AppearanceFirst,AppearanceCount;
     public NativeGpuOpaqueActor Input;public NativeGpuOpaqueSelector Selector;public fixed byte Object[128];
+    // Root-relative pose (RootFlags&1): 4x3 row-major relative matrix, scale and local box; see SevkGpuSceneActor.
+    public uint RootOwner,RootFlags;public fixed double RootRelative[12];public float RootScale,RootReserved;public fixed float RootLocalMin[3],RootLocalMax[3];
 }
+[StructLayout(LayoutKind.Sequential,Pack=8)]public unsafe struct NativeGpuRootPose {public uint Owner,Reserved;public fixed double World[12];public float Scale,Padding;}
 [StructLayout(LayoutKind.Sequential,Pack=8)]public unsafe struct NativeGpuOpaqueSelector {public int Current,Other;public float Transition,Start;public uint Initialized,Border,Generation,Epoch;public fixed double LastCamera[3];}
 [StructLayout(LayoutKind.Sequential,Pack=8)]public struct NativeGpuOpaqueBatch {public ulong Mesh;public uint Old,MainPipeline,DepthPipeline,ForwardPipeline,Flags,Reserved;}
 [StructLayout(LayoutKind.Sequential,Pack=8)]public unsafe struct NativeGpuOpaqueView {public fixed double Planes[24];public double MinimumSizeSquared,MaximumDistance;public fixed float Projection[16];public int MinimumLod,Shift,VisibleShift;public uint Flags,Id,Light;}

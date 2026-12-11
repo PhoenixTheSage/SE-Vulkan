@@ -1004,3 +1004,175 @@ Findings:
 2. **The GPU-driven opaque compute cull is 14 times slower than in November.** It now takes 2.54 ms against 0.34 ms. Stage 9 (MembershipCounts) alone went from 64 µs to 2,285 µs, with the same SPIR-V. Its buffers use `GpuOpaqueDeviceLocal`, which places them in the DEVICE_LOCAL|HOST_VISIBLE BAR heap. On this box Resizable BAR is now off: BAR1 is 256 MiB, with 227 MiB already used at idle. Dropping the policy, so the buffers go to plain host memory, makes the cull worse (5.8 ms; 81.7 ms cadence). The remaining over-4.17 ms CpuMean is GPU back-pressure from this 5.5 ms GPU frame; the variance between runs follows the GPU time.
 3. **Fix: `spot_signatures` lives in VRAM.** It is about 3 KB per actor and only the GPU uses it, yet it sat in the BAR heap. Allocating it as a GPU working buffer, zero-filled on the GPU, brings MembershipCounts back to 116 µs and the whole cull to about 0.37 ms. The GPU frame drops to 3.2 ms and the render thread to about 2.6 ms, with or without Anomaly idle. Two earlier attempts crashed with an access violation in `NativeBackend.PublishGpuScene`. The same one-line change ran cleanly three times on 2026-12-10, once with a native crash tracer armed. The earlier crashes were not reproduced, and their cause is not known.
 4. The other opaque inputs (families, parts, selectors, per-slot actors and views) still use the BAR heap, because the CPU writes them in place. They are small, and the cull is back at its November cost, so they are left as they are.
+
+### What sets the 4.6 ms interval after 1.8.1 (2026-12-10)
+
+Pertam orbit, hidden window, same lane settings. Measured with CpuDetail + NativeCritical (Vulkan-d79fc9bf…) and the pipeline census + record laps (Vulkan-ec782593…).
+
+- **Critical path: the native recording thread, plus the hand-off into it.** Recording takes about 3.6–4.0 ms per frame (record laps total 3.58 ms; RecordOwner reads 4.74 ms with the per-API timers on). After each recording ends, the recorder sits idle about 0.66 ms ("launch gap") until the launch thread starts the next one. 4.0 + 0.66 ≈ the 4.6 ms interval.
+- **The launch thread waits on the recorder at `EndUploads`.** `sevk_end_uploads` is not deferrable, so frame N+1's launch blocks until frame N's recording ends: 11,259 waits, about 2.2 ms per frame. After waking, it runs the rest of the launch in order before the recorder can start again: upload flush, quality setters, guest frame inputs, `BeginFrame`, sprites, `SubmitFrame`. Measured from record end: the launch thread is awake at 95 µs, has replayed at 142 µs, starts `BeginFrame` at 471 µs and launches at 656 µs.
+- **Not the limiter:**
+  - The render thread: about 3.2 ms with present and the game loop.
+  - The GPU: about 3.2–3.4 ms.
+  - The present call: 0.35 ms.
+  - The upload batch's present join: 1.2 ms total across 1,049 flushes.
+- **Biggest recording laps:**
+
+  | Lap | ms |
+  |---|---|
+  | Prepare opaque reference | 0.405 |
+  | New main record | 0.342 |
+  | Spot shadows | 0.322 |
+  | Prepare pass GPU | 0.295 |
+  | G-buffer voxels | 0.190 |
+  | New main wait (on parallel main workers) | 0.188 |
+  | Particles | 0.137 |
+  | Transparency | 0.121 |
+  | GPU spot wait | 0.111 |
+
+To get under 4.17 ms, remove about 0.45 ms from the recorder's cycle:
+
+1. **Overlap the hand-off.** Make end-of-uploads and the launch-tail setters deferrable, as `QueueWorld` already is. Then frame N+1's launch is fully queued while frame N records, and the recorder starts again at once. This targets most of the 0.66 ms gap.
+2. **Trim recording.** Targets: the opaque cull's CPU-side preparation, the main-record and spot-shadow waits, and the probe and voxel laps.
+
+#### The hand-off gap in detail (2026-12-10)
+
+The pipeline census now lists every native call made between a recording's end and the next launch (`GapSites`: entry offset, start offset, duration). With the record laps on, it also adds the waiting call's wake and replay times. Steady-state timeline, in µs after the recording ends (Vulkan-8c97e7e1…, Vulkan-8697950e…):
+
+| µs | Step |
+|---|---|
+| 101 | Launch thread wakes from its wait in `sevk_end_uploads` |
+| 103–158 | Deferred native calls replay |
+| ~160–245 | Upload batch flush |
+| 458 | `sevk_set_hdr_quality` |
+| 471–588 | `sevk_begin_frame` (105 µs; about 43 µs of it waits on the GPU for the frame slot) |
+| ~577 | Sprites |
+| ~650–710 | Guest frame callback and the launch |
+
+**A record-end spin made no difference.** I tried sleeping until about 250 µs before the recording's expected end and spinning for the rest, to cut the 100 µs wake. Paired lanes measured 4.66 / 4.62 ms with the spin and 4.55 / 4.63 ms without, so it was reverted.
+
+Most of the gap is serial by design. `BeginFrame`, the deferred-call replay and the upload flush all need the renderer's single frame state, which the recorder holds until it finishes. `BeginFrame`'s result also steers the managed launch, and the guest frame callback runs inside the open frame. Overlapping them with the recording needs two independent sets of frame-opening state, with `BeginFrame` for frame N+1 running while frame N records. That is a re-architecture, not a toggle.
+
+#### Trimming recording time (2026-12-10)
+
+Record laps and the GPU-scene CPU cost buckets on Pertam:
+
+- **Kept: cached distance-fade flag.** `opaque_reference_control()` scanned every GPU-opaque part (`std::any_of`) once per frame on the recording thread, about 0.37 ms. The flag is now derived whenever `gpu_part_inputs` is replaced. Paired against the 1.8.1 DLL:
+  - Frame interval: 4.41 / 4.45 ms against 4.62 / 4.69 ms without Anomaly, and 4.48 / 4.57 ms against 4.58 / 4.77 ms with Anomaly idle.
+  - Render thread: about 1.8 ms instead of about 2.6 ms.
+- **Not kept: worker caps.** Raising the main-pass secondary cap to 6 and the spot-map recording cap to 8 moved about 0.08 ms of laps and did not change the interval.
+- **Not kept: latched recording membership.** Membership (`prepare_opaque_stock`) costs about 0.30 ms per frame; on the orbiting camera its cache never reuses. Built at the world-queue latch, it cut recording from 4.14 to 3.56 ms (launch to record end), but the interval did not follow:
+  - Built inline at the latch, it lengthened the world queue that stage A's gate waits on (`StageGate` 0.52 to 0.75 ms).
+  - Built as a pool job, it competed with stage A for workers: the interval was 4.55 ms with it and 4.45 ms without, across three pairs.
+- **Where the limit is now:** the recorder spends about 3.6–3.9 ms per frame. The limit is now stage A, the frame-build thread: `BuildThread` about 4.4 ms wall per frame, including about 0.5–0.75 ms waiting at the stage gate for stage B's world queue. The render thread waits for it (`BuildJoin` about 2.8 ms). The next trims belong in stage A: native pass commits and publication (about 1.1–1.3 ms), the GPU-resident queue (0.41 ms), actor traversal (0.32 ms), and the gate wait.
+
+#### Trimming the frame-build stage (2026-12-10)
+
+**Correction to the section above.** From 12:50 to 16:21 the native deploy did not reach `Assets/Native/win-x64`, so the harness ran one 12:50 DLL in every lane. The latched-membership comparisons and the paired numbers above measured that DLL, not the code described, so treat them as unverified. The batch below checks that the deployed DLL hash matches the build. Its baseline is 1.8.1 built from `dbdc455`, plugin and native.
+
+**Where stage A's time went.** Stage A is the frame-build thread, at about 4.25 ms per frame:
+- **`NativePassCommits`, 1.0–1.1 ms.** About 370 GPU-owned actors are re-committed every frame because moving grids dirty every child actor. Measured with timestamp accumulators at steady state, per frame:
+  - Native update call: 0.49 ms. Of that, `registry.update` is 0.40 ms.
+  - Support check: 0.20 ms.
+  - Building inputs: 0.17 ms.
+  - Main-owner update: 0.08 ms.
+- **`GpuResidentQueue`, 0.43 ms.** This is native CPU work, not a wait: the census counted no latch waits. Per frame:
+  - `changed()` copies: 0.12 ms.
+  - Delta build: 0.13 ms.
+  - Rebind and upload-mirror copies: 0.06 ms.
+  - Frame validation: 0.06 ms.
+
+**Changes:**
+- **Managed:**
+  - The update and appearance lists and their arrays are reused, and prefix counts go over the interop. This removes about 0.7 MB a frame of allocation.
+  - `GpuModelSupported` is cached per model.
+  - `PublishGpuScene` checks `gpuOwnedActors` instead of running a LINQ count over all 6,338 actors.
+- **Native:**
+  - `Registry::update` moves a pose-only actor's previous appearance table across instead of copying it and re-validating it through a `std::set`. Duplicate checks use sorted vectors.
+  - The queue reserves its vectors and moves changed actors into the upload mirror.
+  - `sevk_gpu_opaque_registry` passes all 48 checks.
+- **Results (CpuDetail):**
+  - `NativePassCommits`: 1.0 to 0.80 ms.
+  - `GpuResidentQueue`: 0.43 to 0.33 ms.
+  - `BuildThread`: 4.25 to 4.03 ms.
+  - No "GPU-scene frame missed" messages.
+
+**Paired batch.** Interleaved, hidden window, two rounds, interval in ms:
+
+| Lane | New | 1.8.1 | New + `SE_VULKAN_STAGE_GATE=1` |
+|---|---|---|---|
+| No Anomaly | 4.277 / 4.229 | 4.638 / 4.688 | 4.255 / 4.160 |
+| Anomaly idle | 4.314 / 4.216 | 4.769 / 4.734 | 4.325 / 4.186 |
+
+- Present calls are about 0.33 ms (1.8.1: about 0.36 ms).
+- GPU time is 3.1–3.4 ms in every lane.
+- `CpuMean` rose from about 2.7 to about 3.5 ms. The render thread's own work did not grow; with stage A shorter, it spends more of each frame waiting in `BuildJoin` (2.39 ms of a 4.0 ms frame in CpuDetail).
+- The native stage gate is within noise of the default (−0.05 / −0.07 ms without Anomaly, +0.01 / −0.03 ms with), so it stays opt-in.
+
+**What still sets the interval.** The interval is about 4.2–4.3 ms, so 4.17 ms is not yet met.
+- **Stage A, about 4.0 ms in CpuDetail.** The remaining costs are about 370 per-frame pose commits (managed about 0.5 ms, native about 0.55 ms) and the 0.5 ms gate wait.
+- **The recorder, about 3.6 ms from launch to record end,** plus the hand-off gap.
+- **The structural fix** is to send moving grids as one root pose plus parent-relative children, so a grid move costs one update instead of one per block. That is a GPU-scene contract change; DX11 needs no counterpart.
+
+#### Root-relative GPU poses (2026-12-10)
+
+**Why.** On Pertam about 370 GPU actors are re-committed every frame. The census showed that about 345 of them are children whose pose relative to their root is unchanged, hanging off about 11 roots. A grid move dirties every block actor under it (`AcceptTransformNotification` recurses into the children).
+
+**Contract.**
+- `SevkGpuSceneActor` gains a root binding: root owner, a 4×3 root-relative matrix, a relative scale and the local box.
+- `sevk_gpu_scene_root_poses` sends root world matrices.
+- The registry keeps the bindings per root. For each moved root, it recomposes every bound child the way the game does:
+  - World is the relative matrix times the root world.
+  - Bounds follow VRageMath's `BoundingBox.Transform(MatrixD)`.
+  - Scale is the root scale times the relative scale.
+  - The parent inverse is recomputed for parented OLD actors.
+- A root re-sent without moving, or a child whose composed pose is unchanged, keeps its revision. An earlier build re-revisioned them and raised GPU time from 3.2 to 3.6 ms through cached-depth invalidation.
+- The registry test passes 53 checks, including composition, bounds and unbinding.
+
+**Managed.**
+- The actor frame records the chain of the game's relative transforms up to the group root (`RootRelativeOf`). It is valid only when every link is valid; the game composes child worlds from the same values.
+- A pose-only commit whose root, relative chain, local box, scale, flags, group, family and source are all unchanged is skipped.
+- Each moved root (by world index) sends one pose.
+- This runs only with GPU-owned inputs.
+
+**Correctness.** Over 2.7 million skipped commits, `SE_VULKAN_GPU_ROOT_POSES_VERIFY=1` found a maximum difference of 0 between the composed pose and the game's world matrix. No GPU-scene frames were missed.
+
+**Cost (CpuDetail).**
+- `NativePassCommits`: 0.80 to about 0.5 ms.
+- `NativePassPublication`: about 1.30 to about 0.9 ms.
+- About 3 root poses a frame.
+
+**Paired, no Anomaly, three pairs.** The box was noisier than in the batch above.
+- Root poses on: 4.372 / 4.413 / 4.234 ms, mean 4.34 ms.
+- Root poses off: 4.549 / 4.379 / 4.472 ms, mean 4.47 ms.
+
+**Where the limit is now.** The recorder, at about 3.7 ms from launch to record end, plus the hand-off gap. The next candidate is moving recording membership (about 0.31 ms a frame, `RecordingMembership`) off the recorder. Its earlier test ran the stale DLL and needs repeating.
+
+**Scope.** This contract is internal to the Vulkan GPU scene. DX11 has no counterpart to change, and it is not an Anomaly framework gap.
+
+#### Recording membership at the latch, retested (2026-12-10)
+
+**What moved.** Recording membership (`RecordingMembership`, about 0.31 ms a frame) now runs in a pool job:
+- `latch_opaque_reference_queued` starts it on stage B, so it neither lengthens the world queue nor waits on the recorder.
+- `apply_opaque_reference_queued` joins it at record start and swaps the queued lists in.
+
+**Safety.**
+- The membership caches update incrementally, so the job writes a persistent `latch_batches` and copies it into the queued frame.
+- A new latch joins the previous job before touching the caches.
+- Publication already waits until no latched frame is unapplied.
+- A frame applied without lists falls back to the uncached build on the recorder, which leaves the caches alone.
+
+**Correctness.** `SE_VULKAN_GPU_OPAQUE_LATCH_VERIFY=1` rebuilt the lists uncached on the recorder: 6,029 of 6,029 frames latched, 0 mismatches, no missed frames.
+
+**Paired, hidden window, two rounds.** The deployed DLL hash was checked.
+
+| Lane | Latched | On the recorder (`=0`) |
+|---|---|---|
+| No Anomaly | 4.131 / 4.006 | 4.178 / 4.416 |
+| Anomaly idle | 4.131 / 4.059 | 4.268 / 4.257 |
+
+- GPU time is 3.1–3.5 ms in every lane.
+- Present calls are 0.32–0.37 ms.
+- `CpuMean` is 3.3–3.5 ms latched and 3.5–3.8 ms on the recorder. Most of that is the render thread waiting in `BuildJoin`.
+
+**Result.** With the frame-build trims, root-relative poses and this change, every latched lane is under the 4.17 ms target. The earlier "not kept" result for this change ran the stale 12:50 DLL and is superseded.

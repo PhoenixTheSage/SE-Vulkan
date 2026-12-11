@@ -64,7 +64,12 @@ typedef struct SevkGpuSceneActor {
     uint32_t size,abi_version;uint64_t handle,family,source,group;
     uint32_t source_first,source_count,appearance_first,appearance_count;
     SevkOpaqueActor input;SevkOpaqueSelector selector;uint8_t object[128];
+    /* Root-relative pose (root_flags&1): world = root_relative x root world, scale = root_scale x root scale, bounds =
+     * the local box transformed by world. Matrices are 4x3 row-major (rows Right, Up, Backward, Translation). A
+     * bound actor's pose is recomposed whenever sevk_gpu_scene_root_poses moves its root. */
+    uint32_t root_owner,root_flags;double root_relative[12];float root_scale,root_reserved,root_local_min[3],root_local_max[3];
 } SevkGpuSceneActor;
+typedef struct SevkGpuRootPose {uint32_t owner,reserved;double world[12];float scale,padding;} SevkGpuRootPose;
 /* appearance_count == UINT32_MAX preserves the resident table on pose updates.
  * Registration and family replacement require an explicit complete table. */
 SEVK_API int32_t SEVK_CALL sevk_gpu_scene_model(void* ctx,const SevkPassPart* parts,uint32_t count,uint32_t old,uint64_t* handle);
@@ -73,6 +78,7 @@ SEVK_API int32_t SEVK_CALL sevk_gpu_scene_family(void* ctx,const float* distance
 SEVK_API int32_t SEVK_CALL sevk_gpu_scene_source(void* ctx,const void* bytes,uint32_t count,uint32_t cube,uint64_t* handle);
 SEVK_API int32_t SEVK_CALL sevk_gpu_scene_actor(void* ctx,const SevkGpuSceneActor* actor,const SevkOpaqueAppearance* appearances,uint32_t count,uint64_t* handle);
 SEVK_API int32_t SEVK_CALL sevk_gpu_scene_updates(void* ctx,const SevkGpuSceneActor* actors,uint32_t count,const SevkOpaqueAppearance* appearances,uint32_t appearance_count);
+SEVK_API int32_t SEVK_CALL sevk_gpu_scene_root_poses(void* ctx,const SevkGpuRootPose* poses,uint32_t count);
 SEVK_API int32_t SEVK_CALL sevk_gpu_scene_publish(void* ctx,uint32_t view_capacity,uint32_t reference_capacity,uint32_t draw_capacity);
 SEVK_API int32_t SEVK_CALL sevk_gpu_scene_frame(void* ctx,const SevkOpaqueFrame* frame,const SevkOpaqueView* views,uint32_t count);
 SEVK_API int32_t SEVK_CALL sevk_gpu_scene_selector(void* ctx,uint64_t actor,SevkOpaqueSelector* selector);

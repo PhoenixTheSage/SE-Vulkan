@@ -85,5 +85,17 @@ int main(){try{
     spans[0].entries.resize(1);arena.commit(std::span(spans,1));require(arena.ranges[0].count==1&&arena.versions[0]>oldVersion,"span shrink did not publish its new count/version");
     oldVersion=arena.versions[0];arena.object(0,object.data());arena.commit(std::span(spans,1));require(arena.versions[0]==oldVersion,"unchanged appearance/object commit invalidated its span");
     spans[1].entries.resize(gpu_opaque::appearance_limit+1);auto beforeArena=arena.bytes;rejects([&]{arena.commit(spans);},"oversized appearance batch admitted");require(arena.bytes==beforeArena,"rejected appearance batch partially mutated the arena");
+    {   // Root-relative poses: a moved root recomposes its bound actors; an unbound actor keeps its pose.
+        Registry rooted;auto rm=rooted.register_model(near),rf=rooted.register_model(far);uint64_t rl[]{rm,rf};Actor child;child.family=rooted.register_family({10},rl);child.input.owner=7000;child.input.generation=1;child.input.flags=1|16;child.input.source_count=1;child.input.scale=1;
+        child.root_bound=true;child.root_owner=42;child.root_relative={1,0,0,0,1,0,0,0,1,1,2,3};child.root_scale=1;child.root_local_min={-1,-1,-1};child.root_local_max={1,1,1};
+        auto ch=rooted.register_actor(child);Actor loose=child;loose.input.owner=7001;loose.root_bound=false;auto lh=rooted.register_actor(loose);uint64_t before=rooted.revision();
+        SevkGpuRootPose pose{42,0,{0,1,0,-1,0,0,0,0,1,100,0,0},2,0};rooted.set_root_poses(std::span(&pose,1));
+        auto moved=rooted.changed(before);require(moved.size()==1&&moved[0].handle==ch,"root pose did not recompose exactly its bound actor");
+        auto& in=moved[0].input.input;require(in.translation[0]==98&&in.translation[1]==1&&in.translation[2]==3,"root-relative translation");
+        require(in.basis[0]==0&&in.basis[1]==-1&&in.basis[3]==1&&in.basis[8]==1&&in.scale==2,"root-relative basis/scale");
+        require(in.minimum[0]==97&&in.maximum[0]==99&&in.minimum[1]==0&&in.maximum[1]==2&&in.minimum[2]==2&&in.maximum[2]==4,"root-relative bounds follow BoundingBox.Transform");
+        rooted.acknowledge(rooted.revision());std::vector<std::pair<uint64_t,Actor>> unbind{{ch,loose}};unbind[0].second.input.owner=7000;rooted.update(unbind);rooted.acknowledge(rooted.revision());
+        before=rooted.revision();rooted.set_root_poses(std::span(&pose,1));require(rooted.changed(before).empty()&&rooted.root_bindings()==0,"unbound actor still follows its old root");(void)lh;
+    }
     std::cout<<checks<<" resident registry checks passed\n";
 }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}}

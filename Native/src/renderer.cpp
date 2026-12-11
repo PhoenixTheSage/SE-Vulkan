@@ -222,7 +222,7 @@ struct OpaqueReferenceState {
     VkDescriptorSetLayout descriptor_layout{};VkPipelineLayout layout{};VkDescriptorPool pool{};
     VkPipeline compute{},graphics{},depth_pipeline{};std::array<VkShaderModule,4> modules{};
     struct Range {uint32_t first,capacity;};std::vector<Range> ranges;
-    std::vector<SevkOpaqueActor> actors;std::vector<SevkOpaqueFamily> family_inputs;std::vector<SevkOpaquePart> part_inputs,gpu_part_inputs;
+    std::vector<SevkOpaqueActor> actors;std::vector<SevkOpaqueFamily> family_inputs;std::vector<SevkOpaquePart> part_inputs,gpu_part_inputs;bool needs_distance_fade{};
     uint64_t reference_colour_bound{},reference_depth_bound{},reference_forward_bound{};std::vector<uint8_t> source_inputs;
     gpu_opaque::AppearanceArena object_inputs;
     std::vector<uint64_t> material_ids;std::array<bool,2> materials_dirty{};
@@ -230,6 +230,8 @@ struct OpaqueReferenceState {
     SevkOpaqueFrame frame{};uint32_t part_count{},view_count{},view_capacity{},reference_capacity{},draw_capacity{},source_count{},last_slot{};
     uint64_t revision{};uint32_t batch_count=1;bool initialized{},frame_ready{},published{},run_region{};
     bool view_batches{},role_streams{},stock_geometry{};std::vector<std::vector<uint32_t>> recording_batches;
+    // Latched recording membership (gpu_opaque_stock.inc): the job's persistent output and whether apply supplied this frame's lists.
+    std::vector<std::vector<uint32_t>> latch_batches;bool batches_applied{};std::shared_ptr<sevk_jobs::Group> membership_job;
     // Plan 4 milestone 2: Build queues the next frame's inputs here (scene calls, alongside a recording); begin_frame
     // latches them into frame/views/view_count, and copies the actor rows the recording's batch lists read.
     SevkOpaqueFrame next_frame{};std::vector<SevkOpaqueView> next_views;uint32_t next_view_count{};bool next_ready{};
@@ -237,7 +239,8 @@ struct OpaqueReferenceState {
     // Two build stages: frame N latches at its world queue into queued[submission] (the recording applies it when it
     // starts), and Build's committed rows into the latched mirror that begin_frame copies into the slot. One build
     // thread latches and applies at begin_frame.
-    struct Queued {bool ready{};SevkOpaqueFrame frame{};std::vector<SevkOpaqueView> views;uint32_t view_count{};std::array<uint32_t,64> view_map{};std::vector<SevkOpaqueActor> actors;std::vector<uint64_t> versions;};
+    struct Queued {bool ready{};SevkOpaqueFrame frame{};std::vector<SevkOpaqueView> views;uint32_t view_count{};std::array<uint32_t,64> view_map{};std::vector<SevkOpaqueActor> actors;std::vector<uint64_t> versions;
+        std::vector<std::vector<uint32_t>> batches;bool batches_ready{};};
     std::array<Queued,2> queued;std::vector<SevkOpaqueActor> latched_actors;std::vector<uint64_t> latched_versions;gpu_opaque::AppearanceArena latched_objects;bool latched{},latch_unbegun{};
     std::vector<gpu_opaque::FamilyBatches> recording_families;
     gpu_opaque::RecordingMembershipCache recording_membership;
@@ -603,7 +606,7 @@ struct Renderer {uint32_t recipe_generation=1;
     // Census (milestone 6 diagnosis): scene calls (call_scene) that waited for a recording to release or finish, and
     // the api_mutex wait in front of them; ordinary-call recording waits split by lane (the frame owner, which is the
     // build thread under the split, against every other thread).
-    uint64_t scene_waits{},scene_wait_us{},scene_lock_waits{},scene_lock_us{},owner_waits{},owner_wait_us{};
+    uint64_t scene_waits{},scene_wait_us{},scene_lock_waits{},scene_lock_us{},owner_waits{},owner_wait_us{},latch_waits{},latch_wait_us{};
     uint64_t upload_flushes{},upload_present_us{},upload_submit_us{},end_upload_calls{},end_upload_us{},end_upload_slow{},end_upload_in_flight{},end_upload_in_flight_us{};
     // Census: recording waits in call() by the waiting thread's OS description (.NET publishes Thread.Name there, so
     // the build thread reads "Vulkan frame build"), independent of which thread last began a frame.
@@ -638,7 +641,7 @@ struct Renderer {uint32_t recipe_generation=1;
     // Wait census (only with SE_VULKAN_PIPELINE_REPORT): native frame address -> waits, microseconds.
     bool pipeline_census=std::getenv("SE_VULKAN_PIPELINE_REPORT")!=nullptr;std::map<void*,std::pair<uint64_t,uint64_t>> pipelined_wait_sites;
     // Census only: ordinary calls by return frame: calls, us, us while an async present was in flight.
-    std::map<void*,std::array<uint64_t,3>> call_sites;
+    std::map<void*,std::array<uint64_t,3>> call_sites;std::map<void*,std::array<uint64_t,4>> gap_sites;
     // Phase census (Plan 3 milestone 3, with SE_VULKAN_PIPELINE_REPORT): every native call, keyed by the calling
     // thread's census phase (sevk_set_census_phase; 0 = untagged, not counted), to list what each build stage calls.
     static inline thread_local uint32_t tl_census_phase=0;std::mutex phase_sites_mutex;std::map<std::pair<void*,uint32_t>,uint64_t> phase_sites;
@@ -2823,6 +2826,8 @@ template<class Fn> int32_t call(void* context, Fn&& fn) {
     // records/submits. Timeline allocation, pools and queue access share one owner.
     // A pipelined end_frame completes, and deferred calls replay, before any call.
     auto lock_at=std::chrono::steady_clock::now();
+    // Census: entry offset into the recorder's idle gap (read racily; census only).
+    int64_t gap_entry=renderer->pipeline_census&&renderer->gap_open&&renderer->last_record_end.time_since_epoch().count()?int64_t(std::chrono::duration_cast<std::chrono::microseconds>(lock_at-renderer->last_record_end).count()):-1;
     std::unique_lock lock(renderer->api_mutex);
 #if defined(_WIN32)
     if(renderer->pipeline_census){uint64_t us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-lock_at).count());renderer->lock_wait_us+=us;
@@ -2836,14 +2841,19 @@ template<class Fn> int32_t call(void* context, Fn&& fn) {
         if(renderer->pipeline_census){void* frames[3]{};CaptureStackBackTrace(0,3,frames,nullptr);for(void* frame:frames){auto& site=renderer->pipelined_wait_sites[frame];++site.first;site.second+=us;}}
 #endif
         } bool waited=renderer->tl_waited_call;renderer->tl_waited_call=false; renderer->await_recording(lock);
+        auto woke_at=std::chrono::steady_clock::now();
         // A frame may have opened while this call waited for the recording (the frame owner's begin_frame woke at the
         // same recording end and took api_mutex first): wait it out again before running inside it.
-        while(renderer->frame_gate&&renderer->frame_gated()){renderer->pass_frame_gate(lock);renderer->await_recording(lock);} if(waited)renderer->gap_mark("gap waited awake us"); renderer->join_cells_emit(); if(waited)renderer->gap_mark("gap waited cells joined us"); renderer->flush_deferred();
+        while(renderer->frame_gate&&renderer->frame_gated()){renderer->pass_frame_gate(lock);renderer->await_recording(lock);} if(waited)renderer->gap_mark("gap waited awake us"); renderer->join_cells_emit(); if(waited)renderer->gap_mark("gap waited cells joined us"); auto replay_at=std::chrono::steady_clock::now();renderer->flush_deferred();
         renderer->join_cells_emit(); if(waited)renderer->gap_mark("gap waited replayed us");
+        if(waited&&renderer->pipeline_census&&renderer->last_record_end.time_since_epoch().count()){auto since=[&](auto t){return std::chrono::duration<double,std::micro>(t-renderer->last_record_end).count();};
+            renderer->record_count("gap census woke us",since(woke_at));renderer->record_count("gap census replay start us",since(replay_at));renderer->record_count("gap census replay end us",since(std::chrono::steady_clock::now()));}
 #if defined(_WIN32)
-        if(renderer->pipeline_census){bool presenting=renderer->present_pending&&renderer->present_stage.pending();auto at=std::chrono::steady_clock::now();int32_t result=fn(*renderer);
+        if(renderer->pipeline_census){bool presenting=renderer->present_pending&&renderer->present_stage.pending();auto at=std::chrono::steady_clock::now();
+            // Census: calls between a recording's end and the next launch (the recorder's idle gap), with start offset.
+            bool gap=renderer->gap_open&&renderer->last_record_end.time_since_epoch().count();uint64_t gap_start=gap?uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(at-renderer->last_record_end).count()):0;if(gap_start>5000)gap=false;int32_t result=fn(*renderer);
             uint64_t us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-at).count());void* frames[4]{};CaptureStackBackTrace(0,4,frames,nullptr);
-            for(void* frame:frames){auto& site=renderer->call_sites[frame];++site[0];site[1]+=us;if(presenting)site[2]+=us;}return result;}
+            for(void* frame:frames){auto& site=renderer->call_sites[frame];++site[0];site[1]+=us;if(presenting)site[2]+=us;if(gap){auto& g=renderer->gap_sites[frame];++g[0];g[1]+=gap_start;g[2]+=us;g[3]+=gap_entry>=0&&gap_entry<=int64_t(gap_start)?uint64_t(gap_entry):gap_start;}}return result;}
 #endif
         return fn(*renderer); }
     catch (const std::exception& e) { global_error = e.what(); return -1; }
@@ -3157,10 +3167,14 @@ void SEVK_CALL sevk_destroy(void* context) { if (active_context == context) acti
             {std::map<std::pair<std::string,uint32_t>,uint64_t> phases;if(symbols){alignas(SYMBOL_INFO) char pb[sizeof(SYMBOL_INFO)+256]{};auto* pi=reinterpret_cast<SYMBOL_INFO*>(pb);
                 std::lock_guard lock(r->phase_sites_mutex);for(auto& [key,count]:r->phase_sites){pi->SizeOfStruct=sizeof(SYMBOL_INFO);pi->MaxNameLen=255;DWORD64 offset=0;if(SymFromAddr(process,DWORD64(key.first),&offset,pi)&&std::strncmp(pi->Name,"sevk_",5)==0)phases[{pi->Name,key.second}]+=count;}}
                 std::fprintf(f,",\"PhaseCallSites\":[");bool pf=true;for(auto& [key,count]:phases){std::fprintf(f,"%s{\"Export\":\"%s\",\"Phase\":%u,\"Calls\":%llu}",pf?"":",",key.first.c_str(),key.second,(unsigned long long)count);pf=false;}std::fprintf(f,"]");}
+            {std::map<std::string,std::array<uint64_t,4>> gaps;if(symbols){alignas(SYMBOL_INFO) char gb[sizeof(SYMBOL_INFO)+256]{};auto* gi=reinterpret_cast<SYMBOL_INFO*>(gb);
+                for(auto& [address,site]:r->gap_sites){gi->SizeOfStruct=sizeof(SYMBOL_INFO);gi->MaxNameLen=255;DWORD64 offset=0;if(SymFromAddr(process,DWORD64(address),&offset,gi)&&std::strncmp(gi->Name,"sevk_",5)==0){auto& e=gaps[gi->Name];for(int i=0;i<4;i++)e[i]+=site[i];}}}
+                std::fprintf(f,",\"GapSites\":[");bool gf=true;for(auto& [name,site]:gaps){std::fprintf(f,"%s{\"Export\":\"%s\",\"Calls\":%llu,\"EntryUs\":%llu,\"StartUs\":%llu,\"Us\":%llu}",gf?"":",",name.c_str(),(unsigned long long)site[0],(unsigned long long)site[3],(unsigned long long)site[1],(unsigned long long)site[2]);gf=false;}std::fprintf(f,"]");}
             std::fprintf(f,",\"CallSites\":[");bool first=true;for(auto& [name,site]:exports){std::fprintf(f,"%s{\"Export\":\"%s\",\"Calls\":%llu,\"Us\":%llu,\"PresentUs\":%llu}",first?"":",",name.c_str(),(unsigned long long)site[0],(unsigned long long)site[1],(unsigned long long)site[2]);first=false;}std::fprintf(f,"]");}
         if(symbols)SymCleanup(process);
 #endif
         std::fprintf(f,",\"FrameGate\":%d,\"GateOffOwnerCalls\":%llu,\"GateWaits\":%llu,\"GateWaitUs\":%llu,\"OffOwnerSceneCalls\":%llu,\"OffOwnerScenePending\":%llu",int(r->frame_gate),(unsigned long long)r->gate_offowner_calls,(unsigned long long)r->gate_waits,(unsigned long long)r->gate_wait_us,(unsigned long long)r->offowner_scene_calls.load(),(unsigned long long)r->offowner_scene_pending.load());
+        std::fprintf(f,",\"LatchWaits\":%llu,\"LatchWaitUs\":%llu,\"RootRecomposed\":%llu,\"RootBindings\":%llu",(unsigned long long)r->latch_waits,(unsigned long long)r->latch_wait_us,(unsigned long long)r->gpu_resident.registry.root_recomposed(),(unsigned long long)r->gpu_resident.registry.root_bindings());
         std::fprintf(f,",\"SceneWaits\":%llu,\"SceneWaitUs\":%llu,\"SceneLockWaits\":%llu,\"SceneLockUs\":%llu,\"OwnerWaits\":%llu,\"OwnerWaitUs\":%llu",(unsigned long long)r->scene_waits,(unsigned long long)r->scene_wait_us,(unsigned long long)r->scene_lock_waits,(unsigned long long)r->scene_lock_us,(unsigned long long)r->owner_waits,(unsigned long long)r->owner_wait_us);
         std::fprintf(f,",\"CapturedCalls\":%llu,\"CaptureReplays\":%llu",(unsigned long long)r->captured_calls,(unsigned long long)r->captured_replays);
         std::fprintf(f,",\"StageGatePasses\":%llu,\"StageGateWaits\":%llu,\"StageGateUs\":%llu,\"StageHeldCalls\":%llu",(unsigned long long)r->stage_gate_passes,(unsigned long long)r->stage_gate_waits,(unsigned long long)r->stage_gate_us,(unsigned long long)r->stage_held_calls);

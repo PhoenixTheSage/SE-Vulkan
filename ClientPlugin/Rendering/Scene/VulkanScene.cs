@@ -160,6 +160,8 @@ namespace ClientPlugin.Rendering.Scene
             public Vector3D ShadowCenter;
             public float ShadowRadius;
             public ulong GpuHandle,GpuFamily,GpuSource;bool gpuOwned;
+            // Root-relative GPU pose binding last committed (see VulkanGpuScene root poses).
+            public bool GpuRootBound;public uint GpuRootId,GpuPoseFlags,GpuPoseCount;public ulong GpuPoseGroup;public MatrixD GpuRootRelative;public float GpuRootScale;public BoundingBox GpuRootLocal;
             public bool GpuOwned{get=>gpuOwned;set{gpuOwned=value;VisibilityRegistration?.SetOwned(value);}}
             public bool GpuOld,GpuBindingDirty=true,GpuAppearanceDirty=true;public byte[] GpuSourceBytes,GpuObjectDefaults;public object GpuObjectLayout;public uint GpuType,GpuAppearanceCount;public string GpuFallbackReason;
             public bool HaveShadowPose, DynamicShadow;

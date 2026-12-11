@@ -103,7 +103,7 @@ void set_opaque_stock_batches(const SevkOpaqueStockBatch* inputs,uint32_t count,
     // Immutable registration only. Live pose/appearance updates use slot-owned
     // commits; they must never call this cold topology publication every frame.
     wait(next_completion);std::memcpy(r.parts.mapped,derived.data(),derived.size()*sizeof(SevkOpaquePart));check(vmaFlushAllocation(allocator,r.parts.memory,0,r.parts.bytes),"flush immutable stock page ranges");
-    r.gpu_part_inputs=std::move(derived);if(gpu_owned_inputs)for(auto& slot:r.slots)slot.pending_parts.emplace_back(0,r.part_count);
+    r.gpu_part_inputs=std::move(derived);refresh_opaque_distance_fade();if(gpu_owned_inputs)for(auto& slot:r.slots)slot.pending_parts.emplace_back(0,r.part_count);
     for(uint32_t i=0;i<r.actors.size();i++)r.object_inputs.object(i,static_cast<const uint8_t*>(objects)+i*128);for(auto& version:r.versions)version=++r.revision;
     for(auto& slot:r.slots)opaque_reference_placeholder(slot.stock_objects);
     if(s.pool)vkDestroyDescriptorPool(device,s.pool,nullptr);s.pool={};s.indexed_sets={};s.batches=std::move(batches);s.geometry=std::move(geometry);s.geometry_validated=false;s.materials_dirty={true,true};s.ready=true;r.run_plan_valid=false;r.stock_main_order={};
@@ -112,31 +112,49 @@ void set_opaque_stock_inputs(uint64_t mesh,const void* objects,uint32_t bytes,ui
     SevkOpaqueStockBatch batch{mesh,old,main,depth,UINT32_MAX};std::vector<uint64_t> meshes(opaque_reference.part_count,mesh);
     set_opaque_stock_batches(&batch,1,meshes.data(),uint32_t(meshes.size()),objects,bytes);
 }
+// SE_VULKAN_GPU_OPAQUE_LATCH_MEMBERSHIP=0 keeps the recording membership on the recording thread.
+static bool opaque_latch_membership(){static const bool enabled=env_flag("SE_VULKAN_GPU_OPAQUE_LATCH_MEMBERSHIP",true);return enabled;}
+// Family view masks in four chunks on the pool (each actor is independent; masks OR together), then the per-view batch
+// lists into output. The caches assume consecutive frames: under latched membership only the latch job calls this.
+// record_count belongs to the recording thread (counters).
+void opaque_recording_membership(const std::vector<SevkOpaqueActor>& actors,const std::vector<uint64_t>& versions,const std::vector<SevkOpaqueView>& views,std::vector<std::vector<uint32_t>>& output,bool counters){
+    auto& reference=opaque_reference;const uint32_t n=uint32_t(actors.size());std::array<std::vector<uint64_t>,4> masks;
+    static const bool cache_enabled=env_flag("SE_VULKAN_GPU_OPAQUE_RECORD_CACHE",true);
+    static const bool narrow_keys=env_flag("SE_VULKAN_GPU_OPAQUE_RECORD_KEYS",true);
+    auto& cache=reference.recording_membership;cache.resize(n);
+    bool reuse=cache_enabled&&cache.unchanged(versions,views);
+    if(counters)record_count("stock membership reused",reuse?1.0:0.0);
+    if(reuse)return;
+    uint64_t changed=cache.changed_views(views);std::array<uint64_t,4> tests{};
+    auto chunk=[&](uint32_t k){masks[k].assign(reference.recording_families.size(),0);
+        uint32_t begin=uint32_t(uint64_t(n)*k/4),end=uint32_t(uint64_t(n)*(k+1)/4);
+        if(cache_enabled)tests[k]=cache.update(actors,versions,views,changed,begin,end,masks[k],narrow_keys);
+        else gpu_opaque::recording_family_views(std::span(actors).subspan(begin,end-begin),views,masks[k]);};
+    if(parallel_prepare&&n>=1024)sevk_jobs::parallel_for(sevk_jobs::Upload,sevk_jobs::Priority::High,4,4,chunk);else for(uint32_t k=0;k<4;k++)chunk(k);
+    if(counters&&cache_enabled)record_count("stock membership predicate tests",double(tests[0]+tests[1]+tests[2]+tests[3]));
+    for(uint32_t k=1;k<4;k++)for(size_t f=0;f<masks[0].size();f++)masks[0][f]|=masks[k][f];
+    auto lists_at=std::chrono::steady_clock::now();
+    static const bool batch_cache=env_flag("SE_VULKAN_GPU_OPAQUE_BATCH_CACHE",true);
+    if(batch_cache){auto rebuilt=reference.recording_batch_cache.update(masks[0],reference.recording_families,views,reference.batch_count,output);if(counters)record_count("stock recording lists rebuilt",double(rebuilt));}
+    else output=gpu_opaque::recording_batches(std::span<const uint64_t>(masks[0]),reference.recording_families,views,reference.batch_count);
+    if(counters)record_count("stock recording list build us",std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-lists_at).count());
+    if(cache_enabled)cache.finish(views);
+}
 void prepare_opaque_stock(WorldSlot& world_slot){
     auto& reference=opaque_reference;
     {GpuSceneCostScope cost(gpu_scene_costs,GpuSceneCosts::RecordingMembership);
-    // The family view masks in four chunks on the pool (each actor is independent; masks OR together).
-    if(reference.view_batches){const auto& actors=reference.rec_actors;const uint32_t n=uint32_t(actors.size());std::array<std::vector<uint64_t>,4> masks;
-        static const bool cache_enabled=env_flag("SE_VULKAN_GPU_OPAQUE_RECORD_CACHE",true);
-        static const bool narrow_keys=env_flag("SE_VULKAN_GPU_OPAQUE_RECORD_KEYS",true);
-        auto& cache=reference.recording_membership;cache.resize(n);
-        bool reuse=cache_enabled&&cache.unchanged(reference.rec_versions,reference.views);
-        record_count("stock membership reused",reuse?1.0:0.0);
-        if(!reuse){uint64_t changed=cache.changed_views(reference.views);
-        std::array<uint64_t,4> tests{};
-        auto chunk=[&](uint32_t k){masks[k].assign(reference.recording_families.size(),0);
-            uint32_t begin=uint32_t(uint64_t(n)*k/4),end=uint32_t(uint64_t(n)*(k+1)/4);
-            if(cache_enabled)tests[k]=cache.update(actors,reference.rec_versions,reference.views,changed,begin,end,masks[k],narrow_keys);
-            else gpu_opaque::recording_family_views(std::span(actors).subspan(begin,end-begin),reference.views,masks[k]);};
-        if(parallel_prepare&&n>=1024)sevk_jobs::parallel_for(sevk_jobs::Upload,sevk_jobs::Priority::High,4,4,chunk);else for(uint32_t k=0;k<4;k++)chunk(k);
-        if(cache_enabled)record_count("stock membership predicate tests",double(tests[0]+tests[1]+tests[2]+tests[3]));
-        for(uint32_t k=1;k<4;k++)for(size_t f=0;f<masks[0].size();f++)masks[0][f]|=masks[k][f];
-        auto lists_at=std::chrono::steady_clock::now();
-        static const bool batch_cache=env_flag("SE_VULKAN_GPU_OPAQUE_BATCH_CACHE",true);
-        if(batch_cache){auto rebuilt=reference.recording_batch_cache.update(masks[0],reference.recording_families,reference.views,reference.batch_count,reference.recording_batches);record_count("stock recording lists rebuilt",double(rebuilt));}
-        else reference.recording_batches=gpu_opaque::recording_batches(std::span<const uint64_t>(masks[0]),reference.recording_families,reference.views,reference.batch_count);
-        record_count("stock recording list build us",std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-lists_at).count());
-        if(cache_enabled)cache.finish(reference.views);}}}
+    if(reference.view_batches){
+        if(opaque_latch_membership()){
+            // Lists latched with this frame; otherwise (a frame applied without them) the uncached path, which leaves
+            // the latch job's caches alone.
+            if(!reference.batches_applied)reference.recording_batches=gpu_opaque::recording_batches(std::span<const SevkOpaqueActor>(reference.rec_actors),reference.recording_families,reference.views,reference.batch_count);
+            // SE_VULKAN_GPU_OPAQUE_LATCH_VERIFY=1: rebuild uncached here and count frames whose lists differ.
+            static const bool verify=env_flag("SE_VULKAN_GPU_OPAQUE_LATCH_VERIFY",false);
+            if(verify&&reference.batches_applied){auto expected=gpu_opaque::recording_batches(std::span<const SevkOpaqueActor>(reference.rec_actors),reference.recording_families,reference.views,reference.batch_count);
+                record_count("stock membership latch checks",1.0);record_count("stock membership latch mismatches",expected==reference.recording_batches?0.0:1.0);}
+            record_count("stock membership latched",reference.batches_applied?1.0:0.0);reference.batches_applied=false;
+        }else opaque_recording_membership(reference.rec_actors,reference.rec_versions,reference.views,reference.recording_batches,true);
+    }}
     auto& s=opaque_stock;auto& r=opaque_reference;if(!s.ready)return;validate_opaque_stock_geometry();
     if(!s.pool){VkDescriptorPoolSize sizes[]{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,16},{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,gpu_opaque::texture_capacity*8}};VkDescriptorPoolCreateInfo create{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};create.maxSets=4;create.poolSizeCount=2;create.pPoolSizes=sizes;check(vkCreateDescriptorPool(device,&create,nullptr,&s.pool),"create fenced stock indexed descriptor pool");}
     auto& slot=r.slots[slot_index];bool dirty=s.materials_dirty[slot_index];

@@ -42,6 +42,8 @@ namespace ClientPlugin.Rendering.Content
         public BoundingBox Bounds;
         public readonly List<VulkanModelPart> Parts = new List<VulkanModelPart>();
         public List<VulkanModelPart> NewParts;
+        // GPU-scene technique support, cached for (SharedMesh, Parts.Count): checked for every dirty actor every frame.
+        public ulong GpuSupportMesh;public int GpuSupportParts=-1;public bool GpuSupport;
         public ulong SharedMesh;public readonly Dictionary<ulong,ulong> DepthRanges=new();
     }
 
