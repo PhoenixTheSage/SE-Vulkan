@@ -1,5 +1,11 @@
 # SE-Vulkan changelog
 
+## 1.10.0 — 2026-12-12
+
+- Accept a plugin's `VRage.Render11`/SharpDX references when its assembly declares `[assembly: SEVulkan.DualRenderer]` (its own `SEVulkan.DualRendererAttribute`, matched by full name). This replaces the RendererRoute handshake check, so dual-renderer plugins can ship DX11 code in the one assembly Pulsar compiles.
+- Test harnesses find Anomaly's DX11 framework and the frame-generation and Reflex DX11 types in the main assemblies.
+- Align the source (PluginHub) assembly version with the release version.
+
 ## 1.9.2 — 2026-12-10
 
 Fixes found by installing 1.9.1 the way PluginHub does.
