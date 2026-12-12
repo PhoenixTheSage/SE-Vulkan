@@ -14,6 +14,8 @@ namespace ClientPlugin.Diagnostics;
 internal static class ShaderSuiteStatus
 {
     public static string LastFailure {get;private set;}
+    // The shipped catalog manifests. Their modules are compiled from the installed game into user data on first
+    // launch (StockShaderCatalogBuilder); a development checkout may hold a locally built catalog instead.
     internal static string FindCatalogAssets() =>
         BootstrapAssets.FindDirectory(Path.Combine("Shaders", "Vanilla", "coverage.xml"));
 
@@ -24,7 +26,7 @@ internal static class ShaderSuiteStatus
         var wait = System.Diagnostics.Stopwatch.StartNew();
         var library = ShaderCatalogWarmup.Take(contentDirectory, userDataPath, root, report);
         report?.Invoke(library == null ? "Shader catalog preflight: synchronous" : $"Shader catalog preflight: startup snapshot ({wait.ElapsedMilliseconds} ms wait)");
-        library ??= ValidateCatalog(contentDirectory, root, report);
+        library ??= ValidateCatalog(contentDirectory, StockShaderCatalogBuilder.Ensure(root, contentDirectory, userDataPath, report), report);
         NativeBackend.CheckWorldApi();
         return library;
     }

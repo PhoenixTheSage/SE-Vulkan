@@ -22,7 +22,15 @@ Run from this repository with the installed game and previously provisioned comp
 .\scripts\build-shader-suite.ps1 -GameBin 'T:\SteamLibrary\steamapps\common\SpaceEngineers\Bin64' -Package
 ```
 
-The runner writes its inventory, bounded compiler diagnostics, progress checkpoints, complete results and material-interface verification under `TestResults/ShaderSuite/Current`. Packaging requires every captured runtime variant to validate and produces `Assets/Shaders/Vanilla` plus `Docs/ShaderSuiteCoverage.json`. The source HLSL remains in the user's game install; it is not copied into the package or repository. Generated SPIR-V and metadata are local assets, excluded from Git pending an immutable release distribution.
+The runner writes its inventory, bounded compiler diagnostics, progress checkpoints, complete results and material-interface verification under `TestResults/ShaderSuite/Current`. Packaging requires every captured runtime variant to validate and produces `Assets/Shaders/Vanilla` plus `Docs/ShaderSuiteCoverage.json`. The source HLSL remains in the user's game install; it is not copied into the package or repository.
+
+### What ships, and the first-launch build
+
+Releases do not redistribute anything compiled from the game's shaders. Git and the release archives carry only the catalog **manifests**: `catalog.xml.gz` (each variant's source path, profile, entry point and defines, plus every source, module and metadata hash), `coverage.xml`, and `Extra/`, `LightTiles/` and `ObjectTint/manifest.xml`. The generated SPIR-V and metadata stay local to a workstation that ran `-Package`.
+
+On a player's first Vulkan launch, `StockShaderCatalogBuilder` compiles every module (2,684 compilations: 1,401 catalog modules plus the world, light-tile and object-tint supplements) from the installed `Content/Shaders` with the bundled DXC. It refuses to start if the installed sources or `VRage.Render11.dll` differ from the manifest, and it accepts a module only if its SPIR-V hash equals the shipped one, so the result is byte for byte the catalog the release was tested with. The catalog goes to `<user data>/Storage/Vulkan/ShaderCatalog/<coverage hash>/`, with locally written metadata whose hashes are rewritten into the local manifests. The build starts in the pre-patch warmup, so it overlaps game loading, and it shows progress on the Pulsar splash. On the reference workstation it took 106 s. Later launches reuse the catalog; a new plugin release with a different `coverage.xml` builds a new one and deletes the old. `Tests/StockCatalogBuild` reproduces the first launch from the manifests alone and compares every built module with a locally packaged catalog.
+
+A development checkout whose `Assets/Shaders/Vanilla/Modules` holds a packaged catalog uses it directly.
 
 ## Translation contract
 

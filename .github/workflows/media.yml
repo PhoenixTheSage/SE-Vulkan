@@ -1,5 +1,6 @@
 name: Native media runtime
-on: [push, pull_request, workflow_dispatch]
+# Also called by release-assets.yml, whose archives ship this run's media build rather than the committed copy.
+on: [push, pull_request, workflow_dispatch, workflow_call]
 jobs:
   windows-media:
     runs-on: windows-2022

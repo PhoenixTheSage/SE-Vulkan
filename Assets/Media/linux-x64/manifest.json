@@ -8710,8 +8710,8 @@
     },
     {
       "path": "Legal/ffmpeg-config.h",
-      "sha256": "1f8c17934672f7e713ab5cbd692ba83f9370b924b88f7e91bde6a38b2b1b8f17",
-      "bytes": 23775
+      "sha256": "3e2715eb9b9771f0ff274b48c753f8b80a80e4c4190c3ffd1e809e38a3d5e154",
+      "bytes": 23778
     },
     {
       "path": "Legal/ffmpeg-sysctl-header.patch",
@@ -8739,19 +8739,9 @@
       "bytes": 26410
     },
     {
-      "path": "Legal/mpv-build.log",
-      "sha256": "afc4919bceb5cc513261b7d6099329af41fdea3173fa71249564a7fecbd7ccba",
-      "bytes": 85416
-    },
-    {
       "path": "Legal/mpv-config.h",
       "sha256": "6cf45d81171ab53d60ae9a05fe0f2979aa92059d42e9087561b5b355cbb0bd89",
       "bytes": 4276
-    },
-    {
-      "path": "Legal/placebo-build.log",
-      "sha256": "5eb48fb980570e336b77f3fdb2e2804d6444ce4025fb5d02e07938e27e32fe16",
-      "bytes": 35438
     },
     {
       "path": "libasound.so.2",

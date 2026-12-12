@@ -41,7 +41,8 @@ internal static class ShaderCatalogWarmup
             if (assets == null) return;
 
             var attempt = new Attempt { ContentPath = content, UserDataPath = userData, AssetsPath = assets };
-            var work = Task.Run(() => ShaderSuiteStatus.ValidateCatalog(content, assets, attempt.Timings.Add));
+            var work = Task.Run(() => ShaderSuiteStatus.ValidateCatalog(content,
+                StockShaderCatalogBuilder.Ensure(assets, content, userData, attempt.Timings.Add), attempt.Timings.Add));
             // A profile or compatibility change can discard this speculative task.
             _ = work.ContinueWith(task => { _ = task.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
             attempt.Work = work;

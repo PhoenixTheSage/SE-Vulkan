@@ -55,7 +55,7 @@ public sealed partial class NativeBackend {
         }
         else
         {
-            PrepareGpuStockShaders(library, shaderDirectory, cacheOnly: false, Initialize);
+            PrepareGpuStockShaders(library, shaderDirectory, ShaderCache("gpu-stock"), cacheOnly: false, Initialize);
             report?.Invoke($"GPU stock shaders: synchronous preparation and initialization took {timing.ElapsedMilliseconds} ms");
         }
 
@@ -63,12 +63,12 @@ public sealed partial class NativeBackend {
         GpuSceneReady = true;
     }
 
-    private static List<GpuStockShader> PrefetchGpuStockShaders(VulkanShaderLibrary library, string shaderDirectory)
+    private static List<GpuStockShader> PrefetchGpuStockShaders(VulkanShaderLibrary library, string shaderDirectory, string cacheDirectory)
     {
         try
         {
             var shaders = new List<GpuStockShader>();
-            return PrepareGpuStockShaders(library, shaderDirectory, cacheOnly: true, shaders.Add) ? shaders : null;
+            return PrepareGpuStockShaders(library, shaderDirectory, cacheDirectory, cacheOnly: true, shaders.Add) ? shaders : null;
         }
         catch (Exception)
         {
@@ -77,7 +77,7 @@ public sealed partial class NativeBackend {
         }
     }
 
-    private static bool PrepareGpuStockShaders(VulkanShaderLibrary library, string shaderDirectory,
+    private static bool PrepareGpuStockShaders(VulkanShaderLibrary library, string shaderDirectory, string cacheDirectory,
         bool cacheOnly, Action<GpuStockShader> use)
     {
         uint PipelineId(uint id) => id >= 256 && id < 278 ? id - 192 : id;
@@ -85,7 +85,7 @@ public sealed partial class NativeBackend {
             .Where(spec => WorldShaderVariants.WithoutDistanceFade(PipelineId(spec.Id)) < 96).ToArray();
         using var progress = cacheOnly ? null : new ShaderStartupProgress("GPU opaque materials",
             NativePassShaderVariants.Materials.Length + WorldShaderVariants.Materials.Length + extras.Length);
-        using var compiler = VulkanShaderCompiler.CreateBundled(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "se-vulkan-gpu-stock"));
+        using var compiler = VulkanShaderCompiler.CreateBundled(cacheDirectory);
         using var batch = compiler.CreateBatch(shaderDirectory);
 
         bool Prepare(uint id, bool old, VulkanShaderRequest vertex, Func<VulkanShaderRequest> pixel, string name)

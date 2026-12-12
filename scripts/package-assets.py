@@ -14,14 +14,16 @@ plugin assembly's own folder, so the archive mirrors the repository Assets/ layo
     Native/<rid>/se_vulkan_native.dll | libse_vulkan_native.so
     Shaders/*.hlsl, Shaders/*.hlsli          plugin HLSL compiled at runtime
     Shaders/Compiled/*.spv                   SPIR-V built with the native library
-    Shaders/Vanilla/**                       stock shader catalog (no *.bak)
+    Shaders/Vanilla/<catalog manifests>      stock shader catalog recipes and hashes only; the
+                                             plugin compiles the modules from the installed game
     Tools/<rid>/**                           DXC + SPIRV-Tools and their licences
     Media/README.md, Media/<rid>/**          libmpv/FFmpeg runtime and Legal
 
 Usage:
 
     python scripts/package-assets.py --tag assets-1.9.0 \
-        [--native-win PATH] [--native-linux PATH] [--compiled DIR] [--rid win-x64 linux-x64]
+        [--native-win PATH] [--native-linux PATH] [--compiled DIR] [--rid win-x64 linux-x64] \
+        [--catalog-pin scripts/shader-catalog.json]
 
 --native-* and --compiled take fresh build outputs, so a release can be packaged
 from a clean build of the pinned commit without deploying into Assets/. Each
@@ -59,6 +61,9 @@ def load_verifier():
     return module
 
 
+CATALOG_MANIFESTS = ("catalog.xml.gz", "coverage.xml", "Extra/manifest.xml", "LightTiles/manifest.xml", "ObjectTint/manifest.xml")
+
+
 def sha256(path):
     digest = hashlib.sha256()
     with open(path, "rb") as stream:
@@ -82,7 +87,13 @@ def collect(rid, native, compiled):
     for source in sorted((ASSETS / "Shaders").glob("*.hlsl*")):
         entries[f"Shaders/{source.name}"] = source
     entries.update(tree(compiled, "Shaders/Compiled"))
-    entries.update(tree(ASSETS / "Shaders" / "Vanilla", "Shaders/Vanilla", exclude_suffixes=(".bak",)))
+    # Only the catalog manifests ship: no SPIR-V or metadata compiled from the game's shaders. The plugin compiles
+    # those from the player's installed game on first launch and checks each module against these hashes.
+    for relative in CATALOG_MANIFESTS:
+        source = ASSETS / "Shaders" / "Vanilla" / relative
+        if not source.is_file():
+            raise FileNotFoundError(f"Stock shader catalog manifest is missing: {source}")
+        entries[f"Shaders/Vanilla/{relative}"] = source
     entries.update(tree(ASSETS / "Tools" / rid, f"Tools/{rid}"))
     entries["Media/README.md"] = ASSETS / "Media" / "README.md"
     entries.update(tree(ASSETS / "Media" / rid, f"Media/{rid}"))
@@ -114,6 +125,8 @@ def main():
     parser.add_argument("--native-linux", type=Path, default=ASSETS / "Native" / "linux-x64" / "libse_vulkan_native.so")
     parser.add_argument("--compiled", type=Path, default=ASSETS / "Shaders" / "Compiled")
     parser.add_argument("--out", type=Path, default=DIST)
+    parser.add_argument("--catalog-pin", type=Path,
+                        help="shader-catalog.json the stock catalog was restored from; recorded in the manifest")
     args = parser.parse_args()
 
     verifier = load_verifier()
@@ -130,6 +143,10 @@ def main():
     manifest = {"repository": REPOSITORY, "tag": args.tag, "source_commit": git("rev-parse", "HEAD"),
                 "source_dirty": bool(git("status", "--porcelain", "--", "Native", "Assets/Shaders")),
                 "required_exports": len(verifier.required), "archives": []}
+    if args.catalog_pin:
+        pin = json.loads(args.catalog_pin.read_text(encoding="utf-8"))
+        manifest["shader_catalog"] = {"url": pin["url"], "sha256": pin["sha256"], "prefix": pin.get("prefix", ""),
+                                      "catalog_sha256": sha256(ASSETS / "Shaders" / "Vanilla" / "catalog.xml.gz")}
     for rid, entries in plans.items():
         info = PLATFORMS[rid]
         archive = args.out / f"se-vulkan-assets-{rid}.zip"

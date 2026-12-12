@@ -1,0 +1,178 @@
+name: Release assets
+
+# Builds the runtime asset archives that PluginHub installs download, so a
+# release's bytes can be tied to the commit that produced them instead of a
+# workstation build. Modelled on CometWorks/linux-native-wrappers build.yml.
+#
+#   * push to main          -> build, then publish a PUBLIC release tagged
+#                              assets-<Version> (Version.Build.props). If that
+#                              release already exists, nothing is uploaded:
+#                              assets under an existing tag are never replaced,
+#                              because installed hub hashes would stop matching.
+#                              Bump the version to publish new assets.
+#   * non-draft pull request -> build, then publish a DRAFT release
+#                              (assets-pr-<number>; no git tag, not public),
+#                              refreshed on every push to the PR.
+#   * draft pull requests    -> skipped entirely.
+#
+# Both releases carry the same files, attached by name:
+#   se-vulkan-assets-win-x64.zip, se-vulkan-assets-linux-x64.zip,
+#   release-manifest.json (archive and per-file SHA-256, source commit).
+#
+# One Windows job does what the workstation release does: the MSVC build
+# provisions the pinned DXC and SPIRV-Tools (hash/commit checked by CMake), the
+# Linux library and Linux shader tools are cross-built with pinned Zig 0.14.1,
+# the stock shader catalog ships as its committed manifests only (the plugin
+# compiles the modules from the player's installed game), and the media runtime
+# is built and tested by media.yml in this same run (the committed Assets/Media
+# is a workstation build for development and is not shipped).
+# Each archive gets a GitHub build provenance attestation:
+#   gh attestation verify se-vulkan-assets-win-x64.zip --repo <owner>/SE-Vulkan
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: release-assets-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  media:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    uses: ./.github/workflows/media.yml
+
+  build:
+    needs: media
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Pinned Ninja for the Zig cross builds
+        run: python -m pip install ninja==1.11.1.4
+
+      - name: Release tag
+        id: tag
+        shell: pwsh
+        run: |
+          $version = ([xml](Get-Content Version.Build.props)).Project.PropertyGroup.Version
+          if (!$version) { throw 'Version.Build.props has no Version' }
+          $tag = if ('${{ github.event_name }}' -eq 'pull_request') { 'assets-pr-${{ github.event.pull_request.number }}' } else { "assets-$version" }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          Write-Output "Packaging $tag from ${{ github.sha }}"
+
+      - name: Build Windows native library, SPIR-V and shader tools
+        shell: pwsh
+        run: ./scripts/build-native.ps1 -Configuration Release -Deploy
+
+      - name: Cross-build Linux native library (Zig 0.14.1)
+        shell: pwsh
+        run: ./scripts/build-native.ps1 -Configuration Release -CrossLinux -Deploy
+
+      - name: Cross-build Linux shader tools
+        shell: pwsh
+        run: ./scripts/build-linux-tools.ps1 -Deploy
+
+      - name: Use this run's media build
+        shell: pwsh
+        run: Remove-Item -Recurse -Force Assets/Media/win-x64, Assets/Media/linux-x64
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: media-win-x64
+          path: Assets/Media/win-x64
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: media-linux-x64
+          path: Assets/Media/linux-x64
+
+      - name: Verify the media runtime
+        run: python scripts/verify-media-assets.py
+
+      - name: Package archives
+        run: python scripts/package-assets.py --tag ${{ steps.tag.outputs.tag }}
+
+      - name: Toolchain record
+        shell: pwsh
+        run: |
+          "Runner image: $env:ImageOS $env:ImageVersion" | Tee-Object -FilePath dist/toolchain.txt
+          cmake --version | Select-Object -First 1 | Tee-Object -FilePath dist/toolchain.txt -Append
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          "MSVC tools: $(Get-Content (Join-Path $vs 'VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt'))" | Tee-Object -FilePath dist/toolchain.txt -Append
+          "Zig: $(& Native/build/cross-tools/zig-x86_64-windows-0.14.1/zig.exe version)" | Tee-Object -FilePath dist/toolchain.txt -Append
+
+      - name: Attest build provenance
+        # Fork PRs get no OIDC token; their archives are built but not attested.
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/se-vulkan-assets-win-x64.zip
+            dist/se-vulkan-assets-linux-x64.zip
+            dist/release-manifest.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: se-vulkan-assets
+          path: |
+            dist/se-vulkan-assets-win-x64.zip
+            dist/se-vulkan-assets-linux-x64.zip
+            dist/release-manifest.json
+            dist/toolchain.txt
+          if-no-files-found: error
+
+      - name: Publish release
+        # Public releases come only from main. Fork PRs get a read-only token;
+        # their build still uploads the artifact.
+        if: (github.event_name != 'pull_request' && github.ref == 'refs/heads/main') || github.event.pull_request.head.repo.full_name == github.repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          assets=(
+            dist/se-vulkan-assets-win-x64.zip
+            dist/se-vulkan-assets-linux-x64.zip
+            dist/release-manifest.json
+          )
+          notes="Runtime assets built by GitHub Actions run ${{ github.run_id }} from commit ${{ github.event.pull_request.head.sha || github.sha }}. release-manifest.json lists each archive's SHA-256 and every member's SHA-256. $(tr '\n' ' ' < dist/toolchain.txt)"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            if draft=$(gh release view "$TAG" --repo "${{ github.repository }}" --json isDraft -q .isDraft 2>/dev/null); then
+              if [ "$draft" != "true" ]; then
+                echo "::error::$TAG exists and is published; refusing to replace its assets."
+                exit 1
+              fi
+              gh release delete "$TAG" --repo "${{ github.repository }}" --yes
+            fi
+            gh release create "$TAG" --repo "${{ github.repository }}" --draft \
+              --target "${{ github.event.pull_request.head.sha }}" \
+              --title "SE-Vulkan runtime assets (PR #${{ github.event.pull_request.number }})" \
+              --notes "$notes" "${assets[@]}"
+          else
+            if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+              echo "::notice::$TAG already exists; its assets are never replaced. Bump Version.Build.props to publish new assets."
+              exit 0
+            fi
+            gh release create "$TAG" --repo "${{ github.repository }}" --latest \
+              --target "${{ github.sha }}" \
+              --title "SE-Vulkan $VERSION runtime assets" \
+              --notes "$notes" "${assets[@]}"
+          fi

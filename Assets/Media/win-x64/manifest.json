@@ -416,8 +416,8 @@
     },
     {
       "path": "Legal/ffmpeg-config.h",
-      "sha256": "e07300aa9b37ad57138c9949de68589a5b2454c679db4fa24a71875e1cf62294",
-      "bytes": 23508
+      "sha256": "17a9e666cd0ce73a25b6928adeb8a3c89b2f8a4e1e544b094a77f4342f5b1961",
+      "bytes": 23511
     },
     {
       "path": "Legal/libplacebo-7.349.0-LICENSE",
@@ -565,19 +565,9 @@
       "bytes": 26410
     },
     {
-      "path": "Legal/mpv-build.log",
-      "sha256": "4be8f4a63d2fbc686dfcffd245b5788cc68fdbcd728f93e61fa469753e137041",
-      "bytes": 84735
-    },
-    {
       "path": "Legal/mpv-config.h",
-      "sha256": "52d36fa84e041d15748bc9f49c415a4c88867c34a1def7543787e3f21a91561d",
-      "bytes": 4271
-    },
-    {
-      "path": "Legal/placebo-build.log",
-      "sha256": "5a813d597d143f8143f7b69182c5b2aab4769bd2017e05f4c3e8bddab670f81c",
-      "bytes": 18050
+      "sha256": "74320e83cdd9a77ed97bb1f4e590e853a6675d684eb51a3cdbc4968be6711aee",
+      "bytes": 4273
     },
     {
       "path": "libass-9.dll",

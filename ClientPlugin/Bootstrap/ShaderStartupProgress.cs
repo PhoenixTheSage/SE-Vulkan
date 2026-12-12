@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using System.Diagnostics;
 using System.Reflection;
 using ClientPlugin.Rendering.Shaders;
@@ -45,10 +46,13 @@ internal sealed class ShaderStartupProgress : IDisposable
         catch (Exception) { splash = null; }
     }
 
+    // Shows the stage now instead of on the first compiler cache miss.
+    public void Begin() => Start();
+
     public void Advance()
     {
-        ++completed;
-        if (splash != null && (completed == total || Stopwatch.GetTimestamp() - lastUpdate >= Stopwatch.Frequency / 5))
+        int done = Interlocked.Increment(ref completed);
+        if (splash != null && (done == total || Stopwatch.GetTimestamp() - lastUpdate >= Stopwatch.Frequency / 5))
         {
             Send(null, Fraction);
             lastUpdate = Stopwatch.GetTimestamp();

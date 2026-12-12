@@ -378,7 +378,17 @@ MigrationBackup/
 /Native/build*/
 /Assets/Native/
 /Assets/Shaders/Compiled/
-/Assets/Shaders/Vanilla/
+# Stock shader catalog: only its manifests (variant recipes and expected hashes) are tracked and shipped. The
+# modules compiled from the game's shaders stay local (scripts/build-shader-suite.ps1 -Package) and are built on
+# players' machines by StockShaderCatalogBuilder.
+/Assets/Shaders/Vanilla/**
+!/Assets/Shaders/Vanilla/
+!/Assets/Shaders/Vanilla/catalog.xml.gz
+!/Assets/Shaders/Vanilla/coverage.xml
+!/Assets/Shaders/Vanilla/Extra/
+!/Assets/Shaders/Vanilla/LightTiles/
+!/Assets/Shaders/Vanilla/ObjectTint/
+!/Assets/Shaders/Vanilla/*/manifest.xml
 /Assets/Tools/
 /TestResults/
 

@@ -78,6 +78,9 @@ public sealed partial class NativeBackend
         arena = next;
     }
     private string resourceCacheDirectory;
+    // Shader compile caches live beside the pipeline cache under the game's user data, never in a shared temp
+    // folder: on Linux /tmp is world-writable, and two game instances would also share the cache there.
+    string ShaderCache(string name) => Path.Combine(resourceCacheDirectory ?? throw new InvalidOperationException("The Vulkan device has not been created."), "Shaders", name);
     public ShaderMetadata WorldFrameLayout { get; private set; }
     public static void CheckWorldApi(){EnsureLoaded();new WorldFunctions(GetSymbol);new GBufferFunctions(GetSymbol);new VoxelFunctions(GetSymbol);new EnvironmentFunctions(GetSymbol);new TransparencyFunctions(GetSymbol);new ParticleFunctions(GetSymbol);new DecalFunctions(GetSymbol);new FlareFunctions(GetSymbol);new PostprocessFunctions(GetSymbol);new ProbeFunctions(GetSymbol);new ResolutionFunctions(GetSymbol);new HighlightFunctions(GetSymbol);new SpotFunctions(GetSymbol);new OcclusionFunctions(GetSymbol);}
     public void BeginUploads() => Check(WorldApi.BeginUploads(context),context);
@@ -178,7 +181,7 @@ public sealed partial class NativeBackend
         // Cache-only preparation can overlap native setup without starting DXC
         // or sharing the render context. Join before the library is released.
         var prefetch = GpuSceneEnabled && !GpuSceneReady
-            ? System.Threading.Tasks.Task.Run(() => PrefetchGpuStockShaders(library, shaderContent))
+            ? System.Threading.Tasks.Task.Run(() => PrefetchGpuStockShaders(library, shaderContent, ShaderCache("gpu-stock")))
             : null;
         try
         {
@@ -224,7 +227,7 @@ public sealed partial class NativeBackend
             string assets = ClientPlugin.Bootstrap.BootstrapAssets.FindDirectory(Path.Combine("Shaders", "object_motion.hlsl"));
             if (assets == null) return;
             string source = Path.Combine(assets, "Shaders", "object_motion.hlsl");
-            string cache = Path.Combine(Path.GetTempPath(), "sevk-object-motion");
+            string cache = ShaderCache("object-motion");
             using (var compiler = VulkanShaderCompiler.CreateBundled(cache))
             {
                 byte[] pixel = CompileMotion(compiler, source, "__pixel_shader", "ps_5_0", null);
@@ -248,7 +251,7 @@ public sealed partial class NativeBackend
         string assets=ClientPlugin.Bootstrap.BootstrapAssets.FindDirectory(Path.Combine("Shaders","indexed_attachment.hlsl"));
         if(assets==null)throw new FileNotFoundException("Indexed motion vertex shader is required for GPU-owned geometry.");
         var initialize=(WorldFunctions.MotionFn)Marshal.GetDelegateForFunctionPointer(GetSymbol("sevk_init_indexed_motion"),typeof(WorldFunctions.MotionFn));
-        using(var compiler=VulkanShaderCompiler.CreateBundled(Path.Combine(Path.GetTempPath(),"sevk-indexed-motion"))){
+        using(var compiler=VulkanShaderCompiler.CreateBundled(ShaderCache("indexed-motion"))){
             byte[] pixel=CompileMotion(compiler,Path.Combine(assets,"Shaders","object_motion.hlsl"),"__pixel_shader","ps_5_0",null);
             for(int kind=0;kind<5;kind++){
                 var compiled=compiler.Compile(new VulkanShaderRequest{SourcePath=Path.Combine(assets,"Shaders","indexed_attachment.hlsl"),ContentDirectory=Path.Combine(assets,"Shaders"),EntryPoint="__vertex_shader",Profile="vs_5_0",NativeAbiVersion=1,Defines=new Dictionary<string,string>{{"INDEXED_KIND",kind.ToString(System.Globalization.CultureInfo.InvariantCulture)},{"INDEXED_MOTION","1"}}});
@@ -283,7 +286,7 @@ public sealed partial class NativeBackend
         if(indexedAttachmentVs!=null)return indexedAttachmentVs;
         string assets=ClientPlugin.Bootstrap.BootstrapAssets.FindDirectory(Path.Combine("Shaders","indexed_attachment.hlsl"));
         if(assets==null)throw new FileNotFoundException("Indexed attachment vertex shader is required for GPU-owned geometry.");
-        using(var compiler=VulkanShaderCompiler.CreateBundled(Path.Combine(Path.GetTempPath(),"sevk-indexed-attachment"))){
+        using(var compiler=VulkanShaderCompiler.CreateBundled(ShaderCache("indexed-attachment"))){
             var result=new byte[5][];
             for(int kind=0;kind<result.Length;kind++){
                 var compiled=compiler.Compile(new VulkanShaderRequest{SourcePath=Path.Combine(assets,"Shaders","indexed_attachment.hlsl"),ContentDirectory=Path.Combine(assets,"Shaders"),EntryPoint="__vertex_shader",Profile="vs_5_0",NativeAbiVersion=1,Defines=new Dictionary<string,string>{{"INDEXED_KIND",kind.ToString(System.Globalization.CultureInfo.InvariantCulture)}}});
@@ -300,7 +303,7 @@ public sealed partial class NativeBackend
         if (assets == null)
             throw new FileNotFoundException("Object motion shader is required for a GBuffer attachment.");
         string source = Path.Combine(assets, "Shaders", "object_motion.hlsl");
-        string cache = Path.Combine(Path.GetTempPath(), "sevk-object-motion");
+        string cache = ShaderCache("object-motion");
         using (var compiler = VulkanShaderCompiler.CreateBundled(cache))
         {
             var kinds = new[] { "MOTION_RIGID", "MOTION_GENERIC", "MOTION_CUBE", "MOTION_DEFORMED" };

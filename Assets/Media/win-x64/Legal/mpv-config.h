@@ -5,7 +5,7 @@
 
 #pragma once
 
-#define CONFIGURATION "-Dbuildtype=release -Dprefix=C:/Users/Zeridian/AppData/Local/SE-Vulkan/Media-0.41.0/win-x64 -Dlibdir=lib -Dauto_features=disabled -Dgpl=false -Dlibmpv=true -Dcplayer=false -Dlua=disabled -Dgl=disabled -Dbuild-date=false -Dwasapi=enabled -Dwin32-threads=enabled '--native-file=T:/Cursor Projects/SE-Vulkan/scripts/media-mingw.ini'"
+#define CONFIGURATION "-Dbuildtype=release -Dprefix=C:/Users/<builder>/AppData/Local/SE-Vulkan/Media-0.41.0/win-x64 -Dlibdir=lib -Dauto_features=disabled -Dgpl=false -Dlibmpv=true -Dcplayer=false -Dlua=disabled -Dgl=disabled -Dbuild-date=false -Dwasapi=enabled -Dwin32-threads=enabled '--native-file=T:/Cursor Projects/SE-Vulkan/scripts/media-mingw.ini'"
 
 #define DEFAULT_OPTICAL_DEVICE "D:"
 
@@ -261,7 +261,7 @@
 
 #define HAVE_ZLIB 0
 
-#define MPV_CONFDIR "C:/Users/Zeridian/AppData/Local/SE-Vulkan/Media-0.41.0/win-x64/etc/mpv"
+#define MPV_CONFDIR "C:/Users/<builder>/AppData/Local/SE-Vulkan/Media-0.41.0/win-x64/etc/mpv"
 
 #define PLATFORM "windows"
 

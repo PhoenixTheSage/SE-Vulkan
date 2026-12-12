@@ -138,12 +138,11 @@ else:
             if (folder / package).exists():
                 shutil.copytree(folder / package, legal / package, dirs_exist_ok=True)
 
-for name in ("ffmpeg", "mpv", "placebo"):
-    logs = list(build.glob(name + "*-build/meson-logs/meson-log.txt"))
-    for log in logs:
-        shutil.copy2(log, legal / (name + "-build.log"))
-shutil.copy2(build / "ffmpeg-build" / "config.h", legal / "ffmpeg-config.h")
-shutil.copy2(build / "mpv-build" / "config.h", legal / "mpv-config.h")
+# The configure results are the build-configuration record that ships with the LGPL libraries. Build logs are
+# not shipped: they add nothing to the license record and they carry the builder's local paths. The builder's
+# Windows profile folder is redacted from the copied headers for the same reason.
+for header, target in ((build / "ffmpeg-build" / "config.h", "ffmpeg-config.h"), (build / "mpv-build" / "config.h", "mpv-config.h")):
+    (legal / target).write_bytes(re.sub(rb"(?i)C:[\\/]Users[\\/][^\\/\"\s]+", b"C:/Users/<builder>", header.read_bytes()))
 manifest = {"platform": a.platform, "cross_compiled": a.platform == "linux-x64" and os.name == "nt", "sources": sources, "configuration": "LGPL; software video; WASAPI or PulseAudio/ALSA; file inputs",
             "dependencies": receipts, "files": [{"path": str(f.relative_to(output)).replace("\\", "/"), "sha256": hashlib.sha256(f.read_bytes()).hexdigest(), "bytes": f.stat().st_size} for f in sorted(output.rglob("*")) if f.is_file() and f.name != "manifest.json"]}
 (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
