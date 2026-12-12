@@ -2,13 +2,15 @@
 
 ## 1.11.0 — 2026-12-12
 
-Changes from a preliminary PluginHub review.
+Fixes from the PluginHub review of PR 489.
 
 - Ship no shaders compiled from the game. The release archives now carry only the stock catalog's manifests (variant recipes and hashes). On the first Vulkan launch the plugin compiles the 2,684 modules from the installed game with the bundled DXC and accepts each one only if its SPIR-V hash matches the release. The catalog goes under `Storage/Vulkan/ShaderCatalog` in the game's user data. This takes about two minutes once and overlaps game loading.
 - The release archives are built by GitHub Actions (`release-assets.yml`): the native libraries, DXC and the SPIRV-Tools validator from pinned sources, plus the media runtime from the same run's `media.yml` build. Each archive has a build provenance attestation.
 - Move the object-motion, indexed-motion and GPU stock shader compile caches from the shared temp folder to `Storage/Vulkan/PipelineCache/Shaders` in user data.
 - Stop shipping media build logs, and redact the builder's profile path from the shipped configure headers. Media runtime files are now exempt from line-ending conversion, so their committed bytes match their manifests.
 - Name the copyright holder in `LICENSE`.
+- Leave Pulsar's `-lazyPreload` flag alone instead of turning it off for every preloader plugin. When Pulsar reuses its cached patched game assembly without calling `Preloader.Patch`, the factory call itself shows the patch is present; an unpatched cache keeps DX11.
+- Ship the committed bytes of the plugin's HLSL sources and catalog manifests: `Assets/Shaders/**` is exempt from line-ending conversion.
 
 ## 1.10.0 — 2026-12-12
 

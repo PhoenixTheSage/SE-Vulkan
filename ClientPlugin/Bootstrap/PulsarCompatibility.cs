@@ -12,20 +12,18 @@ public static class PulsarCompatibility
     // and do not declare [assembly: SEVulkan.DualRenderer]. A pack with that
     // attribute may carry those references for its gated DX11 path.
     private static readonly HashSet<string> KnownConsumers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-    public static bool DisableLazyCache()
+    // Reads Pulsar's -lazyPreload flag (its public getter); never changes it. With the flag, Pulsar loads its cached
+    // patched game assembly and does not call Preloader.Patch. BackendFactory handles that case.
+    public static bool ReadLazyPreload()
     {
         try
         {
             Type flags = FindType("Pulsar.Shared.Arguments.Flags");
             var current = flags?.GetProperty("Current", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
             var lazy = flags?.GetProperty("LazyPreload", BindingFlags.Public | BindingFlags.Instance);
-            var setter = lazy?.GetSetMethod(true);
-            if (current == null || setter == null) return false;
-            setter.Invoke(current, new object[] { false });
-            BackendRuntime.LazyCacheDisabled = !(bool)lazy.GetValue(current);
-            return BackendRuntime.LazyCacheDisabled;
+            return current != null && lazy != null && (bool)lazy.GetValue(current);
         }
-        catch (Exception error) { BackendRuntime.RecordFailure("Pulsar lazy-preload guard failed: " + error.Message); return false; }
+        catch (Exception error) { BackendRuntime.RecordFailure("Pulsar -lazyPreload flag unreadable: " + error.Message); return false; }
     }
     public static bool Check(out string reason)
     {

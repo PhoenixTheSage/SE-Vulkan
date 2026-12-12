@@ -62,7 +62,7 @@ public static class VulkanDiagnostics
             text.AppendLine("Vulkan 1.4 renderer status — " + lastSnapshot.ToString("u"));
             text.AppendLine("Requested: " + BackendRuntime.RequestedBackend + "; active: " + BackendRuntime.ActiveBackend + "; restart: " + BackendRuntime.RestartRequired + "; recovery: " + BackendRuntime.RecoveryRequired);
             text.AppendLine(BackendRuntime.SelectionSummary);
-            text.AppendLine("Early hook: " + BackendRuntime.HookReady + "; lazy cache disabled: " + BackendRuntime.LazyCacheDisabled);
+            text.AppendLine("Early hook: " + BackendRuntime.HookReady + "; Pulsar -lazyPreload: " + BackendRuntime.LazyPreload);
             text.AppendLine("IL fingerprint: " + BackendRuntime.HookFingerprint);
             text.AppendLine("Runtime: " + Environment.Version + "; process: " + (IntPtr.Size * 8) + " bit; ABI: " + NativeBackend.AbiVersion);
             text.AppendLine("Platform: " + BackendRuntime.PlatformSummary);
@@ -123,7 +123,7 @@ public static class VulkanDiagnostics
             Row("Active: " + BackendRuntime.ActiveBackend + "   |   Requested: " + BackendRuntime.RequestedBackend);
             Row("Restart required: " + Yes(BackendRuntime.RestartRequired) + "   |   Recovery: " + Yes(BackendRuntime.RecoveryRequired));
             Row(BackendRuntime.SelectionSummary, state: BackendRuntime.RequestedBackend == RendererBackend.Vulkan && BackendRuntime.ActiveBackend != RendererBackend.Vulkan ? SubsystemState.Unavailable : (SubsystemState?)null);
-            Row("Early hook: " + Yes(BackendRuntime.HookReady) + "   |   Lazy cache disabled: " + Yes(BackendRuntime.LazyCacheDisabled));
+            Row("Early hook: " + Yes(BackendRuntime.HookReady) + "   |   Pulsar -lazyPreload: " + Yes(BackendRuntime.LazyPreload));
             Row("Runtime: " + Environment.Version + " / " + (IntPtr.Size * 8) + " bit   |   ABI: " + NativeBackend.AbiVersion);
             Row("Platform: " + BackendRuntime.PlatformSummary);
             string renderLog = RenderSessionLog.Current?.FilePath;

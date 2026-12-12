@@ -3,5 +3,6 @@
 *.tsv text eol=lf
 # Media runtime files are authenticated byte-for-byte by Assets/Media/<rid>/manifest.json; never convert them.
 Assets/Media/** -text
-# Stock shader catalog manifests are hashed byte-for-byte (coverage.xml); never convert them.
-Assets/Shaders/Vanilla/** -text
+# Shipped shader sources and catalog manifests: the release archives must carry the committed bytes (the plugin
+# hashes them, and reviewers compare them with the repository), so never convert them.
+Assets/Shaders/** -text

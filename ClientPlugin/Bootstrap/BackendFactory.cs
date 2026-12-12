@@ -23,7 +23,13 @@ public static class BackendFactory
             if (BackendRuntime.RequestedBackend == RendererBackend.Vulkan)
             {
                 BackendRuntime.ApplyEnvironmentFingerprint(RecoveryFingerprint.Compute());
-                if (!BackendRuntime.HookReady || !BackendRuntime.LazyCacheDisabled) reason = "Early renderer hook or preloader cache guard is unavailable.";
+                // With -lazyPreload, Pulsar may load its cached patched SpaceEngineers.exe without calling Patch. Only
+                // our patch calls this factory, and Patch writes it only after the IL fingerprint check, so being
+                // called is the proof. An unpatched cache never gets here and keeps DX11. A patch that did run and
+                // was rejected keeps its verdict.
+                if (!BackendRuntime.HookReady && BackendRuntime.LazyPreload && BackendRuntime.HookFingerprint == BackendRuntime.NotInspected)
+                    BackendRuntime.SetHook(true, "Reused by Pulsar -lazyPreload", "");
+                if (!BackendRuntime.HookReady) reason = "Early renderer hook is unavailable.";
                 else if (BackendRuntime.RecoveryRequired) reason = BackendRuntime.Configuration.LastFailure;
                 else if (PulsarCompatibility.Check(out reason) && VulkanWindowHost.CheckPlatform(out reason) &&
                     TryCreateVulkan(settings.GetValueOrDefault(), out candidate, out reason))

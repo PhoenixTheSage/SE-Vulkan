@@ -14,8 +14,9 @@ public static class BackendRuntime
     private static bool crashHandlerInstalled;
     private static readonly Queue<string> failures = new Queue<string>();
     public static bool HookReady { get; private set; }
-    public static string HookFingerprint { get; private set; } = "Not inspected";
-    public static bool LazyCacheDisabled { get; internal set; }
+    public static string HookFingerprint { get; private set; } = NotInspected;
+    public static bool LazyPreload { get; internal set; }
+    public const string NotInspected = "Not inspected";
     public static string CompatibilitySummary { get; internal set; } = "Not inspected";
     public static string PlatformSummary { get; internal set; } = "Not inspected";
     public static string SelectionSummary { get; private set; } = "DX11 default; early factory has not run";
