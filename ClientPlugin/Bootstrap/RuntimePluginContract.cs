@@ -5,7 +5,6 @@ namespace ClientPlugin.Bootstrap;
 
 internal static class RuntimePluginContract
 {
-    internal const string RendererRouteTypeName = "ClientPlugin.Backend.RendererRoute";
     internal static bool IsDotNetCompat(Assembly assembly, string id, string repo)
     {
         if (!string.Equals(id, "dotnet-compat", StringComparison.Ordinal) &&
@@ -21,31 +20,22 @@ internal static class RuntimePluginContract
             assembly.GetType("Preloader", false) != null;
     }
 
-    // Packs that run on both renderers publish this handshake and keep SharpDX
-    // and VRage.Render11 behind AllowDx11Device. The properties are not invoked:
-    // startup only checks that the DX11 path is declared closed unless the route
-    // says DX11, and that guest work is declared separately.
+    // A pack that runs on both renderers opts in with
+    // [assembly: SEVulkan.DualRenderer]. Packs cannot reference this plugin,
+    // so each declares its own SEVulkan.DualRendererAttribute and the match is
+    // by full name. The attribute states that every VRage.Render11 and SharpDX
+    // use sits behind a DX11 renderer check and is not touched on Vulkan.
+    // It is read as metadata; no pack type is loaded or run.
+    internal const string DualRendererAttributeName = "SEVulkan.DualRendererAttribute";
     internal static bool IsDualRenderer(Assembly assembly)
     {
         if (assembly == null) return false;
-        Type[] types;
-        try { types = assembly.GetTypes(); }
-        catch (ReflectionTypeLoadException error) { types = error.Types; }
-        catch (Exception) { return false; }
-        if (types == null) return false;
-        foreach (Type type in types)
+        try
         {
-            if (type == null) continue;
-            var route = type.GetField("RouteTypeName", BindingFlags.Public | BindingFlags.Static);
-            if (route == null || !route.IsLiteral || !Equals(route.GetRawConstantValue(), RendererRouteTypeName)) continue;
-            if (IsStaticBool(type, "AllowDx11Device") && IsStaticBool(type, "AllowGuestWork")) return true;
+            foreach (var attribute in assembly.GetCustomAttributesData())
+                if (string.Equals(attribute.AttributeType.FullName, DualRendererAttributeName, StringComparison.Ordinal)) return true;
         }
+        catch (Exception) { }
         return false;
-    }
-
-    private static bool IsStaticBool(Type type, string name)
-    {
-        var property = type.GetProperty(name, BindingFlags.Public | BindingFlags.Static);
-        return property != null && property.PropertyType == typeof(bool) && property.GetGetMethod() != null;
     }
 }

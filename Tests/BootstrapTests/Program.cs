@@ -221,51 +221,45 @@ internal static class Program
     }
     private static void TestDualRendererHandshake()
     {
-        var handshake = HandshakeAssembly(true, true);
-        var wrongRoute = HandshakeAssembly(false, true);
-        var missingGuest = HandshakeAssembly(true, false);
-        Check(RuntimePluginContract.IsDualRenderer(handshake), "renderer handshake recognizes RouteTypeName plus both path properties");
-        Check(!RuntimePluginContract.IsDualRenderer(wrongRoute) && !RuntimePluginContract.IsDualRenderer(missingGuest), "a wrong route or a missing guest property cannot satisfy the handshake");
+        var optIn = DualRendererAssembly("SEVulkan.DualRendererAttribute");
+        var wrongName = DualRendererAssembly("Other.DualRendererAttribute");
+        var none = Render11Assembly("SE-Vulkan-test-no-opt-in");
+        Check(RuntimePluginContract.IsDualRenderer(optIn), "[assembly: SEVulkan.DualRenderer] marks a dual-renderer pack");
+        Check(!RuntimePluginContract.IsDualRenderer(wrongName) && !RuntimePluginContract.IsDualRenderer(none), "a differently named attribute or no attribute is not an opt-in");
         var inventory = Pulsar.Shared.Loader.Instance.Plugins;
         inventory.Clear();
         try
         {
-            inventory.Add(new Pulsar.Shared.CompatibilityTestMetadata { Id = "dual", FriendlyName = "Dual renderer" }, handshake);
+            inventory.Add(new Pulsar.Shared.CompatibilityTestMetadata { Id = "dual", FriendlyName = "Dual renderer" }, optIn);
             inventory.Add(new Pulsar.Shared.CompatibilityTestMetadata { Id = "test-dx11", FriendlyName = "Test DX11 plugin" }, Render11Assembly("SE-Vulkan-test-DX11-only"));
             Check(!PulsarCompatibility.Check(out string mixed) && mixed.Contains("Test DX11 plugin") && !mixed.Contains("Dual renderer"), "a dual-renderer plugin does not hide a genuine DX11 consumer");
             inventory.Remove(inventory.Keys.Single(key => key.Id == "test-dx11"));
-            Check(PulsarCompatibility.Check(out string accepted) && accepted.Contains("dual-renderer handshake accepted for Dual renderer [dual]"), "a Render11 reference with the renderer handshake does not fall back to DX11");
+            Check(PulsarCompatibility.Check(out string accepted) && accepted.Contains("DualRenderer opt-in accepted for Dual renderer [dual]"), "a Render11 reference with the DualRenderer opt-in does not fall back to DX11");
         }
         finally { inventory.Clear(); }
     }
-    private static System.Reflection.Assembly HandshakeAssembly(bool route, bool guest)
+    private static System.Reflection.Assembly DualRendererAssembly(string attributeFullName)
     {
-        using (var assembly = AssemblyDefinition.CreateAssembly(new AssemblyNameDefinition("SE-Vulkan-test-handshake-" + Guid.NewGuid().ToString("N"), new Version(1, 0)), "Handshake", ModuleKind.Dll))
+        using (var assembly = AssemblyDefinition.CreateAssembly(new AssemblyNameDefinition("SE-Vulkan-test-dual-" + Guid.NewGuid().ToString("N"), new Version(1, 0)), "Dual", ModuleKind.Dll))
         using (var bytes = new MemoryStream())
         {
-            assembly.MainModule.AssemblyReferences.Add(new AssemblyNameReference("VRage.Render11", new Version(1, 0)));
-            assembly.MainModule.AssemblyReferences.Add(new AssemblyNameReference("SharpDX", new Version(1, 0)));
-            var type = new TypeDefinition("ClientPlugin.Test", "AnomalyRenderer", TypeAttributes.NotPublic | TypeAttributes.Abstract | TypeAttributes.Sealed | TypeAttributes.BeforeFieldInit, assembly.MainModule.TypeSystem.Object);
-            var field = new FieldDefinition("RouteTypeName", FieldAttributes.Public | FieldAttributes.Static | FieldAttributes.Literal | FieldAttributes.HasDefault, assembly.MainModule.TypeSystem.String);
-            field.Constant = route ? "ClientPlugin.Backend.RendererRoute" : "Other.Route";
-            type.Fields.Add(field);
-            assembly.MainModule.Types.Add(type);
-            AddBool(type, "AllowDx11Device");
-            if (guest) AddBool(type, "AllowGuestWork");
+            var module = assembly.MainModule;
+            module.AssemblyReferences.Add(new AssemblyNameReference("VRage.Render11", new Version(1, 0)));
+            module.AssemblyReferences.Add(new AssemblyNameReference("SharpDX", new Version(1, 0)));
+            int dot = attributeFullName.LastIndexOf('.');
+            var attributeType = new TypeDefinition(attributeFullName.Substring(0, dot), attributeFullName.Substring(dot + 1),
+                TypeAttributes.NotPublic | TypeAttributes.Sealed | TypeAttributes.BeforeFieldInit, module.ImportReference(typeof(Attribute)));
+            var ctor = new MethodDefinition(".ctor", MethodAttributes.Public | MethodAttributes.HideBySig | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, module.TypeSystem.Void);
+            var il = ctor.Body.GetILProcessor();
+            il.Append(il.Create(OpCodes.Ldarg_0));
+            il.Append(il.Create(OpCodes.Call, module.ImportReference(typeof(Attribute).GetConstructor(System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance, null, Type.EmptyTypes, null))));
+            il.Append(il.Create(OpCodes.Ret));
+            attributeType.Methods.Add(ctor);
+            module.Types.Add(attributeType);
+            assembly.CustomAttributes.Add(new CustomAttribute(ctor));
             assembly.Write(bytes);
             return System.Reflection.Assembly.Load(bytes.ToArray());
         }
-    }
-    private static void AddBool(TypeDefinition type, string name)
-    {
-        var getter = new MethodDefinition("get_" + name, MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.SpecialName | MethodAttributes.HideBySig, type.Module.TypeSystem.Boolean);
-        var il = getter.Body.GetILProcessor();
-        il.Append(il.Create(OpCodes.Ldc_I4_0));
-        il.Append(il.Create(OpCodes.Ret));
-        type.Methods.Add(getter);
-        var property = new PropertyDefinition(name, PropertyAttributes.None, type.Module.TypeSystem.Boolean);
-        property.GetMethod = getter;
-        type.Properties.Add(property);
     }
     private static System.Reflection.Assembly Render11Assembly(string name)
     {

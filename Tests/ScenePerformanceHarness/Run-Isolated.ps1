@@ -269,7 +269,7 @@ if($RichHudAudit -or $BenchmarkAnomaly){
     Copy-Item -LiteralPath (Join-Path $AnomalyProject 'Assets') -Destination $localAnomaly -Recurse
 }
 if($RichHudAudit -and $HudDlssProject){
-    & dotnet build (Join-Path $HudDlssProject 'ClientPlugin/ClientPlugin.csproj') -c Release -f net10.0 -p:RunPostBuildEvent=Never -p:SkipDx11Satellite=true | Out-Host
+    & dotnet build (Join-Path $HudDlssProject 'ClientPlugin/ClientPlugin.csproj') -c Release -f net10.0 -p:RunPostBuildEvent=Never | Out-Host
     if($LASTEXITCODE -ne 0){throw 'DLSS audit build failed.'}
     $localDlss=Join-Path $edition 'Local/SpaceEngineersDLSS'
     New-Item -ItemType Directory -Force -Path $localDlss | Out-Null

@@ -55,7 +55,7 @@ public sealed partial class Plugin
             " activeBackend=" + ClientPlugin.Bootstrap.BackendRuntime.ActiveBackend +
             " configVsync=" + Sandbox.MySandboxGame.Config.VerticalSync + " mode=" + reflexMode + " requested=" + read("RequestedMode") + " available=" + read("Available") +
             " configured=" + read("ConfiguredMode") + " applied=" + read("AppliedMode") + "\n" + read("Status");
-        var dx = ReflexType("Anomaly.Dx11", "ClientPlugin.ShaderFramework.Reflex.ReflexDx11Bridge");
+        var dx = ReflexType("Anomaly", "ClientPlugin.ShaderFramework.Reflex.ReflexDx11Bridge");
         var vk = ReflexType("Vulkan", "ClientPlugin.Rendering.GuestBridge");
         object[] binding = dx?.GetMethod("Snapshot")?.Invoke(null, null) as object[] ?? vk?.GetMethod("ReflexBindingState")?.Invoke(null, null) as object[];
         ExerciseReflexOwner(world, binding, read);
@@ -67,8 +67,8 @@ public sealed partial class Plugin
         report += "\ndriver=" + (driver == null ? "missing" : string.Join(",", driver.Select(v => v?.ToString() ?? "null")));
         object[] timings = dx?.GetMethod("LatencyStatus")?.Invoke(null, null) as object[] ?? vk?.GetMethod("ReflexLatencyStatus")?.Invoke(null, null) as object[];
         report += "\nlatency=" + (timings == null ? "missing" : string.Join(",", timings.Select(v => v?.ToString() ?? "null")));
-        var fgRuntime = ReflexType("SpaceEngineersFrameGen.Dx11", "ClientPlugin.FrameGen.FrameGenRuntime");
-        var fgHost = ReflexType("SpaceEngineersFrameGen.Dx11", "ClientPlugin.FrameGen.FrameGenHost");
+        var fgRuntime = ReflexType("SpaceEngineersFrameGen", "ClientPlugin.FrameGen.FrameGenRuntime");
+        var fgHost = ReflexType("SpaceEngineersFrameGen", "ClientPlugin.FrameGen.FrameGenHost");
         if (dx == null)
         {
             var fgVulkan = ReflexType("SpaceEngineersFrameGen", "ClientPlugin.FrameGen.FrameGenVulkan");

@@ -36,7 +36,7 @@ public sealed partial class Plugin
     void ExerciseInteriorParity()
     {
         if(interiorParityComplete || interiorParityGrid==null)return;
-        var owner=expectedBackend.ToString()=="Dx11"?AppDomain.CurrentDomain.GetAssemblies().SingleOrDefault(a=>a.GetName().Name=="Anomaly.Dx11"):anomalyAssembly;
+        var owner=anomalyAssembly; // DX11 and Vulkan share one Anomaly assembly
         var snapshotType=owner?.GetType("ClientPlugin.ShaderFramework.VolumetricInteriorSnapshot");
         var snapshot=snapshotType?.GetMethod("Capture",BindingFlags.Static|BindingFlags.NonPublic)?.Invoke(null,null);
         if(snapshot==null || snapshot.GetType().GetField("Complete",InteriorFields)?.GetValue(snapshot) is not true)return;

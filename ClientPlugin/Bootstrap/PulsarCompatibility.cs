@@ -9,8 +9,8 @@ namespace ClientPlugin.Bootstrap;
 public static class PulsarCompatibility
 {
     // Ids stay here only for assemblies that reference VRage.Render11 or SharpDX
-    // and do not publish the dual-renderer handshake. A handshake pack may carry
-    // those references for its closed DX11 path.
+    // and do not declare [assembly: SEVulkan.DualRenderer]. A pack with that
+    // attribute may carry those references for its gated DX11 path.
     private static readonly HashSet<string> KnownConsumers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     public static bool DisableLazyCache()
     {
@@ -47,9 +47,9 @@ public static class PulsarCompatibility
                 string repo = Read(metadata, "RepoId");
                 string name = Read(metadata, "FriendlyName");
                 if (IsLinuxCompat(assembly, id, repo) || RuntimePluginContract.IsDotNetCompat(assembly, id, repo)) continue;
-                // A Render11 or SharpDX reference is the closed DX11 path when the
-                // assembly publishes Anomaly's renderer handshake. Without that
-                // handshake the same reference still keeps startup on DX11.
+                // A Render11 or SharpDX reference is the gated DX11 path when the
+                // assembly declares [assembly: SEVulkan.DualRenderer]. Without
+                // that opt-in the same reference still keeps startup on DX11.
                 bool known = KnownConsumers.Contains(id) || KnownConsumers.Contains(repo);
                 bool dx11Reference = assembly.GetReferencedAssemblies().Any(a =>
                     a.Name == "VRage.Render11" || a.Name.StartsWith("SharpDX", StringComparison.OrdinalIgnoreCase));
@@ -61,7 +61,7 @@ public static class PulsarCompatibility
             reason = conflicts.Count == 0
                 ? dual.Count == 0
                     ? "Enabled plugin inventory checked: no DX11 consumers."
-                    : "Enabled plugin inventory checked: dual-renderer handshake accepted for " + string.Join(", ", dual) + "."
+                    : "Enabled plugin inventory checked: DualRenderer opt-in accepted for " + string.Join(", ", dual) + "."
                 : "Incompatible DX11 graphics plugins: " + string.Join(", ", conflicts);
             BackendRuntime.CompatibilitySummary = reason;
             return conflicts.Count == 0;

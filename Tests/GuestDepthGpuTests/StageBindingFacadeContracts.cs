@@ -14,16 +14,16 @@ partial class Program
         {
             committed.SetValue(null,false);
             request.Invoke(null,new object[]{"Post.Tonemap","fixture.pending.binding",6});
-            var dx11=Assembly.LoadFrom(Path.Combine(Path.GetDirectoryName(core.Location),"Anomaly.Dx11.dll"));
+            var dx11=core; // the DX11 framework shares Anomaly.dll
             bound.SetValue(null,dx11);
             core.GetType("ClientPlugin.Backend.GuestStageBindings",true).GetMethod("BindDx11",stat).Invoke(null,null);
-            var dx=dx11.GetType("ClientPlugin.Shaders.ShaderBindRegistry",true);
+            var dx=dx11.GetType("ClientPlugin.Shaders.Dx11ShaderBindRegistry",true);
             bool Has(string name,int slot)
             {
                 var model=dx.GetField("Model",stat).GetValue(null);
                 return ((System.Collections.IEnumerable)model.GetType().GetMethod("Snapshot",BindingFlags.Instance|BindingFlags.NonPublic).Invoke(model,null)).Cast<object>().Any(r=>(string)r.GetType().GetField("CatalogName",BindingFlags.Instance|BindingFlags.NonPublic).GetValue(r)==name&&(int)r.GetType().GetField("Slot",BindingFlags.Instance|BindingFlags.NonPublic).GetValue(r)==slot);
             }
-            Check(Has("fixture.pending.binding",6),"pending renderer binding survives into actual DX11 companion");
+            Check(Has("fixture.pending.binding",6),"pending renderer binding survives into the actual DX11 framework");
             committed.SetValue(null,true);choice.SetValue(null,0);
             request.Invoke(null,new object[]{"Post.Tonemap","fixture.active.binding",7});
             Check(Has("fixture.active.binding",7),"shared reflection facade routes active DX11 registration");

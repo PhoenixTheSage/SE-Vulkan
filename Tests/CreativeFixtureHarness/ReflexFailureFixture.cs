@@ -44,7 +44,7 @@ public sealed partial class Plugin
                 ReflexFailureCheck(Convert.ToBoolean(read("Available")) && fg != null && (bool)fg[3] && (bool)fg[4] && count > 0,
                     "armed Reflex and active custom FG before injected rejection");
                 reflexFailureFgCount = count;
-                var dx = ReflexType("Anomaly.Dx11", "ClientPlugin.ShaderFramework.Reflex.ReflexDx11Bridge");
+                var dx = ReflexType("Anomaly", "ClientPlugin.ShaderFramework.Reflex.ReflexDx11Bridge");
                 var target = dx?.GetMethod("Marker") ?? ReflexType("Vulkan", "ClientPlugin.Rendering.GuestBridge")?.GetMethod("ReflexMarker");
                 ReflexFailureCheck(target != null, "exact renderer-owned marker adapter found");
                 reflexFaultInjected = 0;reflexFaultArmed = 1;

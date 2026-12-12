@@ -140,7 +140,7 @@ if ($AnomalyParity -or $Reflex) {
     $anomalyBuilt = Join-Path $anomalyRoot 'ClientPlugin/bin/Release/net48'
     Copy-Item -LiteralPath (Join-Path $anomalyBuilt 'Anomaly.dll') -Destination (Join-Path $anomalyLocal 'plugin.dll')
     $anomalySha = (Get-FileHash -LiteralPath (Join-Path $anomalyLocal 'plugin.dll') -Algorithm SHA256).Hash
-    Copy-Item -LiteralPath (Join-Path $anomalyBuilt 'Anomaly.Dx11.dll'),(Join-Path $anomalyBuilt '0Harmony.dll') -Destination $anomalyLocal
+    Copy-Item -LiteralPath (Join-Path $anomalyBuilt '0Harmony.dll') -Destination $anomalyLocal
     Copy-Item -Path (Join-Path $anomalyBuilt 'Mono.Cecil*.dll') -Destination $anomalyLocal
     Copy-Item -LiteralPath (Join-Path $anomalyRoot 'Anomaly.xml') -Destination (Join-Path $anomalyLocal 'plugin.xml')
     Copy-FixtureAssets (Join-Path $anomalyRoot 'Assets') (Join-Path $anomalyLocal 'Assets')
@@ -157,7 +157,6 @@ if($Reflex) {
         $built=Join-Path $item[0] 'ClientPlugin/bin/Release/net48'
         Copy-Item -LiteralPath (Join-Path $built ($item[1]+'.dll')) -Destination (Join-Path $destination 'plugin.dll')
         Copy-Item -LiteralPath (Join-Path $item[0] $item[2]) -Destination (Join-Path $destination 'plugin.xml')
-        if(Test-Path -LiteralPath (Join-Path $built ($item[1]+'.Dx11.dll'))){Copy-Item -LiteralPath (Join-Path $built ($item[1]+'.Dx11.dll')) -Destination $destination}
         if(Test-Path -LiteralPath (Join-Path $item[0] 'Assets')){Copy-FixtureAssets (Join-Path $item[0] 'Assets') (Join-Path $destination 'Assets')}
     }
     $reflexIds='<string>3B11A1D9-4C54-47DA-97D5-DCF60BBAFAA2</string><string>737958D2-DAE2-4649-AC09-BAE1C7925E15</string>'

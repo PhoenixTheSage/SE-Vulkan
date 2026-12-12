@@ -72,7 +72,7 @@ public sealed partial class Plugin
             timingConfig = ReflexType("Reflex", "ClientPlugin.Config");timingFgConfig = ReflexType("SpaceEngineersFrameGen", "ClientPlugin.Config");
             timingService = ReflexType("Anomaly", "ClientPlugin.Backend.ReflexService");
             timingFgTelemetry = ReflexType("SpaceEngineersFrameGen", "ClientPlugin.FrameGen.IntegrationStatus");
-            var dx = ReflexType("Anomaly.Dx11", "ClientPlugin.ShaderFramework.Reflex.ReflexDx11Bridge");
+            var dx = ReflexType("Anomaly", "ClientPlugin.ShaderFramework.Reflex.ReflexDx11Bridge");
             var vk = ReflexType("Vulkan", "ClientPlugin.Rendering.GuestBridge");
             timingBinding = dx?.GetMethod("Snapshot") ?? vk?.GetMethod("ReflexBindingState");
             timingLatency = dx?.GetMethod("LatencyStatus") ?? vk?.GetMethod("ReflexLatencyStatus");

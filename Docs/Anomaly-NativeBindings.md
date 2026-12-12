@@ -1004,7 +1004,7 @@ The `--debug-lines-only` lane passes 31 checks with zero validation errors.
   - present mode, IMMEDIATE support and the tearing and low-latency state;
   - on Windows, the DXGI Output6 description of the window's monitor: HDR10
     colour space, peak, full-frame and minimum nits, and bit depth. This is
-    the source HdrRender's DX11 companion reads, and it is refreshed per
+    the source HdrRender's DX11 path reads, and it is refreshed per
     swapchain generation.
 - **Display bit 32** prefers IMMEDIATE when vsync is off, and returns to MAILBOX
   when released.
