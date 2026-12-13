@@ -213,14 +213,15 @@ public sealed partial class Plugin : IPlugin
         Type renderer = expected == "Vulkan" ? typeof(MyVulkanRender) : AccessTools.TypeByName("VRageRender.MyRender11");
         // Interactive reproduction must keep the renderer's production defaults.
         // Benchmark hooks deliberately override feature switches for A/B timing.
-        if(!CameraSweepEnabled){
+        if(!ProductCameraMode){
             harmony.Patch(AccessTools.Method(renderer, "Draw", new[] { typeof(bool) }), prefix: new HarmonyMethod(typeof(Plugin), nameof(BeginDraw)));
             harmony.Patch(AccessTools.Method(renderer, "Present"), prefix: new HarmonyMethod(typeof(Plugin), nameof(BeforePresent)), postfix: new HarmonyMethod(typeof(Plugin), nameof(EndPresent)));
             // Frame split (milestone 6): absent on pinned baselines, so resolved by name and skipped when missing.
             var submit=AccessTools.Method(renderer,"SubmitFrame");if(submit!=null)harmony.Patch(submit,prefix:new HarmonyMethod(typeof(Plugin),nameof(BeforeSubmit)));
         }
         else if(SweepIsolation)harmony.Patch(AccessTools.Method(renderer, "Draw", new[] { typeof(bool) }),prefix:new HarmonyMethod(typeof(Plugin),nameof(ApplySweepPolicy)));
-        if(!CameraSweepEnabled){InstallFrameGapCensus();InstallSampleCensus();}
+        if(!ProductCameraMode){InstallFrameGapCensus();InstallSampleCensus();}
+        if(FlightEnabled)InstallFlight(renderer);
         nativeCriticalEnabled=Environment.GetEnvironmentVariable("SE_VULKAN_CRITICAL_PROFILE")=="1";haveCritical=false;criticalObservations=0;InstallFrameStateAudit();InstallSystemParityAudit();InstallLightingReconciliation();
     }
     // Render-thread time outside Draw..Present-prefix, split by owner. Pipelined Vulkan samples in the
@@ -406,7 +407,7 @@ public sealed partial class Plugin : IPlugin
         if(BurstFrames>0)CaptureBurst();
         try
         {
-            if (lifetime.Elapsed.TotalSeconds > (CameraSweepEnabled?600:240)) throw new Exception("Benchmark load/sample timeout.");
+            if (lifetime.Elapsed.TotalSeconds > (ProductCameraMode?600:240)) throw new Exception("Benchmark load/sample timeout.");
             if (!loadRequested && lifetime.Elapsed.TotalSeconds > 10 && MyGuiScreenGamePlay.Static == null)
             {
                 // A timer alone can race startup's Closed callback: it creates
@@ -425,6 +426,7 @@ public sealed partial class Plugin : IPlugin
             if(Environment.GetEnvironmentVariable("SE_VULKAN_ADVANCED_AUDIT")=="1" && seconds>=10){AuditAdvancedSettings(seconds);return;}
             if(HudAuditEnabled && seconds>=10){AuditRichHud(seconds);return;}
             if(CameraSweepEnabled){SweepCamera(seconds);return;}
+            if(FlightEnabled){Fly(seconds);return;}
             if(selectionAudit && seconds>=45){if(lightingReconciliation)CaptureLightingReconciliation();else CapturePausedSelection();return;}
             if(comparePixels && seconds>=45){CapturePausedViews();return;}
             if (sampleAt < 0 && seconds >= 45)

@@ -1,0 +1,244 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using HarmonyLib;
+using Sandbox.Engine.Utils;
+using Sandbox.Game.Entities;
+using Sandbox.Game.World;
+using Sandbox;
+using VRage.Game;
+using VRage;
+using VRageMath;
+using ClientPlugin.Rendering;
+using ClientPlugin.Rendering.Scene;
+
+namespace ScenePerformanceHarness;
+
+// SE_VULKAN_SPECTATOR_FLIGHT=1: drives the spectator camera on a scripted path past
+// the nearest asteroid and low over the nearest planet, with renderer defaults kept
+// (like the camera sweep), and logs every presented frame: the present interval and
+// the voxel work that ran since the previous present (clipmap update, cell applies,
+// voxel-attributed launch joins, material page builds, foliage) plus GC counts.
+// Diagnostic lane for voxel-streaming stutter; not a throughput benchmark.
+public sealed partial class Plugin
+{
+    static bool FlightEnabled => Environment.GetEnvironmentVariable("SE_VULKAN_SPECTATOR_FLIGHT")=="1";
+    static bool ProductCameraMode => CameraSweepEnabled||FlightEnabled;
+
+    // Accumulator slots. Times in Stopwatch ticks, counts in calls; drained at every present.
+    enum Acc { Update, Draw, Plan, Apply, Dispose, Copy, Join, MatCreate, MatPrepare, Foliage, NativeUpload, NativeRemove, DropRecipes, Count }
+    static readonly long[] accTicks=new long[(int)Acc.Count],accCalls=new long[(int)Acc.Count];
+    static readonly Dictionary<MethodBase,Acc> accOf=new();
+    [ThreadStatic] static int voxelDepth;
+    static volatile string flightPhase="load";
+    static volatile bool flightRecording;
+    static long lastPresent;
+    static FieldInfo voxelsFieldFlight;
+
+    struct FlightRow
+    {
+        public double T,Interval;public string Phase;
+        public long[] Ticks,Calls;
+        public long MeshUpdates,LodChanges,Groups,ResidentBytes,Recipes;
+        public int Gc0,Gc1,Gc2;public double GcPauseMs;
+    }
+    static readonly List<FlightRow> flightRows=new(1<<16);
+    static long flightStartTicks;
+
+    void InstallFlight(Type renderer)
+    {
+        harmony.Patch(AccessTools.Method(renderer,"Present"),prefix:new HarmonyMethod(typeof(Plugin),nameof(FlightPresent)));
+        if(expected!="Vulkan")return;
+        voxelsFieldFlight=AccessTools.Field(typeof(MyVulkanRender),"voxels");
+        var cell=AccessTools.Inner(typeof(VulkanVoxels),"Cell");
+        void Time(MethodBase method,Acc slot){if(method==null)throw new Exception("Flight hook target missing for "+slot);accOf[method]=slot;
+            harmony.Patch(method,prefix:new HarmonyMethod(typeof(Plugin),nameof(AccBegin)),postfix:new HarmonyMethod(typeof(Plugin),nameof(AccEnd)));}
+        Time(AccessTools.Method(typeof(VulkanVoxels),"Update"),Acc.Update);
+        Time(AccessTools.Method(typeof(VulkanVoxels),"Draw"),Acc.Draw);
+        Time(AccessTools.Method(typeof(VulkanVoxels),"BeginPlan"),Acc.Plan);
+        Time(AccessTools.Method(cell,"Apply"),Acc.Apply);
+        Time(AccessTools.Method(cell,"Dispose"),Acc.Dispose);
+        Time(AccessTools.Method(cell,"UpdateMesh"),Acc.Copy);
+        Time(AccessTools.Method(typeof(VulkanVoxelMaterials),"Create"),Acc.MatCreate);
+        Time(AccessTools.Method(typeof(VulkanVoxelMaterials),"Prepare"),Acc.MatPrepare);
+        Time(AccessTools.Method(typeof(VulkanFoliage),"Generate"),Acc.Foliage);
+        // The voxel scene receives JoinLaunch as a delegate, so the patched body sees those calls.
+        // Joins are attributed to voxels only inside VulkanVoxels.Update/Draw/BeginPlan on that thread.
+        Time(AccessTools.Method(typeof(MyVulkanRender),"JoinLaunch"),Acc.Join);
+        // Managed half of every kind-3 removal: scans the whole world recipe dictionary.
+        Time(AccessTools.Method(typeof(ClientPlugin.Rendering.Interop.NativeBackend),"DropWorldRecipes"),Acc.DropRecipes);
+        recipesField=AccessTools.Field(typeof(ClientPlugin.Rendering.Interop.NativeBackend),"worldRecipes");
+    }
+    static void AccBegin(MethodBase __originalMethod,out long __state)
+    {
+        var slot=accOf[__originalMethod];
+        if(slot<=Acc.Plan)voxelDepth++;
+        if(slot==Acc.Update){nativeIndex[0]=0;nativeIndex[1]=0;}
+        __state=Stopwatch.GetTimestamp();
+    }
+    static void AccEnd(MethodBase __originalMethod,long __state)
+    {
+        long elapsed=Stopwatch.GetTimestamp()-__state;var slot=accOf[__originalMethod];
+        if(slot<=Acc.Plan)voxelDepth--;
+        if(slot==Acc.Join&&voxelDepth<=0)return;
+        Interlocked.Add(ref accTicks[(int)slot],elapsed);Interlocked.Increment(ref accCalls[(int)slot]);
+    }
+    // The managed NativeBackend wrappers are inlined into the cell code, so Harmony cannot see them.
+    // Instead the native function-pointer delegates are replaced with timed pass-throughs. Each call
+    // is also bucketed by its index within the clipmap update: cost that grows with the index means
+    // per-call work proportional to what the same frame already did.
+    static readonly long[] bucketEdges={1,10,100,1000,5000,long.MaxValue};
+    static readonly long[,] bucketTicks=new long[2,6],bucketCalls=new long[2,6];
+    static readonly int[] nativeIndex=new int[2];
+    static bool nativeWrapped;static FieldInfo recipesField;static object backendForRecipes;
+    public static void NativeTimed(int which,long start)
+    {
+        long elapsed=Stopwatch.GetTimestamp()-start;
+        Interlocked.Add(ref accTicks[(int)Acc.NativeUpload+which],elapsed);Interlocked.Increment(ref accCalls[(int)Acc.NativeUpload+which]);
+        if(!flightRecording)return;
+        int index=nativeIndex[which]++;int b=0;while(index>=bucketEdges[b])b++;
+        bucketTicks[which,b]+=elapsed;bucketCalls[which,b]++;
+    }
+    static Delegate WrapNative(Delegate original,int which,Func<System.Linq.Expressions.ParameterExpression[],System.Linq.Expressions.Expression> filter=null)
+    {
+        var type=original.GetType();var invoke=type.GetMethod("Invoke");
+        var ps=invoke.GetParameters().Select(p=>System.Linq.Expressions.Expression.Parameter(p.ParameterType,p.Name)).ToArray();
+        var start=System.Linq.Expressions.Expression.Variable(typeof(long),"start");var result=System.Linq.Expressions.Expression.Variable(typeof(int),"result");
+        var now=System.Linq.Expressions.Expression.Call(typeof(Stopwatch).GetMethod(nameof(Stopwatch.GetTimestamp)));
+        var record=System.Linq.Expressions.Expression.Call(typeof(Plugin).GetMethod(nameof(NativeTimed)),System.Linq.Expressions.Expression.Constant(which),start);
+        System.Linq.Expressions.Expression after=filter==null?record:System.Linq.Expressions.Expression.IfThen(filter(ps),record);
+        var body=System.Linq.Expressions.Expression.Block(new[]{start,result},
+            System.Linq.Expressions.Expression.Assign(start,now),
+            System.Linq.Expressions.Expression.Assign(result,System.Linq.Expressions.Expression.Invoke(System.Linq.Expressions.Expression.Constant(original),ps)),
+            after,result);
+        return System.Linq.Expressions.Expression.Lambda(type,body,ps).Compile();
+    }
+    static void WrapNativeOnce(object renderer)
+    {
+        if(nativeWrapped||BackendField==null)return;
+        var backend=BackendField.GetValue(renderer);if(backend==null)return;backendForRecipes=backend;
+        var backendType=typeof(ClientPlugin.Rendering.Interop.NativeBackend);
+        var voxelApi=AccessTools.Property(backendType,"VoxelApi").GetValue(backend);
+        var meshField=AccessTools.Field(voxelApi.GetType(),"Mesh");
+        meshField.SetValue(voxelApi,WrapNative((Delegate)meshField.GetValue(voxelApi),0));
+        var api=AccessTools.Field(backendType,"api").GetValue(null);
+        var removeField=AccessTools.Field(api.GetType(),"RemoveResource");
+        // Only world meshes (kind 3), which is what voxel cells release.
+        removeField.SetValue(api,WrapNative((Delegate)removeField.GetValue(api),1,ps=>System.Linq.Expressions.Expression.Equal(ps[1],System.Linq.Expressions.Expression.Constant(3u))));
+        nativeWrapped=true;
+    }
+    static void FlightPresent(object __instance)
+    {
+        WrapNativeOnce(__instance);
+        long now=Stopwatch.GetTimestamp();
+        if(!flightRecording){lastPresent=now;for(int i=0;i<(int)Acc.Count;i++){Interlocked.Exchange(ref accTicks[i],0);Interlocked.Exchange(ref accCalls[i],0);}return;}
+        var row=new FlightRow{T=(now-flightStartTicks)*1000.0/Stopwatch.Frequency,Interval=lastPresent==0?0:(now-lastPresent)*1000.0/Stopwatch.Frequency,Phase=flightPhase,
+            Ticks=new long[(int)Acc.Count],Calls=new long[(int)Acc.Count],Gc0=GC.CollectionCount(0),Gc1=GC.CollectionCount(1),Gc2=GC.CollectionCount(2),GcPauseMs=GC.GetTotalPauseDuration().TotalMilliseconds};
+        lastPresent=now;
+        for(int i=0;i<(int)Acc.Count;i++){row.Ticks[i]=Interlocked.Exchange(ref accTicks[i],0);row.Calls[i]=Interlocked.Exchange(ref accCalls[i],0);}
+        if(voxelsFieldFlight?.GetValue(__instance) is VulkanVoxels voxels){row.MeshUpdates=voxels.MeshUpdates;row.LodChanges=voxels.LodChanges;row.Groups=voxels.Materials.ResidentGroups;row.ResidentBytes=voxels.Materials.ResidentBytes;}
+        if(backendForRecipes!=null&&recipesField?.GetValue(backendForRecipes) is System.Collections.ICollection recipes)row.Recipes=recipes.Count;
+        lock(flightRows)flightRows.Add(row);
+    }
+
+    sealed class FlightLeg
+    {
+        public string Name;public double Duration;public bool Record=true;
+        public Func<double,(Vector3D Position,Vector3D Forward,Vector3D Up)> At;
+    }
+    List<FlightLeg> flightLegs;int flightLeg;double flightLegAt;readonly List<object> flightEvidence=new();
+
+    static double Triangle(double distance,double half){double period=4*half;double x=((distance+half)%period+period)%period;return x<2*half?x-half:3*half-x;}
+    static double TriangleSign(double distance,double half){double period=4*half;double x=((distance+half)%period+period)%period;return x<2*half?1:-1;}
+
+    List<FlightLeg> PlanFlight(Vector3D spawn)
+    {
+        var maps=MySession.Static.VoxelMaps.Instances.ToList();
+        var planet=maps.OfType<MyPlanet>().OrderBy(p=>Vector3D.Distance(p.PositionComp.GetPosition(),spawn)).FirstOrDefault();
+        var rock=maps.Where(v=>v is not MyPlanet&&v.RootVoxel==v).OrderBy(v=>Vector3D.Distance(v.PositionComp.WorldVolume.Center,spawn)).FirstOrDefault();
+        var legs=new List<FlightLeg>();
+        if(rock!=null)
+        {
+            var c=rock.PositionComp.WorldVolume.Center;double r=rock.PositionComp.WorldVolume.Radius;
+            var d=Vector3D.Normalize(spawn-c);if(!d.IsValid()||d.LengthSquared()<.5)d=Vector3D.Forward;
+            var u=Vector3D.Normalize(Vector3D.Cross(d,Math.Abs(d.Y)<.9?Vector3D.Up:Vector3D.Right));var up=Vector3D.Cross(u,d);
+            var hold=c+d*(r*1.5);
+            (Vector3D,Vector3D,Vector3D) Hold(double _)=>(hold,Vector3D.Normalize(c-hold),up);
+            Func<double,(Vector3D,Vector3D,Vector3D)> Pass(double speed){double half=r*2+500;return t=>{double s=t*speed;return (c+d*(r*.6)+u*Triangle(s,half),u*TriangleSign(s,half),d);};}
+            legs.Add(new FlightLeg{Name="rock-settle",Duration=10,Record=false,At=Hold});
+            legs.Add(new FlightLeg{Name="rock-hold",Duration=10,At=Hold});
+            legs.Add(new FlightLeg{Name="rock-150",Duration=20,At=Pass(150)});
+            legs.Add(new FlightLeg{Name="rock-600",Duration=20,At=Pass(600)});
+            flightEvidence.Add(new{Target="asteroid",rock.StorageName,Center=c,Radius=r});
+        }
+        if(planet!=null)
+        {
+            var center=planet.PositionComp.GetPosition();var start=planet.GetClosestSurfacePointGlobal(spawn);
+            var up0=Vector3D.Normalize(start-center);var tangent=Vector3D.Normalize(Vector3D.Cross(up0,Math.Abs(up0.Y)<.9?Vector3D.Up:Vector3D.Right));
+            double radius=planet.AverageRadius;const double altitude=150;
+            double travelled=0;
+            (Vector3D,Vector3D,Vector3D) Along(double s){double a=s/radius;var dir=Math.Cos(a)*up0+Math.Sin(a)*tangent;var probe=center+dir*radius;var surface=planet.GetClosestSurfacePointGlobal(probe);var up=Vector3D.Normalize(surface-center);var forward=Vector3D.Normalize(-Math.Sin(a)*up0+Math.Cos(a)*tangent);return (surface+up*altitude,forward,up);}
+            Func<double,(Vector3D,Vector3D,Vector3D)> Fly(double speed,double from)=>t=>Along(from+t*speed);
+            legs.Add(new FlightLeg{Name="planet-settle",Duration=12,Record=false,At=_=>Along(0)});
+            legs.Add(new FlightLeg{Name="planet-hold",Duration=10,At=_=>Along(0)});
+            legs.Add(new FlightLeg{Name="planet-500",Duration=20,At=Fly(500,travelled)});travelled+=500*20;
+            legs.Add(new FlightLeg{Name="planet-1500",Duration=20,At=Fly(1500,travelled)});
+            flightEvidence.Add(new{Target="planet",planet.StorageName,Center=center,planet.AverageRadius,Altitude=altitude});
+        }
+        if(legs.Count==0)throw new Exception("No voxel maps in the flight world.");
+        return legs;
+    }
+
+    void Fly(double seconds)
+    {
+        if(seconds<20)return;
+        double now=lifetime.Elapsed.TotalSeconds;
+        if(flightLegs==null)
+        {
+            var camera=MySector.MainCamera??throw new Exception("Main camera missing.");
+            var spawn=camera.Position;
+            flightLegs=PlanFlight(spawn);flightLeg=0;flightLegAt=now;
+            MySession.Static.SetCameraController(MyCameraControllerEnum.Spectator,null,spawn);
+            if(MySession.Static.LocalCharacter!=null)MySession.Static.LocalCharacter.Render.Visible=false;
+            MySpectator.Static.SpectatorCameraMovement=MySpectatorCameraMovementEnum.None;
+            flightStartTicks=Stopwatch.GetTimestamp();
+            File.WriteAllText(Path.Combine(reports,"flight-plan.json"),JsonSerializer.Serialize(new{Spawn=spawn,Targets=flightEvidence,Legs=flightLegs.Select(l=>new{l.Name,l.Duration,l.Record})},sweepJson));
+        }
+        var leg=flightLegs[flightLeg];double t=now-flightLegAt;
+        if(t>=leg.Duration)
+        {
+            if(++flightLeg>=flightLegs.Count){FinishFlight();return;}
+            leg=flightLegs[flightLeg];flightLegAt=now;t=0;
+        }
+        flightPhase=leg.Name;flightRecording=leg.Record;
+        var (position,forward,up)=leg.At(t);
+        MySpectator.Static.Position=position;MySpectator.Static.SetTarget(position+forward,up);
+    }
+
+    void FinishFlight()
+    {
+        flightRecording=false;
+        FlightRow[] rows;lock(flightRows)rows=flightRows.ToArray();
+        var csv=new StringBuilder();
+        csv.Append("t_ms,phase,interval_ms");
+        foreach(var name in Enum.GetNames(typeof(Acc)).Take((int)Acc.Count))csv.Append(',').Append(name.ToLowerInvariant()).Append("_ms,").Append(name.ToLowerInvariant()).Append("_n");
+        csv.AppendLine(",mesh_updates,lod_changes,groups,resident_mb,gc0,gc1,gc2,gc_pause_ms,recipes");
+        double ms(long ticks)=>ticks*1000.0/Stopwatch.Frequency;
+        foreach(var r in rows)
+        {
+            csv.Append(r.T.ToString("F3",CultureInfo.InvariantCulture)).Append(',').Append(r.Phase).Append(',').Append(r.Interval.ToString("F3",CultureInfo.InvariantCulture));
+            for(int i=0;i<(int)Acc.Count;i++)csv.Append(',').Append(ms(r.Ticks[i]).ToString("F3",CultureInfo.InvariantCulture)).Append(',').Append(r.Calls[i]);
+            csv.Append(',').Append(r.MeshUpdates).Append(',').Append(r.LodChanges).Append(',').Append(r.Groups).Append(',').Append((r.ResidentBytes/1048576.0).ToString("F1",CultureInfo.InvariantCulture))
+               .Append(',').Append(r.Gc0).Append(',').Append(r.Gc1).Append(',').Append(r.Gc2).Append(',').Append(r.GcPauseMs.ToString("F3",CultureInfo.InvariantCulture)).Append(',').Append(r.Recipes).AppendLine();
+        }
+        File.WriteAllText(Path.Combine(reports,"flight-frames.csv"),csv.ToString());
+        var buckets=new List<object>();string[] labels={"0","1-9","10-99","100-999","1000-4999","5000+"};
+        for(int which=0;which<2;which++)for(int b=0;b<6;b++)buckets.Add(new{Call=which==0?"upload_voxel_mesh":"remove_world_mesh",IndexInUpdate=labels[b],Calls=bucketCalls[which,b],MeanUs=bucketCalls[which,b]==0?0:bucketTicks[which,b]*1e6/Stopwatch.Frequency/bucketCalls[which,b]});
+        File.WriteAllText(Path.Combine(reports,"flight-native.json"),JsonSerializer.Serialize(buckets,sweepJson));
+        if(expected=="Vulkan")File.WriteAllText(Path.Combine(reports,"vulkan-status.txt"),ClientPlugin.Diagnostics.VulkanDiagnostics.Report());
+        File.WriteAllText(Path.Combine(reports,"result.json"),JsonSerializer.Serialize(new{SpectatorFlight=true,Frames=rows.Length,Backend=expected,Scope="Scripted spectator flight; per-present intervals with voxel work drained at each present. Renderer defaults kept."},sweepJson));
+        finished=true;MySandboxGame.ExitThreadSafe();
+    }
+}

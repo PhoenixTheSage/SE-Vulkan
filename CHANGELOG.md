@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Fix Rich HUD windows (such as Anomaly's F2 terminal) and other screen-anchored HUD shaking while motion interpolation is on. The game places these billboards a few centimetres in front of its camera for each update, but Vulkan drew them from the interpolated camera. LDR/PostPP billboards within 2 m of the game camera now follow the drawn camera, as they do on DX11.
+- Reduce stutter when flying fast near planets and asteroids. Each removed voxel mesh scanned every world draw recipe (about 118 µs per removal with 10,000–15,000 recipes); recipes are now indexed by mesh (under 1 µs). In a scripted 1500 m/s flight 150 m above Pertam, the worst frame fell from 2.3 s to 0.84 s. Per-part mesh uploads still make this flight much slower than DX11.
+- The scene performance harness gains a spectator flight lane (`SE_VULKAN_SPECTATOR_FLIGHT=1`): a scripted pass by the nearest asteroid and low over the nearest planet, logging each presented frame with its voxel work, native upload/removal time and GC counts.
 
 ## 1.11.1 — 2026-12-12
 

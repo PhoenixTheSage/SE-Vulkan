@@ -22,6 +22,9 @@ public sealed partial class NativeBackend
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int RecipeStatsFn(IntPtr context,ref NativeRecipeStats stats);
     private RegisterRecipeFn registerRecipe;private QueueRecipesFn queueRecipes;private RecipeStatsFn recipeStatsGet;
     private readonly Dictionary<RecipeKey,WorldRecipe> worldRecipes=new();
+    // Recipe keys by mesh, so a world-mesh removal touches only its own recipes. Scanning every
+    // recipe per removal cost ~118 us at 10-15k recipes; a fast planet flight removes ~80k meshes.
+    private readonly Dictionary<ulong,List<RecipeKey>> worldRecipesByMesh=new();
     private NativeRecipeDraw[] recipeScratch=Array.Empty<NativeRecipeDraw>();
     public WorldRecipe EnsureWorldRecipe(ref WorldRecipe hint,uint pipeline,ulong mesh,ulong color,ulong normal,ulong extensions,ulong alpha,int bytes)
     {
@@ -33,17 +36,23 @@ public sealed partial class NativeBackend
         if(registerRecipe==null)registerRecipe=(RegisterRecipeFn)Marshal.GetDelegateForFunctionPointer(GetSymbol("sevk_register_world_recipe"),typeof(RegisterRecipeFn));
         var definition=new RecipeDefinition{Size=56,Pipeline=pipeline,Bytes=key.Bytes,Mesh=mesh,Color=color,Normal=normal,Extensions=extensions,Alpha=alpha};
         Check(registerRecipe(context,ref definition,out ulong handle),context);
-        hint=new WorldRecipe{Owner=this,Alive=true,Handle=handle,Key=key};worldRecipes[key]=hint;return hint;
+        bool known=worldRecipes.ContainsKey(key);hint=new WorldRecipe{Owner=this,Alive=true,Handle=handle,Key=key};worldRecipes[key]=hint;
+        if(!known){if(!worldRecipesByMesh.TryGetValue(mesh,out var keys))worldRecipesByMesh.Add(mesh,keys=new List<RecipeKey>(2));keys.Add(key);}
+        return hint;
         }
     }
     private WorldRecipe PacketRecipe(in WorldPacket packet){var recipe=packet.Recipe;return EnsureWorldRecipe(ref recipe,packet.Pipeline,packet.Mesh,packet.Color,packet.Normal,packet.Extensions,packet.Alpha,packet.Constants.Length);}
     // Advanced whenever handles may retire; native cell parts then recommit.
     public uint WorldRecipeRevision {get;private set;}
-    private void ResetWorldRecipes(){WorldRecipeRevision++;ResetNativeModels();foreach(var recipe in worldRecipes.Values)recipe.Alive=false;worldRecipes.Clear();}
+    private void ResetWorldRecipes(){WorldRecipeRevision++;ResetNativeModels();lock(worldRecipes){foreach(var recipe in worldRecipes.Values)recipe.Alive=false;worldRecipes.Clear();worldRecipesByMesh.Clear();}}
     private void DropWorldRecipes(uint kind,ulong id){
-        if(kind!=3 || worldRecipes.Count==0)return;nativeModelResourceRevision++;
-        var removed=new List<RecipeKey>();foreach(var pair in worldRecipes)if(pair.Key.Mesh==id){pair.Value.Alive=false;removed.Add(pair.Key);}
-        foreach(var key in removed)worldRecipes.Remove(key);if(removed.Count!=0)WorldRecipeRevision++;
+        if(kind!=3)return;
+        lock(worldRecipes){
+            if(worldRecipes.Count==0)return;nativeModelResourceRevision++;
+            if(!worldRecipesByMesh.TryGetValue(id,out var keys))return;worldRecipesByMesh.Remove(id);
+            foreach(var key in keys)if(worldRecipes.TryGetValue(key,out var recipe)){recipe.Alive=false;worldRecipes.Remove(key);}
+            if(keys.Count!=0)WorldRecipeRevision++;
+        }
     }
     public NativeRecipeStats GetRecipeStats(){if(recipeStatsGet==null)recipeStatsGet=(RecipeStatsFn)Marshal.GetDelegateForFunctionPointer(GetSymbol("sevk_get_recipe_stats"),typeof(RecipeStatsFn));var stats=new NativeRecipeStats{Size=40,AbiVersion=AbiVersion};Check(recipeStatsGet(context,ref stats),context);return stats;}
 }
