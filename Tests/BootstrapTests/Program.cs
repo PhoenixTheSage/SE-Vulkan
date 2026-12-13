@@ -130,6 +130,10 @@ internal static class Program
                 missingHook.Draft == RendererBackend.Dx11,
                 "missing renderer factory cannot offer a restart"
             );
+            Check(
+                !BackendRuntime.RestartRequired,
+                "no restart when the renderer factory did not run"
+            );
             BackendRuntime.SetActive(RendererBackend.Vulkan, "Test active session");
             long healthyGeneration = BackendRuntime.Configuration.RetryGeneration; BackendRuntime.RetryVulkan();
             Check(File.Exists(store.AttemptPath) && BackendRuntime.Configuration.RetryGeneration == healthyGeneration, "healthy active Vulkan retry cannot clear its crash sentinel");
@@ -297,6 +301,7 @@ internal static class Program
         BackendRuntime.LazyPreload = false;
         BackendRuntime.SetHook(true, "test", "");
         BackendRuntime.RequestBackend(RendererBackend.Vulkan);
+        Check(BackendRuntime.RestartRequired, "a pending Vulkan switch requires a restart");
         foreach (
             var reason in new[]
             {
@@ -308,6 +313,10 @@ internal static class Program
         )
         {
             BackendRuntime.SetActive(RendererBackend.Dx11, reason);
+            Check(
+                !BackendRuntime.RestartRequired,
+                "status does not request another restart after " + reason
+            );
             var selection = new DisplaySelectionTransaction(BackendRuntime.RequestedBackend);
             Check(
                 selection.Draft == RendererBackend.Dx11 && selection.VulkanBlockReason() == null,
@@ -329,8 +338,14 @@ internal static class Program
             "saving DX11 does not erase the startup failure"
         );
         BackendRuntime.RequestBackend(RendererBackend.Vulkan);
+        BackendRuntime.SetActive(RendererBackend.Vulkan, "Vulkan selected.");
         BackendRuntime.FallBackNextLaunch();
+        Check(
+            BackendRuntime.RestartRequired,
+            "choosing DX11 recovery while Vulkan is active requires a restart"
+        );
         BackendRuntime.SetActive(RendererBackend.Dx11, BackendRuntime.Configuration.LastFailure);
+        Check(!BackendRuntime.RestartRequired, "DX11 recovery waits for an explicit retry");
         var recovery = new DisplaySelectionTransaction(BackendRuntime.RequestedBackend);
         Check(
             recovery.Draft == RendererBackend.Dx11,
@@ -339,10 +354,15 @@ internal static class Program
         recovery.Draft = RendererBackend.Vulkan;
         Check(recovery.VulkanBlockReason() == null, "recovery allows a deliberate retry");
         BackendRuntime.RetryVulkan();
+        Check(BackendRuntime.RestartRequired, "acknowledging the retry requires a restart");
         Check(
             new DisplaySelectionTransaction(RendererBackend.Vulkan).Draft == RendererBackend.Vulkan,
             "acknowledged retry remains pending"
         );
+        BackendRuntime.RequestBackend(RendererBackend.Dx11);
+        Check(!BackendRuntime.RestartRequired, "switching back to DX11 cancels the pending retry");
+        BackendRuntime.SetActive(RendererBackend.Vulkan, "Vulkan selected.");
+        Check(BackendRuntime.RestartRequired, "a pending switch to DX11 requires a restart");
     }
 
     private static System.Reflection.Assembly DualRendererAssembly(string attributeFullName)

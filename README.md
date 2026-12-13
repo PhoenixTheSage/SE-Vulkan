@@ -25,7 +25,9 @@ Full visual parity and broad gameplay acceptance are still in progress. See [Ren
 2. In game, choose **Display → Renderer → Vulkan**, accept, and restart.
 3. Open the plugin config and use **Show Status** to see what is active.
 
-Settings are saved in `Storage/Vulkan.cfg`. After two renderer crashes in a row, the main menu offers to fall back to DX11. More in [Using SE-Vulkan](https://github.com/PhoenixTheSage/SE-Vulkan/wiki/Using-SE-Vulkan).
+Settings are saved in `Storage/Vulkan.cfg`. If Vulkan fails to start, Display opens on DX11. **OK** saves DX11 and **Cancel** keeps your previous choice. **Show Status** explains the fallback. If you changed your Pulsar profile, restart the game to load the new plugin list.
+
+After two consecutive unclean exits, the main menu offers a recovery choice. If the renderer was implicated, the game starts on DX11 and offers to retry Vulkan. More in [Using SE-Vulkan](https://github.com/PhoenixTheSage/SE-Vulkan/wiki/Using-SE-Vulkan).
 
 ## Building
 

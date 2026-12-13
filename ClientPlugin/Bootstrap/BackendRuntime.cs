@@ -29,7 +29,9 @@ public static class BackendRuntime
     private static readonly List<Action> frameListeners = new List<Action>();
     private static readonly List<Action<double[],float[]>> sceneListeners = new();
     public static RendererBackend RequestedBackend { get { lock (Sync) return configuration.RequestedBackend; } }
-    public static bool RestartRequired => RequestedBackend != ActiveBackend;
+    // A saved Vulkan preference can survive fallback. Only a pending switch needs a restart.
+    public static bool RestartRequired =>
+        DecisionMade && !FellBackToDx11 && ActiveBackend != (RecoveryRequired ? RendererBackend.Dx11 : RequestedBackend);
     public static bool RecoveryRequired { get { lock (Sync) return configuration.RecoveryRequired; } }
     public static bool RecoveryPromptPending { get { lock (Sync) return configuration.RecoveryPromptPending; } }
     public static BackendConfiguration Configuration { get { lock (Sync) return configuration.Copy(); } }
@@ -93,7 +95,7 @@ public static class BackendRuntime
             if (store == null || !configuration.RecoveryRequired || ActiveBackend == RendererBackend.Vulkan) return;
             var updated = configuration.Copy(); store.Retry(updated); configuration = updated;
             FellBackToDx11 = false;
-            SelectionSummary = "Retry acknowledged; restart required";
+            SelectionSummary = "Vulkan retry acknowledged.";
         }
     }
     // The recovery prompt's answers: dismiss it (keeping the current renderer plan) or fall back to DX11 at the next launch.
