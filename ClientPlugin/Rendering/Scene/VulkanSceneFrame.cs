@@ -38,6 +38,10 @@ public sealed partial class VulkanScene
     // Apply-side camera world (stock MyEnvironmentMatrices.InvViewD); SE 1.211 billboards parented to
     // MyBillboard.PARENT_ID_CAMERA resolve against it when collected.
     public MatrixD CameraWorld = MatrixD.Identity;
+    // The game's own camera from the last SetCameraViewMatrix (translation = its CameraPosition). Differs from
+    // CameraWorld while motion interpolation blends the drawn camera between updates; HUD billboards that the
+    // game placed from this camera are rebased onto the drawn one when collected.
+    public MatrixD GameCameraWorld = MatrixD.Identity;
     // Lights selected for a frame: Apply fills one (SubmitLights, PrepareExcludedActors, spot marks during the
     // update); Build reads the latched one and adds its own spot marks. Native light submission is Build's.
     sealed class LightFrame

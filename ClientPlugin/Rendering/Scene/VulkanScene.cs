@@ -556,6 +556,7 @@ namespace ClientPlugin.Rendering.Scene
                     var camera = (MyRenderMessageSetCameraViewMatrix)message;
                     Next.Frustum = new BoundingFrustumD(camera.ViewMatrix * camera.ProjectionMatrix);Next.LightFarFrustum=new BoundingFrustumD(camera.ViewMatrix*camera.ProjectionFarMatrix);
                     Environment.CameraPosition = camera.CameraPosition;
+                    GameCameraWorld = MatrixD.Invert(camera.ViewMatrix); GameCameraWorld.Translation = camera.CameraPosition;
                     Next.LodFov=camera.FOV;
                     Next.SizeFallbackProjection=camera.ProjectionMatrix;Next.SizeFov=camera.FOV;Next.SizeNear=camera.NearPlane;Next.SizeOffsetX=camera.ProjectionOffsetX;Next.SizeOffsetY=camera.ProjectionOffsetY;Next.HaveSizeProjection=true;
                     Next.GroupNear=camera.NearPlane;

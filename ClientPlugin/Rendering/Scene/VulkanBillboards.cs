@@ -87,6 +87,7 @@ namespace ClientPlugin.Rendering.Scene
                 foreach (MyBillboard billboard in shared.Billboards.Read.Billboards) into.Add(Copy(billboard));
                 shared.ApplyActionOnPersistentBillboards(billboard => into.Add(Copy(billboard)));
                 foreach (var entry in shared.Billboards.Read.Matrices) collectedMatrices[entry.Key] = entry.Value;
+                RebaseHud(into, scene.GameCameraWorld, collectedCameraWorld, scene.SideCamera);
             }
             DrainGenerated(into);
             if(TraceHud)foreach(var b in into)if(b.BlendType==MyBillboard.BlendTypeEnum.PostPP||b.BlendType==MyBillboard.BlendTypeEnum.LDR){
@@ -121,6 +122,35 @@ namespace ClientPlugin.Rendering.Scene
                 if (billboard.LocalType == MyBillboard.LocalTypeEnum.Line) billboard.Position1 = Vector3D.TransformNormal(billboard.Position1, parent);
                 else if (billboard.LocalType == MyBillboard.LocalTypeEnum.Custom)
                 { billboard.Position1 = Vector3D.Transform(billboard.Position1, parent); billboard.Position2 = Vector3D.Transform(billboard.Position2, parent); billboard.Position3 = Vector3D.Transform(billboard.Position3, parent); }
+            }
+        }
+        // Screen-anchored HUD (Rich HUD, Text HUD API, cockpit overlays) is submitted in world space a few
+        // centimetres in front of the game's camera for that update. Motion interpolation draws from a camera
+        // blended between the last two updates, and at 5 cm even a millimetre or a fraction of a degree of
+        // difference moves the HUD across the screen, snapping back at every update. Stock DX11 draws with the
+        // game's camera, so the HUD is screen-locked; keep it so here by carrying each near-camera LDR/PostPP
+        // billboard from the game camera's frame into the drawn camera's frame. World-anchored ones further
+        // away keep their world position.
+        internal const double HudRebaseRadius = 2;
+        internal long HudRebased { get; private set; }
+        private void RebaseHud(List<MyBillboard> frame, MatrixD game, MatrixD drawn, Vector3D drawnPosition)
+        {
+            Vector3D gamePosition = game.Translation;
+            game.Translation = Vector3D.Zero; drawn.Translation = Vector3D.Zero;
+            if (gamePosition == drawnPosition && game == drawn) return;
+            MatrixD rotation = MatrixD.Transpose(game) * drawn;
+            Vector3D Map(Vector3D p) => drawnPosition + Vector3D.TransformNormal(p - gamePosition, rotation);
+            foreach (MyBillboard billboard in frame)
+            {
+                if ((billboard.BlendType != MyBillboard.BlendTypeEnum.LDR && billboard.BlendType != MyBillboard.BlendTypeEnum.PostPP)
+                    || billboard.ParentID != uint.MaxValue || billboard.CustomViewProjection != -1
+                    || Vector3D.DistanceSquared(billboard.Position0, gamePosition) > HudRebaseRadius * HudRebaseRadius) continue;
+                billboard.Position0 = Map(billboard.Position0);
+                if (billboard.LocalType == MyBillboard.LocalTypeEnum.Line) billboard.Position1 = Vector3D.TransformNormal(billboard.Position1, rotation);
+                else if (billboard.LocalType == MyBillboard.LocalTypeEnum.Custom)
+                { billboard.Position1 = Map(billboard.Position1); billboard.Position2 = Map(billboard.Position2); billboard.Position3 = Map(billboard.Position3); }
+                if (billboard is MyTriangleBillboard triangle) triangle.Normal0 = Vector3.TransformNormal(triangle.Normal0, (Matrix)rotation);
+                HudRebased++;
             }
         }
         private void DrainGenerated(List<MyBillboard> into) { lock (generated) { into.AddRange(generated); generated.Clear(); } }

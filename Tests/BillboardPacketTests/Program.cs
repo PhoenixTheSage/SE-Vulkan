@@ -77,5 +77,36 @@ class Program
         ClientPlugin.Rendering.Content.VulkanTextureCache.Resident=true;
         Check(renderer.AheadFrames==1&&renderer.AheadFallbacks==1,"fork counters record one kept and one re-emitted frame");
         Check(renderer.VerifyMatches==1&&renderer.VerifyMismatches==0,"verify mode re-emits the kept frame on this thread and finds it identical");VulkanBillboards.Verify=false;
+        HudFollowsInterpolatedCamera(scene,backend,renderer,shared,material.Id);
+    }
+    // Motion interpolation draws from a camera blended between updates, while Rich HUD places its quads 5 cm in
+    // front of the game's camera. The HUD must stay screen-locked to the drawn camera; world-anchored billboards
+    // and nearby world-blend billboards keep their world position.
+    static void HudFollowsInterpolatedCamera(VulkanScene scene,NativeBackend backend,VulkanBillboards renderer,MySharedData shared,MyStringId material)
+    {
+        shared.ClearPersistentBillboards(); shared.Billboards.Read.Billboards.Clear(); backend.BillboardPackets.Clear();
+        MatrixD game=MatrixD.CreateFromYawPitchRoll(.3,.1,0); game.Translation=new(100,200,300);
+        MatrixD drawn=MatrixD.CreateFromYawPitchRoll(.3+MathHelper.ToRadians(1),.1,0); Vector3D drawnPosition=new(100.004,199.998,300.003); drawn.Translation=drawnPosition;
+        scene.GameCameraWorld=game; scene.CameraWorld=drawn; scene.Environment.CameraPosition=drawnPosition;
+        Vector3D[] local={new(-.02,.01,-.05),new(.02,.01,-.05),new(-.02,-.01,-.05)};
+        MyTriangleBillboard Triangle(MyBillboard.BlendTypeEnum blend,double scale)=>new MyTriangleBillboard{Material=material,BlendType=blend,CustomViewProjection=-1,Color=Vector4.One,ColorIntensity=1,
+            Position0=Vector3D.Transform(local[0]*scale,game),Position1=Vector3D.Transform(local[1]*scale,game),Position2=Vector3D.Transform(local[2]*scale,game),Normal0=(Vector3)game.Backward};
+        var hud=Triangle(MyBillboard.BlendTypeEnum.PostPP,1); var far=Triangle(MyBillboard.BlendTypeEnum.PostPP,1000); var world=Triangle(MyBillboard.BlendTypeEnum.Standard,1);
+        Vector3D farCorner=far.Position0, worldCorner=world.Position0;
+        shared.Billboards.Read.Billboards.Add(hud); shared.Billboards.Read.Billboards.Add(far); shared.Billboards.Read.Billboards.Add(world);
+        renderer.Draw(shared);
+        Check(backend.BillboardPackets.Count==3,"blended-camera frame emits HUD, far PostPP and world billboards");
+        MatrixD drawnRotation=drawn; drawnRotation.Translation=Vector3D.Zero; MatrixD toView=MatrixD.Transpose(drawnRotation);
+        NativeBillboardDraw Packet(uint bucket,int nth){foreach(var p in backend.BillboardPackets)if(p.Bucket==bucket&&nth--==0)return p;throw new Exception("missing bucket "+bucket);}
+        Vector3D Corner(NativeBillboardDraw p,int i)=>new(p.Vertices[i*5],p.Vertices[i*5+1],p.Vertices[i*5+2]);
+        var hudPacket=Packet(4,0); double error=0;
+        for(int i=0;i<3;i++) error=Math.Max(error,(Vector3D.TransformNormal(Corner(hudPacket,i),toView)-local[i]).Length());
+        Check(error<1e-6,"HUD triangle keeps its game-camera screen position under the drawn camera (error "+error.ToString("E2")+" m)");
+        Vector3 normal=new(BitConverter.ToSingle(hudPacket.Data,32),BitConverter.ToSingle(hudPacket.Data,36),BitConverter.ToSingle(hudPacket.Data,40));
+        Check((normal-(Vector3)drawn.Backward).Length()<1e-5f,"HUD triangle normal follows the drawn camera");
+        Check((Corner(Packet(4,1),0)-(farCorner-drawnPosition)).Length()<1e-3,"PostPP billboard beyond the rebase radius keeps its world position");
+        Check((Corner(Packet(1,0),0)-(worldCorner-drawnPosition)).Length()<1e-6,"near Standard-blend billboard keeps its world position");
+        scene.GameCameraWorld=scene.CameraWorld=MatrixD.CreateTranslation(100,200,300); scene.Environment.CameraPosition=new(100,200,300);
+        shared.Billboards.Read.Billboards.Clear(); backend.BillboardPackets.Clear();
     }
 }

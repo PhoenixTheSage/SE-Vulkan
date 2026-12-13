@@ -1,5 +1,9 @@
 # SE-Vulkan changelog
 
+## Unreleased
+
+- Fix Rich HUD windows (such as Anomaly's F2 terminal) and other screen-anchored HUD shaking while motion interpolation is on. The game places these billboards a few centimetres in front of its camera for each update, but Vulkan drew them from the interpolated camera. LDR/PostPP billboards within 2 m of the game camera now follow the drawn camera, as they do on DX11.
+
 ## 1.11.1 — 2026-12-12
 
 Fixes from [PR 1](https://github.com/PhoenixTheSage/SE-Vulkan/pull/1) by viktor-ferenczi.
