@@ -7,18 +7,44 @@ public sealed class DisplaySelectionTransaction
     public bool OkInProgress { get; private set; }
     public bool AwaitingResolutionConfirmation { get; private set; }
     public bool ResolutionAccepted { get; private set; }
-    public DisplaySelectionTransaction(RendererBackend initial) => Draft = initial;
+    private readonly string unavailableReason;
 
-    public string VulkanBlockReason()
+    public DisplaySelectionTransaction(RendererBackend initial)
     {
-        if (
-            Draft != RendererBackend.Vulkan
-            || BackendRuntime.ActiveBackend == RendererBackend.Vulkan
-        )
+        unavailableReason = CheckVulkan();
+        // An unrelated display change must never trigger a retry after fallback.
+        Draft =
+            unavailableReason != null || BackendRuntime.RecoveryRequired
+                ? RendererBackend.Dx11
+                : initial;
+    }
+
+    private static string CheckVulkan()
+    {
+        if (BackendRuntime.ActiveBackend == RendererBackend.Vulkan)
             return null;
 
-        return PulsarCompatibility.Check(out string reason) ? null : reason;
+        if (!BackendRuntime.DecisionMade)
+            return "The early renderer hook did not run.";
+
+        // Recovery allows an explicit retry. Other startup failures last for this session.
+        if (BackendRuntime.FellBackToDx11 && !BackendRuntime.RecoveryRequired)
+            return BackendRuntime.SelectionSummary;
+
+        // A cached factory can confirm the lazy preload hook on the first Vulkan launch.
+        if (
+            !BackendRuntime.HookReady
+            && !(
+                BackendRuntime.LazyPreload
+                && BackendRuntime.HookFingerprint == BackendRuntime.NotInspected
+            )
+        )
+            return "The early renderer hook is unavailable.";
+
+        return PulsarCompatibility.Inspect(out string reason) ? null : reason;
     }
+
+    public string VulkanBlockReason() => Draft == RendererBackend.Vulkan ? unavailableReason : null;
 
     public void BeginOk() { OkInProgress = true; ResolutionAccepted = false; }
     public void BeginResolutionConfirmation() => AwaitingResolutionConfirmation = true;

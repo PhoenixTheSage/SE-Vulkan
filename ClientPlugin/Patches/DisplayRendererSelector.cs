@@ -60,7 +60,7 @@ internal static class DisplayRendererSelector
     {
         if (state.Transaction.VulkanBlockReason() != null)
         {
-            state.Notice.Text = "Vulkan unavailable in this Pulsar profile";
+            state.Notice.Text = "Vulkan unavailable this session";
             return;
         }
 
@@ -85,16 +85,19 @@ internal static class DisplayRendererSelector
         if (state.Transaction.VulkanBlockReason() is string reason)
         {
             state.Transaction.Cancel();
+            var message = new StringBuilder(reason)
+                .AppendLine()
+                .AppendLine()
+                .Append("DX11 remains active.");
+            if (reason.StartsWith(PulsarCompatibility.ConflictPrefix, StringComparison.Ordinal))
+                message.Append(
+                    " Restart the game after changing your Pulsar profile to load the new plugin list."
+                );
             MyGuiSandbox.AddScreen(
                 MyGuiSandbox.CreateMessageBox(
                     MyMessageBoxStyleEnum.Error,
                     MyMessageBoxButtonsType.OK,
-                    messageText: new StringBuilder(reason)
-                        .AppendLine()
-                        .AppendLine()
-                        .Append(
-                            "DX11 remains active. Choose a compatible Pulsar profile before switching to Vulkan."
-                        ),
+                    messageText: message,
                     messageCaption: new StringBuilder("Vulkan unavailable")
                 )
             );

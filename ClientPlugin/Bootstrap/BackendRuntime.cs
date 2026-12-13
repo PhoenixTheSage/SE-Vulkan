@@ -21,6 +21,9 @@ public static class BackendRuntime
     public static string PlatformSummary { get; internal set; } = "Not inspected";
     public static string SelectionSummary { get; private set; } = "DX11 default; early factory has not run";
     public static RendererBackend ActiveBackend { get; private set; } = RendererBackend.Dx11;
+
+    // The preference can change in Display before the next launch.
+    internal static bool FellBackToDx11 { get; private set; }
     public static bool DecisionMade { get; private set; }
     private static readonly List<Action<int>> guestListeners = new List<Action<int>>();
     private static readonly List<Action> frameListeners = new List<Action>();
@@ -89,6 +92,7 @@ public static class BackendRuntime
         {
             if (store == null || !configuration.RecoveryRequired || ActiveBackend == RendererBackend.Vulkan) return;
             var updated = configuration.Copy(); store.Retry(updated); configuration = updated;
+            FellBackToDx11 = false;
             SelectionSummary = "Retry acknowledged; restart required";
         }
     }
@@ -201,7 +205,8 @@ public static class BackendRuntime
         lock (Sync)
         {
             ActiveBackend = backend; SelectionSummary = reason; DecisionMade = true;
-            if (backend == RendererBackend.Dx11 && RequestedBackend == RendererBackend.Vulkan) RecordFailure(reason);
+            FellBackToDx11 = backend == RendererBackend.Dx11 && RequestedBackend == RendererBackend.Vulkan;
+            if (FellBackToDx11) RecordFailure(reason);
             copy = guestListeners.ToArray();
         }
         foreach (var listener in copy)

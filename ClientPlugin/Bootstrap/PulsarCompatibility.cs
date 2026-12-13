@@ -25,13 +25,23 @@ public static class PulsarCompatibility
         }
         catch (Exception error) { BackendRuntime.RecordFailure("Pulsar -lazyPreload flag unreadable: " + error.Message); return false; }
     }
+
+    internal const string ConflictPrefix = "Incompatible DX11 graphics plugins: ";
+
     public static bool Check(out string reason)
+    {
+        bool compatible = Inspect(out reason);
+        BackendRuntime.CompatibilitySummary = reason;
+        return compatible;
+    }
+
+    internal static bool Inspect(out string reason)
     {
         try
         {
             var loaderType = FindType("Pulsar.Shared.Loader");
             var instance = loaderType?.GetField("Instance", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
-            var entries = loaderType?.GetField("Plugins", BindingFlags.Public | BindingFlags.Instance)?.GetValue(instance) as IEnumerable;
+            var entries = instance == null ? null : loaderType?.GetField("Plugins", BindingFlags.Public | BindingFlags.Instance)?.GetValue(instance) as IEnumerable;
             if (instance == null || entries == null) { reason = "Pulsar enabled-plugin inventory unavailable; Vulkan startup disabled."; return false; }
             var conflicts = new List<string>();
             var dual = new List<string>();
@@ -60,11 +70,14 @@ public static class PulsarCompatibility
                 ? dual.Count == 0
                     ? "Enabled plugin inventory checked: no DX11 consumers."
                     : "Enabled plugin inventory checked: DualRenderer opt-in accepted for " + string.Join(", ", dual) + "."
-                : "Incompatible DX11 graphics plugins: " + string.Join(", ", conflicts);
-            BackendRuntime.CompatibilitySummary = reason;
+                : ConflictPrefix + string.Join(", ", conflicts);
             return conflicts.Count == 0;
         }
-        catch (Exception error) { reason = "Enabled plugin inventory failed: " + error.Message; BackendRuntime.CompatibilitySummary = reason; return false; }
+        catch (Exception error)
+        {
+            reason = "Enabled plugin inventory failed: " + error.Message;
+            return false;
+        }
     }
     public static Type FindType(string fullName)
     {

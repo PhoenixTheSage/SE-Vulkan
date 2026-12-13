@@ -125,6 +125,11 @@ internal static class Program
             Check(!BackendRuntime.RecoveryRequired && BackendRuntime.Configuration.LastFailure == "simulated render-thread failure" && store.ReadAttempt().Fault == SessionFault.Renderer, "render-thread failure blames the renderer in the journal and survives a delayed preference save");
             store.MarkStartupSuccessful(); BackendRuntime.BeginVulkanAttempt(); BackendRuntime.MarkStartupSuccessful();
             Check(File.Exists(store.AttemptPath) && store.ReadAttempt().Verified, "healthy startup retains a verified active-session crash sentinel");
+            var missingHook = new DisplaySelectionTransaction(RendererBackend.Vulkan);
+            Check(
+                missingHook.Draft == RendererBackend.Dx11,
+                "missing renderer factory cannot offer a restart"
+            );
             BackendRuntime.SetActive(RendererBackend.Vulkan, "Test active session");
             long healthyGeneration = BackendRuntime.Configuration.RetryGeneration; BackendRuntime.RetryVulkan();
             Check(File.Exists(store.AttemptPath) && BackendRuntime.Configuration.RetryGeneration == healthyGeneration, "healthy active Vulkan retry cannot clear its crash sentinel");
@@ -138,6 +143,7 @@ internal static class Program
             Check(store.ReadAttempt().Fault == SessionFault.Game, "a crash without frames from this plugin is the game's");
             try { throw new InvalidOperationException("thrown here"); } catch (Exception error) { Check(BackendRuntime.IsRendererFault(error), "a crash with frames from this plugin is the renderer's"); }
             BackendRuntime.EndSession(); Check(!File.Exists(store.AttemptPath), "orderly shutdown after a game-attributed fault clears the sentinel");
+            BackendRuntime.SetHook(true, "test", "");
             BackendRuntime.SetActive(RendererBackend.Dx11, "Test DX11 recovery");
             var draft = new DisplaySelectionTransaction(RendererBackend.Dx11) { Draft = RendererBackend.Vulkan };
             Check(!draft.AcceptClose(false), "unaccepted draft does not commit");
@@ -148,7 +154,10 @@ internal static class Program
             draft.BeginOk(); draft.BeginResolutionConfirmation(); draft.EndOk(); draft.ConfirmResolution(true);
             Check(draft.AcceptClose(true), "accepted resolution commits on immediate close");
             draft.Cancel(); Check(!draft.AcceptClose(true) && !draft.AcceptClose(false), "Cancel or Escape never commits");
+            BackendRuntime.RequestBackend(RendererBackend.Dx11);
+            BackendRuntime.SetActive(RendererBackend.Dx11, "DX11 selected.");
             TestDualRendererHandshake();
+            TestDisplayFallback();
             var exclusive = DisplayPlacement.For(2, 1920, 1080, 100, 50, 2560, 1440);
             var borderless = DisplayPlacement.For(1, 1920, 1080, 0, 0, 2560, 1440);
             var windowed = DisplayPlacement.For(0, 1600, 900, 0, 0, 2560, 1440);
@@ -244,11 +253,98 @@ internal static class Program
                 "Display reports the startup conflict before saving Vulkan or offering a restart"
             );
             inventory.Remove(inventory.Keys.Single(key => key.Id == "test-dx11"));
-            Check(selection.VulkanBlockReason() == null, "a compatible profile still allows the Vulkan restart");
+            Check(
+                selection.VulkanBlockReason() == mixed,
+                "a dialog keeps its original inventory result"
+            );
+            selection = new DisplaySelectionTransaction(RendererBackend.Vulkan);
+            Check(selection.Draft == RendererBackend.Vulkan && selection.VulkanBlockReason() == null, "a compatible profile still allows the Vulkan restart");
+            Check(BackendRuntime.CompatibilitySummary == mixed, "Display preserves startup diagnostics");
             Check(PulsarCompatibility.Check(out string accepted) && accepted.Contains("DualRenderer opt-in accepted for Dual renderer [dual]"), "a Render11 reference with the DualRenderer opt-in does not fall back to DX11");
         }
         finally { inventory.Clear(); }
     }
+
+    private static void TestDisplayFallback()
+    {
+        var loader = Pulsar.Shared.Loader.Instance;
+        try
+        {
+            Pulsar.Shared.Loader.Instance = null;
+            var unavailable = new DisplaySelectionTransaction(RendererBackend.Dx11)
+            {
+                Draft = RendererBackend.Vulkan,
+            };
+            Check(
+                unavailable.VulkanBlockReason().Contains("inventory unavailable"),
+                "unreadable inventory reports the lookup failure"
+            );
+        }
+        finally
+        {
+            Pulsar.Shared.Loader.Instance = loader;
+        }
+        BackendRuntime.SetHook(false, BackendRuntime.NotInspected, "");
+        Check(
+            new DisplaySelectionTransaction(RendererBackend.Vulkan).Draft == RendererBackend.Dx11,
+            "unavailable hook blocks Vulkan"
+        );
+        BackendRuntime.LazyPreload = true;
+        Check(
+            new DisplaySelectionTransaction(RendererBackend.Vulkan).Draft == RendererBackend.Vulkan,
+            "cached lazy preload can still switch to Vulkan"
+        );
+        BackendRuntime.LazyPreload = false;
+        BackendRuntime.SetHook(true, "test", "");
+        BackendRuntime.RequestBackend(RendererBackend.Vulkan);
+        foreach (
+            var reason in new[]
+            {
+                "Early renderer hook is unavailable.",
+                "Unsupported platform.",
+                "Vulkan native failure",
+                "Incompatible DX11 graphics plugins: Test",
+            }
+        )
+        {
+            BackendRuntime.SetActive(RendererBackend.Dx11, reason);
+            var selection = new DisplaySelectionTransaction(BackendRuntime.RequestedBackend);
+            Check(
+                selection.Draft == RendererBackend.Dx11 && selection.VulkanBlockReason() == null,
+                "ordinary OK selects DX11 after " + reason
+            );
+            selection.Draft = RendererBackend.Vulkan;
+            Check(
+                selection.VulkanBlockReason() == reason,
+                "explicit Vulkan selection explains " + reason
+            );
+        }
+        BackendRuntime.RequestBackend(RendererBackend.Dx11);
+        var reopened = new DisplaySelectionTransaction(BackendRuntime.RequestedBackend)
+        {
+            Draft = RendererBackend.Vulkan,
+        };
+        Check(
+            reopened.VulkanBlockReason() == "Incompatible DX11 graphics plugins: Test",
+            "saving DX11 does not erase the startup failure"
+        );
+        BackendRuntime.RequestBackend(RendererBackend.Vulkan);
+        BackendRuntime.FallBackNextLaunch();
+        BackendRuntime.SetActive(RendererBackend.Dx11, BackendRuntime.Configuration.LastFailure);
+        var recovery = new DisplaySelectionTransaction(BackendRuntime.RequestedBackend);
+        Check(
+            recovery.Draft == RendererBackend.Dx11,
+            "recovery does not retry on unrelated display changes"
+        );
+        recovery.Draft = RendererBackend.Vulkan;
+        Check(recovery.VulkanBlockReason() == null, "recovery allows a deliberate retry");
+        BackendRuntime.RetryVulkan();
+        Check(
+            new DisplaySelectionTransaction(RendererBackend.Vulkan).Draft == RendererBackend.Vulkan,
+            "acknowledged retry remains pending"
+        );
+    }
+
     private static System.Reflection.Assembly DualRendererAssembly(string attributeFullName)
     {
         using (var assembly = AssemblyDefinition.CreateAssembly(new AssemblyNameDefinition("SE-Vulkan-test-dual-" + Guid.NewGuid().ToString("N"), new Version(1, 0)), "Dual", ModuleKind.Dll))

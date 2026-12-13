@@ -25,11 +25,7 @@ public class Plugin : IPlugin
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     public void Init(object gameInstance)
     {
-        if (
-            BackendRuntime.DecisionMade
-            && BackendRuntime.ActiveBackend == RendererBackend.Dx11
-            && BackendRuntime.RequestedBackend == RendererBackend.Vulkan
-        )
+        if (BackendRuntime.FellBackToDx11)
             VRage.Utils.MyLog.Default?.WriteLine(
                 "[Vulkan] Using DX11 instead of Vulkan. " + BackendRuntime.SelectionSummary
             );
