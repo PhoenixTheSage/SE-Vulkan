@@ -1,5 +1,14 @@
 # SE-Vulkan changelog
 
+## 1.11.1 — 2026-12-12
+
+Fixes from [PR 1](https://github.com/PhoenixTheSage/SE-Vulkan/pull/1) by viktor-ferenczi.
+
+- Stop offering the same restart every time after Vulkan falls back to DX11. Display now opens on DX11; **OK** saves DX11 without a prompt and **Cancel** keeps the saved choice. The status screen and log report a restart only for a pending switch, including an acknowledged recovery retry.
+- Selecting Vulkan in Display when it cannot start this session shows the reason instead of saving it. A plugin conflict names the DX11-only plugins and asks for a restart after changing the Pulsar profile. Crash recovery still allows an explicit retry.
+- With Vulkan active and DX11 recovery scheduled, confirming a resolution change keeps both the Vulkan preference and the scheduled recovery.
+- Log the fallback reason at plugin start.
+
 ## 1.11.0 — 2026-12-12
 
 Fixes from the PluginHub review of PR 489.
