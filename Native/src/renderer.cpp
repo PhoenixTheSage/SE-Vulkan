@@ -2966,7 +2966,10 @@ template<class Snapshot,class Fn> int32_t call_snapshot(void* context,Snapshot&&
     // Two build stages: stage A starts before the previous frame launches, so its feedback reads (occlusion, shadow
     // feedback, flares, resolution, probes) come from the latest launch snapshot, as they did on one build thread
     // while a recording was in flight, instead of waiting out stage B's open frame and collecting.
-    if(renderer->build_stages&&renderer->snapshot_published.load(std::memory_order_acquire)){std::lock_guard read(renderer->snapshot_mutex);std::optional<int32_t> result=snapshot(*renderer);if(result)return *result;}
+    // Snapshot functions may queue deferred calls (resolution under an upscaler), so both paths hold deferred_mutex
+    // (taken before snapshot_mutex, as everywhere): without it a push raced flush_deferred's swap and replayed an
+    // empty std::function ("bad function call" in EndUploads).
+    if(renderer->build_stages&&renderer->snapshot_published.load(std::memory_order_acquire)){std::lock_guard queue(renderer->deferred_mutex);std::lock_guard read(renderer->snapshot_mutex);std::optional<int32_t> result=snapshot(*renderer);if(result)return *result;}
     if(!renderer->wait_open_frame())return -1;
     {std::lock_guard queue(renderer->deferred_mutex);if(renderer->record_in_flight){std::lock_guard read(renderer->snapshot_mutex);std::optional<int32_t> result=snapshot(*renderer);if(result)return *result;}}
     return call(context,fn);
