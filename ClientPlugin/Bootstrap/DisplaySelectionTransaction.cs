@@ -12,11 +12,10 @@ public sealed class DisplaySelectionTransaction
     public DisplaySelectionTransaction(RendererBackend initial)
     {
         unavailableReason = CheckVulkan();
-        // An unrelated display change must never trigger a retry after fallback.
-        Draft =
-            unavailableReason != null || BackendRuntime.RecoveryRequired
-                ? RendererBackend.Dx11
-                : initial;
+        // A scheduled fallback leaves Vulkan active until the next launch.
+        bool recoveringOnDx11 =
+            BackendRuntime.ActiveBackend == RendererBackend.Dx11 && BackendRuntime.RecoveryRequired;
+        Draft = unavailableReason != null || recoveringOnDx11 ? RendererBackend.Dx11 : initial;
     }
 
     private static string CheckVulkan()

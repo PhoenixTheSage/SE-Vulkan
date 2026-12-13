@@ -344,6 +344,22 @@ internal static class Program
             BackendRuntime.RestartRequired,
             "choosing DX11 recovery while Vulkan is active requires a restart"
         );
+        var pendingRecovery = new DisplaySelectionTransaction(BackendRuntime.RequestedBackend);
+        pendingRecovery.BeginOk();
+        pendingRecovery.BeginResolutionConfirmation();
+        pendingRecovery.EndOk();
+        pendingRecovery.ConfirmResolution(true);
+        Check(
+            pendingRecovery.AcceptClose(true)
+                && pendingRecovery.Draft == BackendRuntime.ActiveBackend,
+            "confirming a resolution change during Vulkan does not prompt again for scheduled DX11 recovery"
+        );
+        BackendRuntime.RequestBackend(pendingRecovery.Draft);
+        Check(
+            BackendRuntime.RequestedBackend == RendererBackend.Vulkan
+                && BackendRuntime.RecoveryRequired,
+            "the saved Vulkan preference and next-launch DX11 recovery both survive Display OK"
+        );
         BackendRuntime.SetActive(RendererBackend.Dx11, BackendRuntime.Configuration.LastFailure);
         Check(!BackendRuntime.RestartRequired, "DX11 recovery waits for an explicit retry");
         var recovery = new DisplaySelectionTransaction(BackendRuntime.RequestedBackend);
