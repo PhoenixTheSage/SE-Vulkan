@@ -58,6 +58,12 @@ internal static class DisplayRendererSelector
     }
     private static void UpdateNotice(ScreenState state)
     {
+        if (state.Transaction.VulkanBlockReason() != null)
+        {
+            state.Notice.Text = "Vulkan unavailable in this Pulsar profile";
+            return;
+        }
+
         state.Notice.Text = state.Transaction.Draft != BackendRuntime.ActiveBackend
             ? "Restart required"
             : "Active renderer: " + (BackendRuntime.ActiveBackend == RendererBackend.Dx11 ? "DX11" : "Vulkan");
@@ -76,6 +82,25 @@ internal static class DisplayRendererSelector
         var state = State(screen);
         if (!state.Transaction.AcceptClose(immediate)) return;
         var draft = state.Transaction.Draft;
+        if (state.Transaction.VulkanBlockReason() is string reason)
+        {
+            state.Transaction.Cancel();
+            MyGuiSandbox.AddScreen(
+                MyGuiSandbox.CreateMessageBox(
+                    MyMessageBoxStyleEnum.Error,
+                    MyMessageBoxButtonsType.OK,
+                    messageText: new StringBuilder(reason)
+                        .AppendLine()
+                        .AppendLine()
+                        .Append(
+                            "DX11 remains active. Choose a compatible Pulsar profile before switching to Vulkan."
+                        ),
+                    messageCaption: new StringBuilder("Vulkan unavailable")
+                )
+            );
+            return;
+        }
+
         try { ConfigStorage.CommitRenderer(draft); }
         catch (Exception error)
         {

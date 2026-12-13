@@ -233,7 +233,18 @@ internal static class Program
             inventory.Add(new Pulsar.Shared.CompatibilityTestMetadata { Id = "dual", FriendlyName = "Dual renderer" }, optIn);
             inventory.Add(new Pulsar.Shared.CompatibilityTestMetadata { Id = "test-dx11", FriendlyName = "Test DX11 plugin" }, Render11Assembly("SE-Vulkan-test-DX11-only"));
             Check(!PulsarCompatibility.Check(out string mixed) && mixed.Contains("Test DX11 plugin") && !mixed.Contains("Dual renderer"), "a dual-renderer plugin does not hide a genuine DX11 consumer");
+            var selection = new DisplaySelectionTransaction(RendererBackend.Dx11);
+            Check(
+                selection.VulkanBlockReason() == null,
+                "DX11 remains selectable with DX11 plugins"
+            );
+            selection.Draft = RendererBackend.Vulkan;
+            Check(
+                selection.VulkanBlockReason() == mixed,
+                "Display reports the startup conflict before saving Vulkan or offering a restart"
+            );
             inventory.Remove(inventory.Keys.Single(key => key.Id == "test-dx11"));
+            Check(selection.VulkanBlockReason() == null, "a compatible profile still allows the Vulkan restart");
             Check(PulsarCompatibility.Check(out string accepted) && accepted.Contains("DualRenderer opt-in accepted for Dual renderer [dual]"), "a Render11 reference with the DualRenderer opt-in does not fall back to DX11");
         }
         finally { inventory.Clear(); }

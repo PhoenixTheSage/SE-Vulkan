@@ -8,6 +8,18 @@ public sealed class DisplaySelectionTransaction
     public bool AwaitingResolutionConfirmation { get; private set; }
     public bool ResolutionAccepted { get; private set; }
     public DisplaySelectionTransaction(RendererBackend initial) => Draft = initial;
+
+    public string VulkanBlockReason()
+    {
+        if (
+            Draft != RendererBackend.Vulkan
+            || BackendRuntime.ActiveBackend == RendererBackend.Vulkan
+        )
+            return null;
+
+        return PulsarCompatibility.Check(out string reason) ? null : reason;
+    }
+
     public void BeginOk() { OkInProgress = true; ResolutionAccepted = false; }
     public void BeginResolutionConfirmation() => AwaitingResolutionConfirmation = true;
     public void ConfirmResolution(bool accepted)
