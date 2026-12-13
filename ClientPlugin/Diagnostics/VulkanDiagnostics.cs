@@ -122,7 +122,7 @@ public static class VulkanDiagnostics
             Heading("BACKEND & STARTUP");
             Row("Active: " + BackendRuntime.ActiveBackend + "   |   Requested: " + BackendRuntime.RequestedBackend);
             Row("Restart required: " + Yes(BackendRuntime.RestartRequired) + "   |   Recovery: " + Yes(BackendRuntime.RecoveryRequired));
-            Row(BackendRuntime.SelectionSummary, state: BackendRuntime.RequestedBackend == RendererBackend.Vulkan && BackendRuntime.ActiveBackend != RendererBackend.Vulkan ? SubsystemState.Unavailable : (SubsystemState?)null);
+            Row(BackendRuntime.SelectionSummary, state: BackendRuntime.FellBackToDx11 || !BackendRuntime.DecisionMade ? SubsystemState.Unavailable : (SubsystemState?)null);
             Row("Early hook: " + Yes(BackendRuntime.HookReady) + "   |   Pulsar -lazyPreload: " + Yes(BackendRuntime.LazyPreload));
             Row("Runtime: " + Environment.Version + " / " + (IntPtr.Size * 8) + " bit   |   ABI: " + NativeBackend.AbiVersion);
             Row("Platform: " + BackendRuntime.PlatformSummary);

@@ -58,6 +58,12 @@ internal static class DisplayRendererSelector
     }
     private static void UpdateNotice(ScreenState state)
     {
+        if (state.Transaction.VulkanBlockReason() != null)
+        {
+            state.Notice.Text = "Vulkan unavailable this session";
+            return;
+        }
+
         state.Notice.Text = state.Transaction.Draft != BackendRuntime.ActiveBackend
             ? "Restart required"
             : "Active renderer: " + (BackendRuntime.ActiveBackend == RendererBackend.Dx11 ? "DX11" : "Vulkan");
@@ -76,6 +82,28 @@ internal static class DisplayRendererSelector
         var state = State(screen);
         if (!state.Transaction.AcceptClose(immediate)) return;
         var draft = state.Transaction.Draft;
+        if (state.Transaction.VulkanBlockReason() is string reason)
+        {
+            state.Transaction.Cancel();
+            var message = new StringBuilder(reason)
+                .AppendLine()
+                .AppendLine()
+                .Append("DX11 remains active.");
+            if (reason.StartsWith(PulsarCompatibility.ConflictPrefix, StringComparison.Ordinal))
+                message.Append(
+                    " Restart the game after changing your Pulsar profile to load the new plugin list."
+                );
+            MyGuiSandbox.AddScreen(
+                MyGuiSandbox.CreateMessageBox(
+                    MyMessageBoxStyleEnum.Error,
+                    MyMessageBoxButtonsType.OK,
+                    messageText: message,
+                    messageCaption: new StringBuilder("Vulkan unavailable")
+                )
+            );
+            return;
+        }
+
         try { ConfigStorage.CommitRenderer(draft); }
         catch (Exception error)
         {
