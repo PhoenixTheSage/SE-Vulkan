@@ -7,6 +7,8 @@ namespace ClientPlugin.Rendering.Interop;
 [StructLayout(LayoutKind.Sequential,Pack=4)] public struct NativeVoxelLayout {public uint Size,Bytes,Lod,Offset,Scale,Radius,Start,Center,Row0,Row1,Row2,Color,Emissive,Alpha,Reserved0,Reserved1;}
 [StructLayout(LayoutKind.Sequential,Pack=8)] public struct NativeVoxelCommit {public ulong Handle;public uint PartOffset,PartCount;}
 [StructLayout(LayoutKind.Sequential,Pack=8)] public struct NativeVoxelPart {public ulong Recipe;public uint Layout,Reserved;}
+// A part named by its recipe definition: native keeps or registers the recipe when the cell commits.
+[StructLayout(LayoutKind.Sequential,Pack=8)] public struct NativeVoxelDefinedPart {public uint Layout,Pipeline,ObjectBytes,Reserved;public ulong Mesh,Color,Normal,Extensions,Alpha;}
 [StructLayout(LayoutKind.Sequential,Pack=8)] public unsafe struct NativeVoxelRecord
 {
     public ulong Handle;public fixed float Rows[12];
@@ -14,7 +16,7 @@ namespace ClientPlugin.Rendering.Interop;
     public float CenterX,CenterY,CenterZ,OriginX,OriginY,OriginZ,Radius;
     public uint Flags,Cascades,Reserved;
 }
-[StructLayout(LayoutKind.Sequential,Pack=8)] public struct NativeVoxelCellStats {public uint Size,Cells,Parts,Records,Draws,Stale,Frames,Reserved;public ulong ObjectBytes,DrawsTotal,StaleTotal,MeshBatches,MeshUploads,MeshRemoves,MeshSettleNs,MeshUploadNs,MeshRemoveNs,RecipeBatches,RecipeCount,RecipeNs,RecipeValidateNs,RemoveInvalidateNs,RemoveCollectNs;}
+[StructLayout(LayoutKind.Sequential,Pack=8)] public struct NativeVoxelCellStats {public uint Size,Cells,Parts,Records,Draws,Stale,Frames,Reserved;public ulong ObjectBytes,DrawsTotal,StaleTotal,MeshBatches,MeshUploads,MeshRemoves,MeshSettleNs,MeshUploadNs,MeshRemoveNs,RecipeBatches,RecipeCount,RecipeNs,RecipeValidateNs,RemoveInvalidateNs,RemoveCollectNs,RecipesReused;}
 
 // Resident voxel cells (se_voxel_cells.h). Stage A commits changed cells and adds one record per drawn cell to the
 // frame's emission; stage B queues both right after the world queue, before the cell emission that appends the
@@ -40,11 +42,43 @@ public sealed partial class NativeBackend
         }
     }
     public void SetVoxelLayout(uint layout,NativeVoxelLayout value){value.Bytes=value.Size;Check(voxelLayout(context,layout,ref value),context);}
-    public NativeVoxelCellStats GetVoxelCellStats(){var stats=new NativeVoxelCellStats{Size=152};if(VoxelCellsAvailable)Check(voxelStats(context,ref stats),context);return stats;}
+    // Native libraries before recipes_reused take the 152-byte form.
+    uint voxelStatsSize=160;
+    public NativeVoxelCellStats GetVoxelCellStats()
+    {
+        var stats=new NativeVoxelCellStats{Size=voxelStatsSize};if(!VoxelCellsAvailable)return stats;
+        if(voxelStats(context,ref stats)!=0&&voxelStatsSize==160){voxelStatsSize=152;stats=new NativeVoxelCellStats{Size=152};}else return stats;
+        Check(voxelStats(context,ref stats),context);return stats;
+    }
+    // Defined commits (sevk_voxel_cells_queue_defined): stage B registers the recipes the cells lack, so stage A makes
+    // no registration call (a plain call, which waits for the in-flight recording). SE_VULKAN_VOXEL_DEFINED_COMMITS=0
+    // keeps managed registration; older native libraries lack the export.
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int VoxelQueueDefinedFn(IntPtr context,IntPtr commits,uint commitCount,IntPtr parts,uint partCount,IntPtr records,uint recordCount);
+    VoxelQueueDefinedFn voxelQueueDefined;int voxelDefinedProbe;
+    public static bool VoxelDefinedCommitsEnabled=Environment.GetEnvironmentVariable("SE_VULKAN_VOXEL_DEFINED_COMMITS")!="0";
+    public bool VoxelDefinedCommitsAvailable
+    {
+        get
+        {
+            if(!VoxelDefinedCommitsEnabled||!VoxelCellsAvailable)return false;
+            if(voxelDefinedProbe==0){try{voxelQueueDefined=(VoxelQueueDefinedFn)Marshal.GetDelegateForFunctionPointer(GetSymbol("sevk_voxel_cells_queue_defined"),typeof(VoxelQueueDefinedFn));voxelDefinedProbe=1;}
+                catch(EntryPointNotFoundException){voxelDefinedProbe=-1;}}
+            return voxelDefinedProbe>0;
+        }
+    }
+    readonly List<NativeVoxelDefinedPart> voxelDefinedParts=new();NativeVoxelDefinedPart[] definedArray=Array.Empty<NativeVoxelDefinedPart>();
+    // One queue holds one kind of part: switching kinds (the toggle) first sends the other kind's commits.
+    public void CommitVoxelCell(ulong handle,List<NativeVoxelDefinedPart> parts)
+    {
+        if(handle==0||parts.Count==0)throw new ArgumentException("A voxel cell commit needs a handle and parts.");
+        if(voxelParts.Count!=0)throw new InvalidOperationException("Handle and defined voxel parts cannot share a queue.");
+        voxelCommits.Add(new NativeVoxelCommit{Handle=handle,PartOffset=(uint)voxelDefinedParts.Count,PartCount=(uint)parts.Count});voxelDefinedParts.AddRange(parts);
+    }
     readonly List<NativeVoxelCommit> voxelCommits=new();readonly List<NativeVoxelPart> voxelParts=new();NativeVoxelCommit[] commitArray=Array.Empty<NativeVoxelCommit>();NativeVoxelPart[] partArray=Array.Empty<NativeVoxelPart>();
     public void CommitVoxelCell(ulong handle,List<NativeVoxelPart> parts)
     {
         if(handle==0||parts.Count==0)throw new ArgumentException("A voxel cell commit needs a handle and parts.");
+        if(voxelDefinedParts.Count!=0)throw new InvalidOperationException("Handle and defined voxel parts cannot share a queue.");
         voxelCommits.Add(new NativeVoxelCommit{Handle=handle,PartOffset=(uint)voxelParts.Count,PartCount=(uint)parts.Count});voxelParts.AddRange(parts);
     }
     public void RemoveVoxelCell(ulong handle){if(handle!=0)voxelCommits.Add(new NativeVoxelCommit{Handle=handle});}
@@ -61,9 +95,18 @@ public sealed partial class NativeBackend
         if(voxelCommits.Count==0&&records==0||voxelQueue==null)return;
         // Copied into arrays: net48 has no span over a List.
         if(commitArray.Length<voxelCommits.Count)commitArray=new NativeVoxelCommit[Math.Max(voxelCommits.Count,256)];voxelCommits.CopyTo(commitArray);
-        if(partArray.Length<voxelParts.Count)partArray=new NativeVoxelPart[Math.Max(voxelParts.Count,1024)];voxelParts.CopyTo(partArray);
-        fixed(NativeVoxelCommit* c=commitArray)fixed(NativeVoxelPart* p=partArray)fixed(NativeVoxelRecord* r=e.VoxelRecords)
-            Check(voxelQueue(context,(IntPtr)c,(uint)voxelCommits.Count,(IntPtr)p,(uint)voxelParts.Count,(IntPtr)r,(uint)records),context);
-        voxelCommits.Clear();voxelParts.Clear();voxelEmissionPending|=records!=0;
+        if(voxelDefinedParts.Count!=0)
+        {
+            if(definedArray.Length<voxelDefinedParts.Count)definedArray=new NativeVoxelDefinedPart[Math.Max(voxelDefinedParts.Count,1024)];voxelDefinedParts.CopyTo(definedArray);
+            fixed(NativeVoxelCommit* c=commitArray)fixed(NativeVoxelDefinedPart* p=definedArray)fixed(NativeVoxelRecord* r=e.VoxelRecords)
+                Check(voxelQueueDefined(context,(IntPtr)c,(uint)voxelCommits.Count,(IntPtr)p,(uint)voxelDefinedParts.Count,(IntPtr)r,(uint)records),context);
+        }
+        else
+        {
+            if(partArray.Length<voxelParts.Count)partArray=new NativeVoxelPart[Math.Max(voxelParts.Count,1024)];voxelParts.CopyTo(partArray);
+            fixed(NativeVoxelCommit* c=commitArray)fixed(NativeVoxelPart* p=partArray)fixed(NativeVoxelRecord* r=e.VoxelRecords)
+                Check(voxelQueue(context,(IntPtr)c,(uint)voxelCommits.Count,(IntPtr)p,(uint)voxelParts.Count,(IntPtr)r,(uint)records),context);
+        }
+        voxelCommits.Clear();voxelParts.Clear();voxelDefinedParts.Clear();voxelEmissionPending|=records!=0;
     }
 }

@@ -81,7 +81,9 @@ public sealed partial class NativeBackend
     private WorldRecipe PacketRecipe(in WorldPacket packet){var recipe=packet.Recipe;return EnsureWorldRecipe(ref recipe,packet.Pipeline,packet.Mesh,packet.Color,packet.Normal,packet.Extensions,packet.Alpha,packet.Constants.Length);}
     // Advanced whenever handles may retire; native cell parts then recommit.
     public uint WorldRecipeRevision {get;private set;}
-    private void ResetWorldRecipes(){WorldRecipeRevision++;ResetNativeModels();lock(worldRecipes){foreach(var recipe in worldRecipes.Values)recipe.Alive=false;worldRecipes.Clear();worldRecipesByMesh.Clear();}}
+    // Advanced when the native context (and with it every recipe and resident cell) is created or destroyed.
+    public uint ContextRevision {get;private set;}
+    private void ResetWorldRecipes(){WorldRecipeRevision++;ContextRevision++;ResetNativeModels();lock(worldRecipes){foreach(var recipe in worldRecipes.Values)recipe.Alive=false;worldRecipes.Clear();worldRecipesByMesh.Clear();}}
     private void DropWorldRecipes(uint kind,ulong id){
         if(kind!=3)return;
         lock(worldRecipes){

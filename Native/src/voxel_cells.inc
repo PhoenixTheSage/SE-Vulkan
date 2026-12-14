@@ -22,6 +22,33 @@ void voxel_cells_queue(const SevkVoxelCommit* commits,uint32_t commit_count,cons
         auto& cell=voxels.cells[c.handle];voxels.parts-=uint32_t(cell.size());cell.assign(parts+c.part_offset,parts+c.part_offset+c.part_count);voxels.parts+=c.part_count;}
     voxels.records.assign(records,records+record_count);voxels.pending=record_count!=0;
 }
+// Defined parts (Stage B registration): each part keeps the recipe its cell had at the same position when that recipe
+// is live and matches the definition; the rest register here, all validated before any is published. A released
+// recording may be running: registration only fills a new or retired slot and adds dependency rows, under
+// recipe_mutex, which the recorder's revalidation also takes. The emission job was joined by the scene call.
+void voxel_cells_queue_defined(const SevkVoxelCommit* commits,uint32_t commit_count,const SevkVoxelDefinedPart* defined,uint32_t part_count,const SevkVoxelRecord* records,uint32_t record_count){
+    if(frame_open()||commit_count>1000000||part_count>4000000||(commit_count&&!commits)||(part_count&&!defined))throw std::runtime_error("invalid voxel cell queue");
+    for(uint32_t i=0;i<commit_count;i++){const auto& c=commits[i];if(!c.handle||uint64_t(c.part_offset)+c.part_count>part_count)throw std::runtime_error("invalid voxel cell commit");
+        for(uint32_t p=0;p<c.part_count;p++){const auto& d=defined[c.part_offset+p];if(d.layout>1||d.reserved||!voxels.layout_ready[d.layout])throw std::runtime_error("invalid voxel cell part");}}
+    settle_cells();
+    using clock=std::chrono::steady_clock;auto ns=[](clock::time_point a,clock::time_point b){return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(b-a).count());};
+    auto& out=voxels.resolved;out.assign(part_count,SevkVoxelPart{});
+    auto source=[](const SevkVoxelDefinedPart& d){SevkWorldRecipe s{};s.size=sizeof(s);s.pipeline=d.pipeline;s.object_bytes=d.object_bytes;s.mesh=d.mesh;s.color=d.color;s.normal=d.normal;s.extensions=d.extensions;s.alpha=d.alpha;return s;};
+    std::unique_lock<std::mutex> guard(recipe_mutex,std::defer_lock);if(overlap_from_caller())guard.lock();
+    auto t0=clock::now();std::vector<uint32_t> missing;std::vector<WorldRecipe> made;uint64_t reused=0;
+    for(uint32_t i=0;i<commit_count;i++){const auto& c=commits[i];if(!c.part_count)continue;
+        auto old=voxels.cells.find(c.handle);
+        for(uint32_t p=0;p<c.part_count;p++){uint32_t at=c.part_offset+p;const auto& d=defined[at];out[at].layout=d.layout;
+            if(old!=voxels.cells.end()&&p<old->second.size()){uint64_t h=old->second[p].recipe;uint32_t index=uint32_t(h)-1,generation=uint32_t(h>>32);
+                if(index<world.recipes.size()){const auto& r=world.recipes[index];const auto& k=r.packet;
+                    if(r.alive&&r.generation==generation&&k.pipeline==d.pipeline&&k.object_bytes==d.object_bytes&&k.mesh==d.mesh&&k.color==d.color&&k.normal==d.normal&&k.extensions==d.extensions&&k.alpha==d.alpha){out[at].recipe=h;++reused;continue;}}}
+            missing.push_back(at);made.push_back(make_world_recipe(source(d),true));}}
+    auto t1=clock::now();
+    for(size_t k=0;k<missing.size();++k)out[missing[k]].recipe=publish_world_recipe(std::move(made[k]));
+    auto t2=clock::now();if(guard.owns_lock())guard.unlock();
+    auto& s=voxels.stats;s.recipes_reused+=reused;if(!missing.empty()){++s.recipe_batches;s.recipe_count+=missing.size();s.recipe_ns+=ns(t0,t2);s.recipe_validate_ns+=ns(t0,t1);}
+    voxel_cells_queue(commits,commit_count,out.data(),part_count,records,record_count);
+}
 // Writes the frame's voxel draws into out after its other draws. Runs where emit_cells_into runs (recording thread or
 // the async emission job). A part whose recipe retired since its commit (its mesh was removed while this frame was
 // in flight) is skipped; managed code recommits the cell.

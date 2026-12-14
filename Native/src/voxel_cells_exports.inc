@@ -1,5 +1,7 @@
-static_assert(sizeof(SevkVoxelLayout)==64&&sizeof(SevkVoxelCommit)==16&&sizeof(SevkVoxelPart)==16&&sizeof(SevkVoxelRecord)==128&&sizeof(SevkVoxelCellStats)==152);
+static_assert(sizeof(SevkVoxelLayout)==64&&sizeof(SevkVoxelCommit)==16&&sizeof(SevkVoxelPart)==16&&sizeof(SevkVoxelRecord)==128&&sizeof(SevkVoxelCellStats)==160&&sizeof(SevkVoxelDefinedPart)==56);
 int32_t SEVK_CALL sevk_voxel_layout(void* ctx,uint32_t layout,const SevkVoxelLayout* value){return call(ctx,[&](Renderer& r){if(!value)throw std::runtime_error("missing voxel object layout");r.voxel_set_layout(layout,*value);return 0;});}
 int32_t SEVK_CALL sevk_voxel_cells_queue(void* ctx,const SevkVoxelCommit* commits,uint32_t commit_count,const SevkVoxelPart* parts,uint32_t part_count,const SevkVoxelRecord* records,uint32_t record_count){
     return call_scene(ctx,[&](Renderer& r){r.voxel_cells_queue(commits,commit_count,parts,part_count,records,record_count);return 0;});}
+int32_t SEVK_CALL sevk_voxel_cells_queue_defined(void* ctx,const SevkVoxelCommit* commits,uint32_t commit_count,const SevkVoxelDefinedPart* parts,uint32_t part_count,const SevkVoxelRecord* records,uint32_t record_count){
+    return call_scene(ctx,[&](Renderer& r){r.voxel_cells_queue_defined(commits,commit_count,parts,part_count,records,record_count);return 0;});}
 int32_t SEVK_CALL sevk_voxel_cells_stats(void* ctx,SevkVoxelCellStats* stats){return call(ctx,[&](Renderer& r){if(!stats||stats->size!=sizeof(SevkVoxelCellStats))throw std::runtime_error("invalid voxel cell stats");r.settle_cells();*stats=r.voxels.stats;return 0;});}

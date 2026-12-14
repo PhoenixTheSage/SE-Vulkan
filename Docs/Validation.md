@@ -1424,8 +1424,24 @@ Publication and invalidation are dependency bookkeeping: about 9 hash-set insert
 - frames over 50 ms 37 → 23 (2.76 → 1.72 s), p99 60 → 49 ms
 - `VoxelGpuTests`, `WorldPassGpuTests`, `EnvironmentGpuTests` and `GpuSceneLiveTests` (183) pass
 
+### Stage-B recipe registration, 2026-12-14
+
+Resident cell commits carry part definitions (`SevkVoxelDefinedPart`) and `sevk_voxel_cells_queue_defined` registers what the cells lack. The scene call runs while a released recording may still record: registration only fills a new or retired recipe slot and adds dependency rows, and the recorder's serial revalidation takes `recipe_mutex` as registration does. `VoxelGpuTests` adds 7 checks (same pixels as the packet path, an unchanged definition keeps its recipe, a changed one registers anew); the voxel, world-pass, environment and live GPU-scene (183) suites pass under validation.
+
+Paired flight, same build, toggle only (`SE_VULKAN_VOXEL_DEFINED_COMMITS`):
+
+| planet-1500 | off (`Vulkan-0dcb8aa9…`) | on (`Vulkan-ef8fb59e…`) |
+|---|---|---|
+| frames over 50 ms | 23 | 8 |
+| time in them | 1.75 s | 0.80 s |
+| p99 | 49.9 ms | 36.3 ms |
+| p50 | 6.50 ms | 6.53 ms |
+| stale parts | 0 | 0 |
+
+The off run matches the earlier bucket run (`Vulkan-940baf8a…`, 23 frames, 1.72 s). One pair only. Making the mesh batch deferrable as well was dropped: its uploads would land after the stage-B commit that registers recipes on those meshes.
+
 **Next, not done:**
-- **Recipe registration in stage B.** The native commit would register resident recipes itself and the mesh batch would become deferrable, removing both build-thread waits. The recorder checks every queued recipe (`retired queued recipe`), so retirement must stay on protected paths.
+- **Mesh batch.** Its plain call still waits for the recording (about 0.5 s of uploads per leg plus the wait). It cannot simply be deferred: the stage-B commit registers recipes on those meshes.
 - **GPU-scene republication.** Place new families in place, and reclaim source rows: rows are appended but never freed, and `PlaceNoSourceRows` follows.
 
-**Still open** (after foliage batching and the dependency buckets below). At 1500 m/s, frames over 50 ms add up to about 1.7 s (DX11: 6.5 s), and the median frame is 6.6 ms. DX11 holds the planet at a 1.1 ms median.
+**Still open** (after foliage batching, the dependency buckets and stage-B registration above). At 1500 m/s, frames over 50 ms add up to about 0.8 s (DX11: 6.5 s), and the median frame is 6.5 ms. DX11 holds the planet at a 1.1 ms median.

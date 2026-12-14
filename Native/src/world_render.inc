@@ -657,7 +657,8 @@ void render_world(){
         std::array<std::vector<uint32_t>,4> invalid;
         if(parallel_prepare&&n>=1024)sevk_jobs::parallel_for(sevk_jobs::Upload,sevk_jobs::Priority::High,4,4,[&](uint32_t k){geometry_range(uint32_t(uint64_t(n)*k/4),uint32_t(uint64_t(n)*(k+1)/4),invalid[k]);});
         else geometry_range(0,n,invalid[0]);
-        for(auto& list:invalid)for(uint32_t i:list){validate_world_recipe(*draws[i].recipe);draws[i].geometry=draws[i].recipe->geometry;}}
+        if(!(invalid[0].empty()&&invalid[1].empty()&&invalid[2].empty()&&invalid[3].empty())){std::lock_guard recipes(recipe_mutex);
+            for(auto& list:invalid)for(uint32_t i:list){validate_world_recipe(*draws[i].recipe);draws[i].geometry=draws[i].recipe->geometry;}}}
     cpu_lap("prepare upload");auto perf_prepare_stamp=std::chrono::steady_clock::now();performance.geometry_us=uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(perf_prepare_stamp-profile_stamp).count());
     auto perf_prepare_take=[&](){auto now=std::chrono::steady_clock::now();auto us=uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(now-perf_prepare_stamp).count());perf_prepare_stamp=now;return us;};
     bool material_buffers_moved=!slot.objects.handle || slot.objects.bytes<object_bytes || !slot.instances.handle || slot.instances.bytes<std::max(instance_bytes,uint64_t(64)) || !slot.frame.handle || !slot.projections.handle;

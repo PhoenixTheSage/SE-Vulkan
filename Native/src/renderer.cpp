@@ -990,7 +990,10 @@ struct Renderer {uint32_t recipe_generation=1;
     struct CellState {old_cells::Scene scene;std::unique_ptr<native_pass::ViewJobs> jobs;SevkCellStats stats{sizeof(SevkCellStats)};} cells;
     // Resident voxel cells (voxel_cells.inc): the committed parts per cell and the frame's records.
     struct VoxelState {std::array<SevkVoxelLayout,2> layouts{};std::array<bool,2> layout_ready{};std::unordered_map<uint64_t,std::vector<SevkVoxelPart>> cells;uint32_t parts{};
-        std::vector<SevkVoxelRecord> records;bool pending{};struct Item{const SevkVoxelRecord* record;uint32_t layout,object_at;};std::vector<Item> items;SevkVoxelCellStats stats{sizeof(SevkVoxelCellStats)};} voxels;
+        std::vector<SevkVoxelRecord> records;bool pending{};struct Item{const SevkVoxelRecord* record;uint32_t layout,object_at;};std::vector<Item> items;SevkVoxelCellStats stats{sizeof(SevkVoxelCellStats)};std::vector<SevkVoxelPart> resolved;} voxels;
+    // Recipe registration from a scene call (resident voxel commits) may run while a released recording records; the
+    // recorder's only recipe write, revalidating a recipe invalidated after its frame was queued, takes this too.
+    std::mutex recipe_mutex;bool count_revalidations=true;
     bool deferred_cell_emission{},cells_emit_pending{},async_cell_emission{true},cells_emit_async{};sevk_jobs::Group cells_emit_job;uint32_t cells_emit_uncounted{};
     EnvironmentState environment;
     std::array<UploadSlot,2> upload_slots{}; uint32_t upload_index{};

@@ -100,6 +100,22 @@ class Program
         Check(RenderResident(commit:false).SequenceEqual(single)&&backend.GetVoxelCellStats().Cells==6,"a committed cell keeps drawing without recommitting");
         backend.RemoveVoxelCell(cellHandle);var removedPixels=RenderResident(commit:false);residentStats=backend.GetVoxelCellStats();
         Check(residentStats.Draws==0&&residentStats.Stale==1&&!removedPixels.SequenceEqual(single),"a removed cell's record draws nothing");
+        // Defined commits: stage B keeps or registers each part's recipe from its definition.
+        Check(backend.VoxelDefinedCommitsAvailable,"defined voxel cell commits are available");
+        byte[] RenderDefined(uint pipeline,ulong handle)
+        {
+            uint layout=pipeline==20?0u:1u;cellHandle=handle;
+            backend.CommitVoxelCell(handle,new List<NativeVoxelDefinedPart>{new NativeVoxelDefinedPart{Layout=layout,Pipeline=pipeline,ObjectBytes=(uint)VoxelObjectConstants.Size(backend.WorldLayouts[pipeline]),Mesh=104,Color=103}});
+            return RenderResident(pipeline,commit:false);
+        }
+        var definedAt=backend.GetVoxelCellStats();
+        Check(RenderDefined(20,1000).SequenceEqual(single),"a defined single-material cell draws the packet path's exact pixels");
+        var definedStats=backend.GetVoxelCellStats();Check(definedStats.RecipeCount==definedAt.RecipeCount+1&&definedStats.Draws==1&&definedStats.Stale==0,"a defined commit registers its part's recipe in stage B");
+        Check(RenderDefined(20,1000).SequenceEqual(single),"recommitting an unchanged defined cell draws the same pixels");
+        var reusedStats=backend.GetVoxelCellStats();Check(reusedStats.RecipeCount==definedStats.RecipeCount&&reusedStats.RecipesReused==definedStats.RecipesReused+1,"an unchanged definition keeps its live recipe");
+        Check(RenderDefined(21,1000).SequenceEqual(Render(21)),"a changed definition draws the new recipe's pixels");
+        Check(backend.GetVoxelCellStats().RecipeCount==reusedStats.RecipeCount+1,"a changed definition registers a new recipe");
+        backend.RemoveVoxelCell(1000);RenderResident(commit:false);
         backend.BeginUploads();backend.UploadVoxelMesh(104,new[]{V(-.3f,-.3f),V(.3f,-.3f),V(0,.3f)},indices);backend.EndUploads();byte[] mined=Render();Check(mined.Where((v,i)=>v!=single[i]).Count()>100,"replacement cell geometry removes mined surface pixels");
         for(int material=0;material<3;++material)Floats(material*240+128,1,0,0);backend.SetVoxelMaterial(103,constants,new ulong[]{100,101,102});backend.BeginUploads();backend.UploadVoxelMesh(104,new[]{V(-4,-4),V(4,-4),V(0,4)},indices);backend.EndUploads();var previousProjection=projection;projection=MatrixD.CreatePerspectiveFieldOfView(Math.PI/2,1,.1,1000000);projection.M33=projection.M34-projection.M33;projection.M43=projection.M44-projection.M43;MatrixD farObject=MatrixD.CreateScale(5000)*MatrixD.CreateTranslation(0,0,-40000);var flat=Render(world:farObject);var sphere=Render(world:farObject,spherize:2000,spherizeCenter:new Vector3D(0,0,-50000));Check(flat.Where((v,i)=>v!=sphere[i]).Count()>5,"stock distant planet spherization changes rasterized geometry");projection=previousProjection;
         var fake=new Clipmap();var meshCountsAtHandoff=new List<ulong>();using var scene=new VulkanVoxels(backend,beforeResourceChange:()=>meshCountsAtHandoff.Add(backend.GetVoxelStats().Meshes));Check(scene.Process(new MyRenderMessageVoxelCreate{Id=5,Clipmap=fake,WorldMatrix=MatrixD.Identity,Size=new Vector3I(32),RenderFlags=RenderFlags.Visible}),"voxel actor binds game LOD controller");scene.FlushMessages();

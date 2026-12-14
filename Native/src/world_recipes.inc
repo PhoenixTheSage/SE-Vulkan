@@ -34,12 +34,15 @@ void validate_world_recipe(WorldRecipe& r){
     SevkQueueValidationStats stats{sizeof(SevkQueueValidationStats),SEVK_ABI_VERSION};WorldTextureValidationCache<> cache;validate_world_packet(packet,stats,cache);
     r.geometry=&world.meshes.at(packet.mesh);
     if(world_voxel(packet.pipeline)){const auto& m=world.voxel_materials.at(packet.color);for(uint32_t i=0;i<3;i++)r.arrays[i]=m.arrays[i];r.random=m.random;}
-    update_recipe_dependencies(r);r.valid=true;brief_recipe(r);++world.current().recipe_stats.revalidated;
+    update_recipe_dependencies(r);r.valid=true;brief_recipe(r);if(count_revalidations)++world.current().recipe_stats.revalidated;
 }
 // A validated recipe, not yet published (no slot, generation or dependencies).
-WorldRecipe make_world_recipe(const SevkWorldRecipe& source){
-    if(recording || source.size!=sizeof(source) || source.reserved)throw std::runtime_error("invalid world recipe registration");
+// in_scene: from a scene call (resident voxel commits), which may overlap a released recording; recipes are not
+// counted as that frame's revalidations.
+WorldRecipe make_world_recipe(const SevkWorldRecipe& source,bool in_scene=false){
+    if((recording&&!in_scene) || source.size!=sizeof(source) || source.reserved)throw std::runtime_error("invalid world recipe registration");
     WorldRecipe r{};r.alive=true;r.packet.size=sizeof(SevkWorldDraw);r.packet.pipeline=source.pipeline;r.packet.mesh=source.mesh;r.packet.color=source.color;r.packet.normal=source.normal;r.packet.extensions=source.extensions;r.packet.alpha=source.alpha;r.packet.object_bytes=source.object_bytes;
+    bool counted=count_revalidations;count_revalidations=!in_scene&&counted;struct Restore{bool& v;bool was;~Restore(){v=was;}} restore{count_revalidations,counted};
     validate_world_recipe(r); // Validate before publishing a handle or consuming a reusable slot.
     return r;
 }

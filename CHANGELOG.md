@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Resident voxel cells now register their recipes in stage B. A cell commit carries each part's recipe definition, and the native commit keeps the cell's recipe when the part is unchanged or registers a new one. Stage A no longer makes a registration call that waited for the previous frame's recording. Registration can overlap a released recording, so it shares a lock with the recorder's one recipe write (revalidation). In the 1500 m/s planet leg, frames over 50 ms fell from 23 to 8 (1.75 → 0.80 s) and the 99th-percentile frame from 50 to 36 ms. `SE_VULKAN_VOXEL_DEFINED_COMMITS=0` restores managed registration; native libraries without `sevk_voxel_cells_queue_defined` fall back to it. Vulkan only, like the rest of the resident voxel path.
 - Cut the slow frames when voxel clipmaps stream in bursts at 1500 m/s. Each world recipe sat in about nine hash sets, one per resource it uses (mesh, pipeline, voxel material group, arrays), and voxel streaming adds and drops about 240,000 recipes in a 20 s leg. Each set is now a plain list in which every recipe keeps its own slot, so adding and removing are O(1) and never hash. Batched recipe registration also validates each recipe once instead of twice.
 
   In the 1500 m/s planet leg:

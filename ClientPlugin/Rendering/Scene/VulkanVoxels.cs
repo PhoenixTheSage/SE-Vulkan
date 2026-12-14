@@ -259,11 +259,12 @@ public sealed partial class VulkanVoxels : IDisposable
         using var emitProfile=RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.VoxelEmit,false);
         PrepareFoliage();
         bool grass=Foliage.Density>0;double grassRange=Foliage.Distance*(double)Foliage.Distance;
-        staleCells.Clear();
+        staleCells.Clear();bool defined=backend.VoxelDefinedCommitsAvailable;
         foreach(var item in cellScratch)
         {
             var cell=item.Cell;bool stale=cell.Dirty||cell.ResolvedVersion!=Materials.GroupVersion;
-            if(!stale)foreach(var part in cell.Parts)if(part.Recipe==null||!part.Recipe.Alive){stale=true;break;}
+            if(!stale&&cell.DefinedRevision!=0)stale=cell.DefinedRevision!=backend.ContextRevision||!defined;
+            else if(!stale)foreach(var part in cell.Parts)if(part.Recipe==null||!part.Recipe.Alive){stale=true;break;}
             if(stale)staleCells.Add(cell);
         }
         if(staleCells.Count!=0)CommitCells(staleCells);
@@ -301,6 +302,7 @@ public sealed partial class VulkanVoxels : IDisposable
     readonly List<Cell> staleCells=new();NativeBackend.WorldRecipeRequest[] recipeRequests=new NativeBackend.WorldRecipeRequest[256];NativeBackend.WorldRecipe[] recipeResults=new NativeBackend.WorldRecipe[256];
     void CommitCells(List<Cell> cells)
     {
+        if(backend.VoxelDefinedCommitsAvailable){CommitDefined(cells);return;}
         long at=System.Diagnostics.Stopwatch.GetTimestamp();int n=0;
         foreach(var cell in cells)n+=cell.Parts.Count;
         if(recipeRequests.Length<n){recipeRequests=new NativeBackend.WorldRecipeRequest[n*2];recipeResults=new NativeBackend.WorldRecipe[n*2];}
@@ -319,9 +321,30 @@ public sealed partial class VulkanVoxels : IDisposable
             if(cell.Handle==0)cell.Handle=++nextCellHandle;
             commitScratch.Clear();
             foreach(var part in cell.Parts){var recipe=part.Recipe=recipeResults[k++];commitScratch.Add(new NativeVoxelPart{Recipe=recipe.Handle,Layout=part.Material.SingleMaterial?0u:1u});}
-            backend.CommitVoxelCell(cell.Handle,commitScratch);cell.Committed=true;cell.Dirty=false;cell.ResolvedVersion=Materials.GroupVersion;ResidentCommits++;
+            backend.CommitVoxelCell(cell.Handle,commitScratch);cell.Committed=true;cell.Dirty=false;cell.ResolvedVersion=Materials.GroupVersion;cell.DefinedRevision=0;ResidentCommits++;
         }
         Array.Clear(recipeRequests,0,n);Array.Clear(recipeResults,0,n);
+        RendererCpuProfiler.Add(RendererCpuProfiler.Phase.VoxelCommit,System.Diagnostics.Stopwatch.GetTimestamp()-at,cells.Count);
+    }
+    // Defined commits: each part goes by its recipe definition and stage B's native commit keeps or registers the
+    // recipe, so no registration call waits here for the in-flight recording. The cell then tracks the native context
+    // instead of managed recipe handles (its native recipes retire only with its own meshes, which recommit it).
+    readonly List<NativeVoxelDefinedPart> definedScratch=new();
+    public long DefinedCommits {get;private set;}
+    void CommitDefined(List<Cell> cells)
+    {
+        long at=System.Diagnostics.Stopwatch.GetTimestamp();uint revision=backend.ContextRevision;
+        foreach(var cell in cells)
+        {
+            if(cell.Handle==0)cell.Handle=++nextCellHandle;
+            definedScratch.Clear();
+            foreach(var part in cell.Parts)
+            {
+                bool single=part.Material.SingleMaterial;
+                definedScratch.Add(new NativeVoxelDefinedPart{Layout=single?0u:1u,Pipeline=single?20u:21u,ObjectBytes=single?residentSingleBytes:residentTripleBytes,Mesh=part.Mesh,Color=Materials.Get(part.Material)});
+            }
+            backend.CommitVoxelCell(cell.Handle,definedScratch);cell.Committed=true;cell.Dirty=false;cell.ResolvedVersion=Materials.GroupVersion;cell.DefinedRevision=revision;ResidentCommits++;DefinedCommits++;
+        }
         RendererCpuProfiler.Add(RendererCpuProfiler.Phase.VoxelCommit,System.Diagnostics.Stopwatch.GetTimestamp()-at,cells.Count);
     }
     // One cell pass: the material set and the emitted packets both use the
@@ -540,7 +563,7 @@ public sealed partial class VulkanVoxels : IDisposable
         public bool Visible {get;private set;}
         private bool dead;
         // Resident cells: the native handle, whether native holds it, and what its committed parts were resolved against.
-        internal ulong Handle;internal bool Committed,Dirty=true;internal int ResolvedVersion=-1;
+        internal ulong Handle;internal bool Committed,Dirty=true;internal int ResolvedVersion=-1;internal uint DefinedRevision;
         public Cell(Actor actor,Vector3D offset,int lod){Actor=actor;Offset=offset;Lod=lod;}
         public void SetVisible(bool visible,bool notify=true){Actor.Change(()=>{if(dead)return;bool changed=Visible!=visible;Visible=visible;if(notify&&changed)Actor.Notify(this,visible);});}
         public unsafe void UpdateMesh(ref MyVoxelRenderCellData data,ref IMyVoxelUpdateBatch updateBatch)
