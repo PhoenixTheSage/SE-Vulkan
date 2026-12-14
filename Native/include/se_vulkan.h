@@ -16,6 +16,7 @@ extern "C" {
 #include "se_gpu_opaque.h"
 #include "se_pass_scene.h"
 #include "se_old_cells.h"
+#include "se_voxel_cells.h"
 #include "se_gpu_opaque_reference.h"
 #include "se_critical_profile.h"
 /* All callers use natural alignment (pack 8), UTF-8, and IEEE float32.

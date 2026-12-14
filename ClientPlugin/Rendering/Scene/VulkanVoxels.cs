@@ -181,6 +181,7 @@ public sealed partial class VulkanVoxels : IDisposable
     public void BeginPlan(Vector3D camera,BoundingFrustumD frustum)
     {
         RequireOwner();FlushMessages();DropPlan();
+        if(ResidentActive())return;
         if(!FastPathEnabled||!PlanAheadEnabled||!backend.WorldLayouts.TryGetValue(20,out var single)||!backend.WorldLayouts.TryGetValue(21,out var triple))return;
         // First use of a layout fills shared reflection caches; do it on this thread.
         VoxelObjectConstants.Warm(single);VoxelObjectConstants.Warm(triple);
@@ -191,6 +192,7 @@ public sealed partial class VulkanVoxels : IDisposable
     public void Draw(Vector3D camera,BoundingFrustumD frustum,HashSet<uint> visible)
     {
         RequireOwner();FlushMessages();
+        if(ResidentActive()){DropPlan();Materials.BeginFrame();Foliage.BeginFrame();DrawResident(camera,frustum,visible);return;}
         if(planTask!=null&&planCamera==camera){var task=planTask.Value;planTask=null;task.Wait();
             // Plan and emission ran on a job (unscoped there); charge their time to this frame.
             RendererCpuProfiler.Add(RendererCpuProfiler.Phase.VoxelCull,planTicks);
@@ -200,6 +202,106 @@ public sealed partial class VulkanVoxels : IDisposable
         Materials.BeginFrame();Foliage.BeginFrame();DropPlan();
         if(!FastPathEnabled){DrawTwoPass(camera,frustum,visible);return;}
         Plan(camera,frustum,true);Emit(camera,visible);
+    }
+    // Resident cells (SE_VULKAN_VOXEL_RESIDENT=0 turns them off): native keeps each cell's parts (one world recipe per
+    // material part) and writes their object constants from one record per drawn cell, so a frame sends a record per
+    // cell instead of a packet and a constant block per part. The cull, cascade mask, visibility, materials and
+    // foliage stay here, per cell, as in Plan and Emit. A cell recommits when its meshes change, when material groups
+    // change (its material ids may move) or when one of its recipes retired.
+    public static bool ResidentEnabled=System.Environment.GetEnvironmentVariable("SE_VULKAN_VOXEL_RESIDENT")!="0";
+    public long ResidentCommits {get;private set;}public long ResidentDraws {get;private set;}
+    ShaderMetadata residentSingle,residentTriple;uint residentSingleBytes,residentTripleBytes;ulong nextCellHandle;readonly List<NativeVoxelPart> commitScratch=new();
+    bool ResidentActive()
+    {
+        if(!ResidentEnabled||!FastPathEnabled||!VoxelObjectConstants.Enabled||!backend.WorldReady||!backend.VoxelCellsAvailable)return false;
+        if(!backend.WorldLayouts.TryGetValue(20,out var single)||!backend.WorldLayouts.TryGetValue(21,out var triple))return false;
+        if(!ReferenceEquals(single,residentSingle)||!ReferenceEquals(triple,residentTriple))
+        {
+            VoxelObjectConstants.Warm(single);VoxelObjectConstants.Warm(triple);
+            backend.SetVoxelLayout(0,VoxelObjectConstants.Describe(single));backend.SetVoxelLayout(1,VoxelObjectConstants.Describe(triple));
+            residentSingleBytes=(uint)VoxelObjectConstants.Size(single);residentTripleBytes=(uint)VoxelObjectConstants.Size(triple);
+            residentSingle=single;residentTriple=triple;
+            // New layouts may come with a new world: every cell recommits.
+            foreach(var actor in actors.Values)foreach(var cell in actor.Cells)cell.Dirty=true;
+        }
+        return true;
+    }
+    void DrawResident(Vector3D camera,BoundingFrustumD frustum,HashSet<uint> visible)
+    {
+        frameMaterials.Clear();cellScratch.Clear();retiredParts.Clear();
+        double probe=ProbeDrawDistance*(double)ProbeDrawDistance,shadow=ShadowDrawDistance*(double)ShadowDrawDistance,retire=Foliage.Distance*(double)Foliage.Distance*2.25;
+        using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.VoxelCull,false))
+        foreach(var actor in actors.Values)
+        {
+            if((actor.Flags&(RenderFlags.Visible|RenderFlags.SkipInMainView))!=RenderFlags.Visible)continue;
+            bool casts=(actor.Flags&(RenderFlags.CastShadows|RenderFlags.SkipInDepth))==RenderFlags.CastShadows;bool seen=false;
+            foreach(var cell in actor.Cells)
+            {
+                if(!cell.Visible)continue;
+                MatrixD matrix=MatrixD.CreateScale(1<<cell.Lod)*MatrixD.CreateTranslation(cell.Offset)*actor.Matrix;
+                var bounds=new BoundingBoxD(cell.Bounds.Min,cell.Bounds.Max).TransformFast(matrix);
+                double distance=bounds.DistanceSquared(ref camera);
+                bool outside=frustum!=null&&frustum.Contains(bounds)==ContainmentType.Disjoint;bool outsideProbe=distance>probe;
+                bool culled=outside && outsideProbe && ((actor.Flags&RenderFlags.CastShadows)==0 || distance>shadow);
+                if(!culled)foreach(var part in cell.Parts)frameMaterials.Add(part.Material);
+                if(cell.Parts.Count==0)continue;
+                if(distance>retire)foreach(var p in cell.Parts)if(p.Foliage!=null)retiredParts.Add(p);
+                if(culled)continue;
+                MatrixD relative=matrix;relative.Translation-=camera;
+                cellScratch.Add(new CellDraw{Actor=actor,Cell=cell,Matrix=relative,Distance=distance,Outside=outside,OutsideProbe=outsideProbe,Casts=casts,
+                    Origin=(Vector3)(bounds.Center-camera),Radius=(float)bounds.HalfExtents.Length(),Cascades=casts?(CascadeMaskFor?.Invoke(bounds,camera)??0xFFu):0u,PartCount=cell.Parts.Count});
+                seen|=!outside;
+            }
+            if(seen)visible.Add(actor.Id);
+        }
+        foreach(var p in retiredParts){Foliage.Retire(p.Foliage);p.Foliage=null;}
+        using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.VoxelMaterials,false))Materials.Prepare(frameMaterials);
+        using var emitProfile=RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.VoxelEmit,false);
+        PrepareFoliage();
+        bool grass=Foliage.Density>0;double grassRange=Foliage.Distance*(double)Foliage.Distance;
+        foreach(var item in cellScratch)
+        {
+            var cell=item.Cell;var actor=item.Actor;
+            bool stale=cell.Dirty||cell.ResolvedVersion!=Materials.GroupVersion;
+            if(!stale)foreach(var part in cell.Parts)if(part.Recipe==null||!part.Recipe.Alive){stale=true;break;}
+            if(stale)CommitCell(cell);
+            ref var r=ref backend.AddVoxelRecord();
+            FillRecord(ref r,cell.Handle,item.Matrix,cell.Offset,cell.Lod,actor.Dither,actor.SpherizeRadius,actor.SpherizeCenter-camera);
+            r.OriginX=item.Origin.X;r.OriginY=item.Origin.Y;r.OriginZ=item.Origin.Z;r.Radius=item.Radius;
+            r.Flags=(item.Casts?0u:512u)|(item.Outside?4096u:0u)|(item.OutsideProbe?16384u:0u);r.Cascades=item.Cascades;
+            Draws+=item.PartCount;ResidentDraws+=item.PartCount;
+            if(item.Outside||item.Distance>=grassRange||!grass)continue;
+            foreach(var part in cell.Parts)
+            {
+                if((part.Foliage==null || part.FoliageVersion!=Materials.Version || part.Density!=Foliage.Density)&&FoliageTurn(part)){long at=System.Diagnostics.Stopwatch.GetTimestamp();Foliage.Retire(part.Foliage);part.Foliage=Foliage.Generate(part.Geometry,part.Material,cell.Lod,actor.Matrix,part.PreparedFoliage);part.PreparedFoliage=null;part.FoliageVersion=Materials.Version;part.Density=Foliage.Density;foliageTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-at;foliageCount++;}
+                if(part.Foliage!=null)Foliage.Draw(part.Foliage,MatrixD.CreateScale(1.0/(1<<cell.Lod))*item.Matrix,actor.Dither);
+            }
+        }
+        cellScratch.Clear();FinishFoliage();
+        Foliage.EndFrame();
+    }
+    // The record fields VoxelObjectConstants.Write would put in a part's block (native writes the same bytes).
+    public static unsafe void FillRecord(ref NativeVoxelRecord r,ulong handle,MatrixD m,Vector3D offset,int lod,float dither,float? spherizeRadius,Vector3D spherizeCenter)
+    {
+        r.Handle=handle;
+        r.Rows[0]=(float)m.M11;r.Rows[1]=(float)m.M21;r.Rows[2]=(float)m.M31;r.Rows[3]=(float)m.M41;
+        r.Rows[4]=(float)m.M12;r.Rows[5]=(float)m.M22;r.Rows[6]=(float)m.M32;r.Rows[7]=(float)m.M42;
+        r.Rows[8]=(float)m.M13;r.Rows[9]=(float)m.M23;r.Rows[10]=(float)m.M33;r.Rows[11]=(float)m.M43;
+        r.OffsetX=(float)offset.X;r.OffsetY=(float)offset.Y;r.OffsetZ=(float)offset.Z;r.Lod=lod;r.Scale=1<<lod;r.Dither=dither;
+        r.SpherizeRadius=spherizeRadius??0;r.SpherizeStart=spherizeRadius.HasValue?spherizeRadius.Value*1.1f:0;
+        r.CenterX=(float)spherizeCenter.X;r.CenterY=(float)spherizeCenter.Y;r.CenterZ=(float)spherizeCenter.Z;
+    }
+    void CommitCell(Cell cell)
+    {
+        if(cell.Handle==0)cell.Handle=++nextCellHandle;
+        commitScratch.Clear();
+        foreach(var part in cell.Parts)
+        {
+            bool single=part.Material.SingleMaterial;uint pipeline=single?20u:21u;ulong material=Materials.Get(part.Material);
+            var recipe=backend.EnsureWorldRecipe(ref part.Recipe,pipeline,part.Mesh,material,0,0,0,(int)(single?residentSingleBytes:residentTripleBytes));
+            commitScratch.Add(new NativeVoxelPart{Recipe=recipe.Handle,Layout=single?0u:1u});
+        }
+        backend.CommitVoxelCell(cell.Handle,commitScratch);cell.Committed=true;cell.Dirty=false;cell.ResolvedVersion=Materials.GroupVersion;ResidentCommits++;
     }
     // One cell pass: the material set and the emitted packets both use the
     // same transform, bounds and cull decision, so survivors are recorded once
@@ -416,6 +518,8 @@ public sealed partial class VulkanVoxels : IDisposable
         public int Lod {get;}
         public bool Visible {get;private set;}
         private bool dead;
+        // Resident cells: the native handle, whether native holds it, and what its committed parts were resolved against.
+        internal ulong Handle;internal bool Committed,Dirty=true;internal int ResolvedVersion=-1;
         public Cell(Actor actor,Vector3D offset,int lod){Actor=actor;Offset=offset;Lod=lod;}
         public void SetVisible(bool visible,bool notify=true){Actor.Change(()=>{if(dead)return;bool changed=Visible!=visible;Visible=visible;if(notify&&changed)Actor.Notify(this,visible);});}
         public unsafe void UpdateMesh(ref MyVoxelRenderCellData data,ref IMyVoxelUpdateBatch updateBatch)
@@ -447,10 +551,10 @@ public sealed partial class VulkanVoxels : IDisposable
                     var native=new Part{Mesh=Actor.Scene.nextMesh++,Material=parts[p].Materials,Geometry=mesh.PartGeometry[p]};mesh.PartGeometry[p]=null;uploaded.Add(native);
                     Actor.Scene.UploadMesh(native.Mesh,native.Geometry);
                 }
-                foreach(var old in Parts){Actor.Scene.Foliage.Retire(old.Foliage);Actor.Scene.RemoveMesh(old.Mesh);old.Geometry?.Dispose();old.Geometry=null;}Parts.Clear();Parts.AddRange(uploaded);Bounds=bounds;Actor.Scene.MeshUpdates++;
+                foreach(var old in Parts){Actor.Scene.Foliage.Retire(old.Foliage);Actor.Scene.RemoveMesh(old.Mesh);old.Geometry?.Dispose();old.Geometry=null;}Parts.Clear();Parts.AddRange(uploaded);Bounds=bounds;Dirty=true;Actor.Scene.MeshUpdates++;
             }
             catch{foreach(var part in uploaded){Actor.Scene.RemoveMesh(part.Mesh);part.Geometry?.Dispose();part.Geometry=null;}mesh.Release();throw;}
         }
-        public void Dispose(){if(dead)return;if(Parts.Count!=0&&!BatchEnabled)Actor.Scene.BeforeResourceChange();dead=true;foreach(var part in Parts){Actor.Scene.Foliage.Retire(part.Foliage);Actor.Scene.RemoveMesh(part.Mesh);part.Geometry?.Dispose();part.Geometry=null;}Parts.Clear();Visible=false;}
+        public void Dispose(){if(dead)return;if(Parts.Count!=0&&!BatchEnabled)Actor.Scene.BeforeResourceChange();dead=true;if(Committed){Actor.Scene.backend.RemoveVoxelCell(Handle);Committed=false;}foreach(var part in Parts){Actor.Scene.Foliage.Retire(part.Foliage);Actor.Scene.RemoveMesh(part.Mesh);part.Geometry?.Dispose();part.Geometry=null;}Parts.Clear();Visible=false;}
     }
 }

@@ -76,6 +76,30 @@ class Program
         byte[] shadow=Render(21,shadows:true);Check(shadow.Any(v=>v>0),"single/multi depth partners replay into cascades");
         byte[] faded=Render(dither:.5f);Check(single.Where((v,i)=>i%4!=3&&v!=faded[i]).Count()>100,"voxel construction/transition dithering changes coverage");
         byte[] scaled=Render(world:MatrixD.CreateScale(2)*MatrixD.CreateTranslation(0,0,3),lod:1);Check(scaled.Where((v,i)=>v!=single[i]).Count()>100,"LOD scale and object constants move voxel pixels");
+        // Resident voxel cells: native writes each part's object block from one cell record. Same pixels as the packet.
+        Check(backend.VoxelCellsAvailable,"resident voxel cells are available on the recipe blob queue");
+        backend.SetVoxelLayout(0,VoxelObjectConstants.Describe(backend.WorldLayouts[20]));backend.SetVoxelLayout(1,VoxelObjectConstants.Describe(backend.WorldLayouts[21]));
+        ulong cellHandle=0;
+        byte[] RenderResident(uint pipeline=20,MatrixD? world=null,int lod=0,float dither=0,bool shadows=false,float? spherize=null,Vector3D spherizeCenter=default,bool commit=true)
+        {
+            backend.BeginPacketCollection();uint layout=pipeline==20?0u:1u;
+            if(commit){NativeBackend.WorldRecipe recipe=null;recipe=backend.EnsureWorldRecipe(ref recipe,pipeline,104,103,0,0,0,VoxelObjectConstants.Size(backend.WorldLayouts[pipeline]));
+                backend.CommitVoxelCell(++cellHandle,new List<NativeVoxelPart>{new NativeVoxelPart{Recipe=recipe.NativeHandle,Layout=layout}});}
+            ref var r=ref backend.AddVoxelRecord();VulkanVoxels.FillRecord(ref r,cellHandle,world??MatrixD.Identity,Vector3D.Zero,lod,dither,spherize,spherizeCenter);
+            r.Flags=shadows?0u:512u;r.Cascades=0xFF;r.Radius=-1;
+            if(shadows){var matrices=new List<float>();for(int c=0;c<4;++c)matrices.AddRange(NativeBackend.MatrixValues(MatrixD.CreateOrthographic(6,6,.1,20)));backend.SetShadowCascades(matrices.ToArray(),new[]{5f,10f,15f,20f});}else backend.SetShadowCascades(Array.Empty<float>(),Array.Empty<float>());
+            backend.QueueWorld(WorldConstants.Frame(backend.WorldFrameLayout,MatrixD.Identity,projection,64,64,light),NativeBackend.MatrixValues(projection),NativeBackend.MatrixValues(MatrixD.Invert(projection)));Check(backend.BeginFrame(projection,Vector3.Forward,Vector3.One,Vector3.Zero,Color.Black),"resident voxel frame begins");backend.RequestReadback();backend.EndFrame();return backend.Readback(64,64);
+        }
+        Check(RenderResident().SequenceEqual(single),"a resident single-material cell draws the packet path's exact pixels");
+        var residentStats=backend.GetVoxelCellStats();Check(residentStats.Draws==1&&residentStats.Records==1&&residentStats.Stale==0&&residentStats.Cells==1,"one record emits its committed part");
+        Check(RenderResident(21).SequenceEqual(Render(21)),"a resident three-material cell draws the packet path's exact pixels");
+        Check(RenderResident(21,shadows:true).SequenceEqual(Render(21,shadows:true)),"resident cells cast the packet path's cascade shadows");
+        Check(RenderResident(dither:.5f).SequenceEqual(faded),"resident dithering matches the packet path");
+        Check(RenderResident(world:MatrixD.CreateScale(2)*MatrixD.CreateTranslation(0,0,3),lod:1).SequenceEqual(scaled),"resident LOD scale and offset match the packet path");
+        Check(RenderResident(spherize:2,spherizeCenter:new Vector3D(0,0,-5)).SequenceEqual(Render(spherize:2,spherizeCenter:new Vector3D(0,0,-5))),"resident spherization matches the packet path");
+        Check(RenderResident(commit:false).SequenceEqual(single)&&backend.GetVoxelCellStats().Cells==6,"a committed cell keeps drawing without recommitting");
+        backend.RemoveVoxelCell(cellHandle);var removedPixels=RenderResident(commit:false);residentStats=backend.GetVoxelCellStats();
+        Check(residentStats.Draws==0&&residentStats.Stale==1&&!removedPixels.SequenceEqual(single),"a removed cell's record draws nothing");
         backend.BeginUploads();backend.UploadVoxelMesh(104,new[]{V(-.3f,-.3f),V(.3f,-.3f),V(0,.3f)},indices);backend.EndUploads();byte[] mined=Render();Check(mined.Where((v,i)=>v!=single[i]).Count()>100,"replacement cell geometry removes mined surface pixels");
         for(int material=0;material<3;++material)Floats(material*240+128,1,0,0);backend.SetVoxelMaterial(103,constants,new ulong[]{100,101,102});backend.BeginUploads();backend.UploadVoxelMesh(104,new[]{V(-4,-4),V(4,-4),V(0,4)},indices);backend.EndUploads();var previousProjection=projection;projection=MatrixD.CreatePerspectiveFieldOfView(Math.PI/2,1,.1,1000000);projection.M33=projection.M34-projection.M33;projection.M43=projection.M44-projection.M43;MatrixD farObject=MatrixD.CreateScale(5000)*MatrixD.CreateTranslation(0,0,-40000);var flat=Render(world:farObject);var sphere=Render(world:farObject,spherize:2000,spherizeCenter:new Vector3D(0,0,-50000));Check(flat.Where((v,i)=>v!=sphere[i]).Count()>5,"stock distant planet spherization changes rasterized geometry");projection=previousProjection;
         var fake=new Clipmap();var meshCountsAtHandoff=new List<ulong>();using var scene=new VulkanVoxels(backend,beforeResourceChange:()=>meshCountsAtHandoff.Add(backend.GetVoxelStats().Meshes));Check(scene.Process(new MyRenderMessageVoxelCreate{Id=5,Clipmap=fake,WorldMatrix=MatrixD.Identity,Size=new Vector3I(32),RenderFlags=RenderFlags.Visible}),"voxel actor binds game LOD controller");scene.FlushMessages();

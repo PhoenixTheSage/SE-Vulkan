@@ -32,6 +32,14 @@ public static class VoxelObjectConstants
             Alpha=buffer.FloatOffsetOf("object_.custom_alpha",2);
         }
     }
+    // The block's field offsets for native writers (resident voxel cells write the same bytes as Write).
+    public static Interop.NativeVoxelLayout Describe(ShaderMetadata metadata)
+    {
+        var l=Layouts.GetValue(metadata,key=>new Layout(key));
+        return new Interop.NativeVoxelLayout{Size=(uint)l.Size,Bytes=(uint)l.Size,Lod=(uint)l.Lod,Offset=(uint)l.Offset,Scale=(uint)l.Scale,Radius=(uint)l.Radius,Start=(uint)l.Start,Center=(uint)l.Center,
+            Row0=(uint)l.Row0,Row1=(uint)l.Row1,Row2=(uint)l.Row2,Color=(uint)l.Color,Emissive=(uint)l.Emissive,Alpha=(uint)l.Alpha};
+    }
+    public static int Size(ShaderMetadata metadata)=>Layouts.GetValue(metadata,key=>new Layout(key)).Size;
     // Builds the layout now; its first use fills shared reflection caches that are not thread-safe.
     public static void Warm(ShaderMetadata metadata)=>Layouts.GetValue(metadata,key=>new Layout(key));
     public static unsafe byte[] Write(ShaderMetadata metadata,MatrixD matrix,Vector3D offset,int lod,float dither,float? radius,Vector3D center)

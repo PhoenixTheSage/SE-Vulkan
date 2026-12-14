@@ -65,6 +65,7 @@ public sealed partial class NativeBackend
         using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.NativeModelQueue))QueueNativeModels();
         // Two stages: the next stage A's scene calls wait for the world queue and the cell emission only (the main order
         // must precede the cells: it matches the managed draw count). The rest queues into this frame's own submission.
+        QueueVoxelCells();
         if(StageReportHook!=null){using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.CellEmit))EmitCells();StageReportHook();}
         QueueTransparency();
         using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.DecalQueue))QueueDecals();

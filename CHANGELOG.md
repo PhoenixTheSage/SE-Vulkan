@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Keep voxel cells resident in the native renderer. Each frame used to send one packet and one object-constants block for every material part of every visible voxel cell: about 8,800 for a planet view. Native now keeps each cell's parts and writes their constants itself. Each frame, the plugin sends one record per drawn cell (transform, LOD, dither, spherize, shadow cascades), and the cell-emission job turns these records into draws. A cell is recommitted only when its meshes or material groups change. Culling, shadow cascades, foliage and visibility stay in the plugin.
+
+  Results in the spectator flight 150 m above Pertam:
+
+  | | before | after |
+  |---|---|---|
+  | planet hold, frame | 5.5 ms | 3.8 ms |
+  | planet hold, fps | 180 | 262 |
+  | planet at 500 m/s, frame | 7.4 ms | 5.3 ms |
+  | planet at 1500 m/s, frame | 15.4 ms | 11.9 ms |
+
+  In a same-process off/on/off capture, resident cells changed the image less than the off/off control did. The only differences were in the sky.
+
+  This is Vulkan only, because the stock DX11 renderer draws voxels itself. Set `SE_VULKAN_VOXEL_RESIDENT=0` to send per-part packets again.
+- The spectator flight reports resident voxel counters per leg (`VoxelCells`: native draws, stale parts, managed parts, commits). With `SE_VULKAN_FLIGHT_RESIDENT_AB=1`, it turns resident cells off, on and off during the planet hold and saves a screenshot in each phase (`Reports/ResidentAB`).
 - Fix Rich HUD windows (such as Anomaly's F2 terminal) and other screen-anchored HUD shaking while motion interpolation is on. The game places these billboards a few centimetres in front of its camera for each update, but Vulkan drew them from the interpolated camera. LDR/PostPP billboards within 2 m of the game camera now follow the drawn camera, as they do on DX11.
 - Reduce stutter when flying fast near planets and asteroids. Each removed voxel mesh scanned every world draw recipe (about 118 µs per removal with 10,000–15,000 recipes); recipes are now indexed by mesh (under 1 µs). In a scripted 1500 m/s flight 150 m above Pertam, the worst frame fell from 2.3 s to 0.84 s. Per-part mesh uploads still make this flight much slower than DX11.
 - Make voxel cell streaming cheaper. Each clipmap update now sends its cell geometry to the renderer in one call, and voxel parts suballocate shared vertex/index pages instead of creating two GPU buffers each. Native time per streamed cell fell from about 0.8 ms to 0.14 ms in the 1500 m/s planet flight, and the worst frame at 500 m/s from about 0.4–0.5 s to 0.2 s. `SE_VULKAN_VOXEL_BATCH=0` and `SE_VULKAN_VOXEL_ARENA=0` restore the previous paths.

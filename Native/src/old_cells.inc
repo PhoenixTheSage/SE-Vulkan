@@ -108,6 +108,9 @@ void emit_cells_now(){emit_cells_into(world.current());apply_cells_emit_counts()
 // names its submission (world.current() depends on the calling thread) and leaves the frame counters to the caller.
 void emit_cells_into(WorldSubmission& out){
     if(!out.queued)throw std::runtime_error("OLD cells must follow the queued world frame");
+    emit_old_cells_into(out);emit_voxels_into(out);
+}
+void emit_old_cells_into(WorldSubmission& out){
     cells.stats=SevkCellStats{sizeof(SevkCellStats),cells.scene.live()};if(!cells.scene.ready())return;
     if(tl_recording_thread)cpu_lap("cells finish");bool counted=!cells.scene.building();cells.scene.finish();if(tl_recording_thread)cpu_lap("cells records");if(!counted)cells_emit_uncounted+=uint32_t(cells.scene.emitted().size());
     const auto& draws=cells.scene.emitted();auto camera=cells.scene.current_frame().camera;

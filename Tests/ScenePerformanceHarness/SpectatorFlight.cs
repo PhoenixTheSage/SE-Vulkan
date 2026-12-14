@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using HarmonyLib;
@@ -11,6 +12,7 @@ using Sandbox;
 using VRage.Game;
 using VRage;
 using VRageMath;
+using VRageRender;
 using ClientPlugin.Rendering;
 using ClientPlugin.Rendering.Scene;
 
@@ -120,11 +122,43 @@ public sealed partial class Plugin
         flightPhaseLegs.Add(new{Leg=flightWindowLeg,totals.Frames,GpuChurn=churn,
             Publications=topology!=null&&legTopology!=null?(long)(topology[5]-legTopology[5]):-1,TopologyCounts=topology,
             PublicationCostsMs=costs!=null&&legCosts!=null?costNames.Take(Math.Min(costs.Length,legCosts.Length)/2).Select((n,i)=>(n,calls:costs[i*2]-legCosts[i*2],ms:(costs[i*2+1]-legCosts[i*2+1])/1e6)).Where(x=>x.calls!=0).ToDictionary(x=>x.n,x=>new{Calls=x.calls,Ms=Math.Round(x.ms,1)}):null,
+            VoxelCells=VoxelCellsLeg(),
             VoxelCalls=totals.Rows.Where(r=>r.Phase.StartsWith("Voxel")&&r.Calls>0).ToDictionary(r=>r.Phase,r=>Math.Round(r.Calls,1)),
             MeanWallMs=totals.Rows.Where(r=>r.WallMs>=.05).OrderByDescending(r=>r.WallMs).ToDictionary(r=>r.Phase,r=>Math.Round(r.WallMs,3)),
             Slowest=tails.Slowest.Select(f=>new{f.Frame.Sequence,f.Frame.FrameWallMs,f.Frame.Gen0Collections,f.Frame.Gen1Collections,f.Frame.Gen2Collections,
                 Phases=f.PhaseWallMs.Select((w,i)=>(w,i)).Where(x=>x.w>=1).OrderByDescending(x=>x.w).ToDictionary(x=>names[x.i],x=>Math.Round(x.w,2))}).ToArray()});
         flightWindowLeg=null;
+    }
+    // Resident voxel cells per leg: native draws and stale parts against the parts managed recorded (a stale part is a
+    // committed cell that did not draw). Separate and not inlined: pinned baseline plugins predate resident cells.
+    long[] voxelCellsAt;
+    object VoxelCellsLeg(){try{return VoxelCellsDelta();}catch(Exception e)when(e is MissingMemberException||e is TypeLoadException){return null;}}
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    long[] VoxelCellsSnapshot()
+    {
+        var backend=(flightRenderer==null?null:BackendField?.GetValue(flightRenderer)) as ClientPlugin.Rendering.Interop.NativeBackend;var voxels=flightRenderer==null?null:voxelsFieldFlight?.GetValue(flightRenderer) as VulkanVoxels;
+        if(backend==null||voxels==null)return null;var stats=backend.GetVoxelCellStats();
+        return new[]{(long)stats.Frames,(long)stats.DrawsTotal,(long)stats.StaleTotal,voxels.ResidentDraws,voxels.ResidentCommits,stats.Cells,stats.Parts};
+    }
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    object VoxelCellsDelta()
+    {
+        var now=VoxelCellsSnapshot();var at=voxelCellsAt;if(now==null||at==null)return null;
+        return new{Frames=now[0]-at[0],NativeDraws=now[1]-at[1],Stale=now[2]-at[2],ManagedParts=now[3]-at[3],Commits=now[4]-at[4],LiveCells=now[5],LiveParts=now[6]};
+    }
+    // SE_VULKAN_FLIGHT_RESIDENT_AB=1: during planet-hold the camera is still; resident cells go off, on, off in the same
+    // process with a full-frame screenshot in each phase, so terrain parity is judged against an off/off control.
+    static readonly bool residentAb=Environment.GetEnvironmentVariable("SE_VULKAN_FLIGHT_RESIDENT_AB")=="1";
+    int residentAbShot=-1;
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void SetResident(bool on)=>VulkanVoxels.ResidentEnabled=on;
+    void ResidentAb(FlightLeg leg,double t)
+    {
+        if(!residentAb||expected!="Vulkan")return;
+        if(leg.Name!="planet-hold"){if(residentAbShot>=0){SetResident(true);residentAbShot=-1;}return;}
+        int phase=Math.Min(2,(int)(t/3));SetResident(phase==1);
+        if(t-phase*3>=2.5&&residentAbShot<phase){residentAbShot=phase;string[] names={"off","on","off-return"};var dir=Path.Combine(reports,"ResidentAB");Directory.CreateDirectory(dir);
+            MyRenderProxy.TakeScreenshot(Vector2.One,Path.Combine(dir,names[phase]+".png"),debug:false,ignoreSprites:false,showNotification:false);}
     }
     // With SE_VULKAN_CPU_DETAIL=1, a slow present interval records the latest completed renderer
     // frame's largest wall phases (pipelined: may be the frame before the one being presented).
@@ -268,8 +302,9 @@ public sealed partial class Plugin
             leg=flightLegs[flightLeg];flightLegAt=now;t=0;
         }
         if(flightWindowLeg!=(leg.Record?leg.Name:null)){CloseFlightWindow();if(leg.Record){flightWindow.Reset();flightWindowLeg=leg.Name;lock(gpuChurn)gpuChurn.Clear();
+            try{voxelCellsAt=VoxelCellsSnapshot();}catch(Exception e)when(e is MissingMemberException||e is TypeLoadException){voxelCellsAt=null;}
             var backend=(flightRenderer==null?null:BackendField?.GetValue(flightRenderer)) as ClientPlugin.Rendering.Interop.NativeBackend;try{legTopology=backend?.GetGpuTopologyCounts();legCosts=backend?.GetGpuCpuCosts();}catch{legTopology=legCosts=null;}}}
-        flightPhase=leg.Name;flightRecording=leg.Record;
+        flightPhase=leg.Name;flightRecording=leg.Record;ResidentAb(leg,t);
         var (position,forward,up)=leg.At(t);
         MySpectator.Static.Position=position;MySpectator.Static.SetTarget(position+forward,up);
     }

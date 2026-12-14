@@ -8,6 +8,7 @@ public sealed partial class NativeBackend
     public sealed class WorldRecipe
     {
         internal NativeBackend Owner;internal bool Alive;internal ulong Handle;internal RecipeKey Key;
+        public ulong NativeHandle=>Handle;
     }
     internal struct RecipeKey:IEquatable<RecipeKey>
     {

@@ -1351,3 +1351,46 @@ The planet costs about 6,900 extra packets a frame, at roughly 350 ns each acros
 **Where the time can come from.**
 - **Shared per-cell constants.** Write one block per cell and layout instead of one per part (about 12× fewer). Native must then accept repeated object spans: `queue_world_recipes` requires `object_offset == cursor`, and old cells, the indirect plan and the GPU object upload assume one span per draw.
 - **GPU-resident voxel cells.** Like the resident GPU scene for grids: cells change only when the clipmap changes, so steady frames would send no voxel packets. This needs camera-relative transforms on the GPU and GPU culling of cells.
+
+### Resident voxel cells (first stage), 2026-12-14
+
+Voxel shaders (triplanar material arrays, spherize) cannot join the GPU-opaque indirect families. The first stage therefore follows the old-cells pattern:
+- Native keeps each cell's parts (recipe and layout, `sevk_voxel_cells_queue` commits). It writes the object constants from a registered layout (`sevk_voxel_layout`).
+- Native appends the draws in the cell-emission job, after the queued world.
+- Managed keeps the per-cell cull, cascades, foliage and visibility. It sends one 128-byte record per drawn cell.
+- A cell recommits when it is applied, when the material group version changes, or when a part recipe dies.
+- A record for a cell that is missing, or whose recipe is no longer alive, draws nothing and counts as stale.
+
+GPU culling of cells can later run on top of this table.
+
+**Tests.** `VoxelGpuTests` compares resident pixels with the packet path, and they match exactly for:
+- single, triple and scaled-LOD materials
+- shadows, dither and spherize
+
+It also checks the counters, that a cell needs no recommit, and that a removed cell draws nothing. `WorldPassGpuTests`, `EnvironmentGpuTests` and `GpuSceneLiveTests` (183 checks) pass.
+
+**Flight** (`Vulkan-0a638efa…`, CPU detail; before = `Vulkan-ce621370…` and the 2026-12-14 breakdown above):
+
+| per frame | before | resident |
+|---|---|---|
+| planet-hold frame | 5.5 ms | 3.77 ms |
+| planet-hold `StageGate` | 1.63 ms | 0.16 ms |
+| planet-hold `VoxelsAndBillboards` | 1.87 ms | 0.77 ms |
+| planet-500 frame | 7.4 ms | 5.33 ms |
+| planet-1500 frame | 15.4 ms | 11.9 ms |
+| planet-1500 `VoxelEmit` | 4.82 ms | 3.74 ms |
+| planet-1500 `StageGate` | 3.55 ms | 0.23 ms |
+| rock-hold frame | 3.2 ms | 3.03 ms |
+
+**Counters** (`VoxelCells` per leg, `Vulkan-563b5b3f…`):
+- Native draws match the parts managed recorded, to within one frame's worth at the leg boundaries.
+- Stale parts: 0 on every leg.
+- Commits: 0 while holding, 27,444 at 500 m/s, 18,593 at 1500 m/s.
+
+**Pixels.**
+- Same-process paused off/on/off (`Compare-GpuOwnership.ps1 -Property VoxelResidentEnabled`, `Vulkan-e7ebee15…`): 446 changed channel values for resident against 207 for the control.
+- Flight planet-hold off/on/off (`SE_VULKAN_FLIGHT_RESIDENT_AB=1`, `Vulkan-83e484c7…`): 881 pixels over 8 levels for resident against 7,035 for off/off. Every difference is in the sky (clouds) or on the moving HUD marker.
+
+**Foliage at 1500 m/s.** The flight's `fol` column rose from about 2.3 s to 4.3 s per leg with the same number of `Generate` calls. The first foliage upload of a frame joins the previous launch (`BeforeResourceChange`). `Draw` now reaches that join earlier, so the wait moved into the foliage timer. The frame itself fell by 3.5 ms.
+
+**Still open.** At 1500 m/s, frames over 50 ms add up to about 2.7 s (DX11: 6.5 s), and the median frame is 9.4 ms. Foliage generation and cell commits are the largest remaining voxel costs in that leg. DX11 holds the planet at a 1.1 ms median.

@@ -984,6 +984,9 @@ struct Renderer {uint32_t recipe_generation=1;
     LightTileState light_tiles;
     PassGpuState pass_scene;
     struct CellState {old_cells::Scene scene;std::unique_ptr<native_pass::ViewJobs> jobs;SevkCellStats stats{sizeof(SevkCellStats)};} cells;
+    // Resident voxel cells (voxel_cells.inc): the committed parts per cell and the frame's records.
+    struct VoxelState {std::array<SevkVoxelLayout,2> layouts{};std::array<bool,2> layout_ready{};std::unordered_map<uint64_t,std::vector<SevkVoxelPart>> cells;uint32_t parts{};
+        std::vector<SevkVoxelRecord> records;bool pending{};struct Item{const SevkVoxelRecord* record;uint32_t layout,object_at;};std::vector<Item> items;SevkVoxelCellStats stats{sizeof(SevkVoxelCellStats)};} voxels;
     bool deferred_cell_emission{},cells_emit_pending{},async_cell_emission{true},cells_emit_async{};sevk_jobs::Group cells_emit_job;uint32_t cells_emit_uncounted{};
     EnvironmentState environment;
     std::array<UploadSlot,2> upload_slots{}; uint32_t upload_index{};
@@ -2728,6 +2731,7 @@ struct Renderer {uint32_t recipe_generation=1;
 #include "world_render.inc"
 #include "world_recipes.inc"
 #include "old_cells.inc"
+#include "voxel_cells.inc"
 #include "world_models.inc"
 #include "light_tiles.inc"
 #include "lighting_generations.inc"
@@ -3604,6 +3608,7 @@ int32_t SEVK_CALL sevk_set_light_tiles(void* ctx,uint32_t enabled){return call(c
 int32_t SEVK_CALL sevk_get_light_tile_stats(void* ctx,SevkLightTileStats* stats){return call(ctx,[&](Renderer& r){if(!stats||stats->size!=sizeof(*stats)||stats->abi_version!=SEVK_ABI_VERSION)throw std::runtime_error("light tile stats ABI mismatch");*stats=r.light_tiles.stats;return 0;});}
 #include "native_pass_exports.inc"
 #include "old_cells_exports.inc"
+#include "voxel_cells_exports.inc"
 int32_t SEVK_CALL sevk_critical_begin(void* ctx,uint32_t stride){return call(ctx,[&](Renderer& r){if(r.recording||stride>1024)throw std::runtime_error("invalid critical sample stride");r.critical.begin(stride);return 0;});}
 // Tickets travel with a managed launch record. Profiling handoff uses only the
 // profiler mutex: waiting on the API/recording gate here would serialize the

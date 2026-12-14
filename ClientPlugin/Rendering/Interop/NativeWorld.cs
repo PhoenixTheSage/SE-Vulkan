@@ -351,7 +351,8 @@ public sealed partial class NativeBackend
     {
         if(frame==null || frame.Length!=1280 || projection==null || projection.Length!=16 || inverse==null || inverse.Length!=16)throw new ArgumentException("Invalid stock frame matrices/constants.");
         FinalizeModelBatches();NotePacketSignature();
-        if(E.WorldPackets.Count==0){Check(WorldApi.Queue(context,frame,(uint)frame.Length,projection,inverse,null,0),context);QueueMainOrder();QueueNativeModels();QueueTransparency();QueueDecals();QueueHighlights();QueueShadowExclusions();return;}
+        // No managed packets: resident voxel cells (and pending OLD cells) still emit after the empty world queue.
+        if(E.WorldPackets.Count==0){Check(WorldApi.Queue(context,frame,(uint)frame.Length,projection,inverse,null,0),context);QueueMainOrder();QueueNativeModels();QueueVoxelCells();EmitCells();QueueTransparency();QueueDecals();QueueHighlights();QueueShadowExclusions();return;}
         if(RetainedSubmissionEnabled && !ObjectRetentionEnabled){QueueWorldBlob(frame,projection,inverse);return;}
         long packedAt=PacketProfilingEnabled?System.Diagnostics.Stopwatch.GetTimestamp():0;
         if(drawScratch.Length<E.WorldPackets.Count)drawScratch=new NativeWorldDraw[E.WorldPackets.Count];
@@ -406,6 +407,7 @@ public sealed partial class NativeBackend
 #endif
         return recycled;}
     private void ClearWorldPackets(){
+        E.VoxelRecordCount=0;
         using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.ClearExclusions)){ShadowExclusions=Array.Empty<NativeShadowExclusion>();if(WorldReady)QueueShadowExclusions();}
         using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.ClearRecycle)){
             // The blob pack already collected this frame's blocks while they were hot, unless packets changed since.

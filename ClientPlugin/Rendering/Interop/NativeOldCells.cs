@@ -76,6 +76,6 @@ public sealed partial class NativeBackend
     }
     public unsafe void PublishCells(NativeCellResult[] results,int count){fixed(NativeCellResult* r=results)Check(CellSymbol(ref cellsPublish,"sevk_cells_publish")(context,(IntPtr)r,(uint)count),context);CellEmissionPending=true;}
     public void CancelCells(){CellEmissionPending=false;Check(CellSymbol(ref cellsCancel,"sevk_cells_cancel")(context),context);}
-    void EmitCells(){if(!CellEmissionPending)return;CellEmissionPending=false;Check(CellSymbol(ref cellsEmit,"sevk_cells_emit")(context),context);}
+    void EmitCells(){if(!CellEmissionPending&&!voxelEmissionPending)return;CellEmissionPending=false;voxelEmissionPending=false;Check(CellSymbol(ref cellsEmit,"sevk_cells_emit")(context),context);}
     public NativeCellStats GetCellStats(){var stats=new NativeCellStats{Size=32};Check(CellSymbol(ref cellsStats,"sevk_cells_stats")(context,ref stats),context);return stats;}
 }

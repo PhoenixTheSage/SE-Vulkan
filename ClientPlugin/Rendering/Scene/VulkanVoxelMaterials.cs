@@ -97,6 +97,8 @@ public sealed class VulkanVoxelMaterials : IDisposable
     readonly HashSet<MyVoxelMaterialTriple> distinctSet=new HashSet<MyVoxelMaterialTriple>(MyVoxelMaterialTriple.Comparer);
     readonly List<MyVoxelMaterialTriple> distinctOrder=new List<MyVoxelMaterialTriple>(),preparedKeys=new List<MyVoxelMaterialTriple>();
     int groupVersion,preparedVersion=-1;
+    // Changes whenever a group is created or removed: material ids resolved before may no longer hold.
+    public int GroupVersion=>groupVersion;
     public void Prepare(IEnumerable<MyVoxelMaterialTriple> triples)
     {
         distinctSet.Clear();distinctOrder.Clear();foreach(var triple in triples)if(distinctSet.Add(triple))distinctOrder.Add(triple);

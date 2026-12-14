@@ -37,6 +37,8 @@ public sealed partial class NativeBackend
         // sealed at its end, which stage B flushes with this frame's main order.
         internal readonly List<ModelBatch> ActiveModelBatches=new();
         internal byte[][] RecycleBlocks=Array.Empty<byte[]>(),RecycleSpare=Array.Empty<byte[]>();
+        // Resident voxel cells: this frame's drawn-cell records (NativeVoxelCells).
+        internal NativeVoxelRecord[] VoxelRecords=Array.Empty<NativeVoxelRecord>();internal int VoxelRecordCount;
         internal readonly List<MainOwnerOrder> ResidentSets=new();internal readonly List<uint> ResidentRemovals=new();
     }
     [ThreadStatic]static FrameEmission boundEmission;
