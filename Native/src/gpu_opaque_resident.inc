@@ -1,4 +1,6 @@
-static_assert(sizeof(SevkGpuSceneActor)==696);static_assert(sizeof(SevkGpuRootPose)==112);
+static_assert(sizeof(SevkGpuSceneActor)==696);
+// Owner of published slots that hold no registered actor (spares and in-place tombstones); they are invisible.
+static constexpr uint32_t gpu_tombstone_owner=UINT32_MAX;static_assert(sizeof(SevkGpuRootPose)==112);
 uint64_t register_gpu_scene_model(const SevkPassPart* parts,uint32_t count,uint32_t old,const SevkOldPartOrder* orders=nullptr){
     if(recording||!opaque_caps.enabled||old>1||!parts||!count||count>4096)throw std::runtime_error("invalid resident GPU model registration");gpu_scene::Model model;model.old=old!=0;
     for(uint32_t i=0;i<count;i++){auto& p=parts[i];auto found=world.meshes.find(p.mesh);if(p.reserved||p.flags>15||found==world.meshes.end()||uint64_t(p.first)+p.count>found->second.index_count||p.shader>=(old?2592u:20u) || (old && world_unfade(p.shader)>=32))throw std::runtime_error("invalid resident model geometry/state");
@@ -32,14 +34,32 @@ void publish_gpu_scene(uint32_t views,uint32_t references,uint32_t draws){
     // Preflight retained source identity before allocating a new topology. These
     // are shared world allocations, never copied geometry for another consumer.
     for(auto& family:upload.source.families)for(auto& model:family->levels)for(auto& part:model->parts){auto it=world.meshes.find(part.geometry.mesh);if(it==world.meshes.end()||it->second.ray_stamp!=part.geometry.generation||(uint64_t)it->second.vertices.handle!=part.geometry.vertex_page||(uint64_t)it->second.indices.handle!=part.geometry.index_page)throw std::runtime_error("resident model geometry generation changed");}
-    if(!references||!draws){uint64_t refs=0,commands=upload.parts.size()*2ull;for(auto& actor:upload.actors){auto& f=upload.families[actor.family];uint32_t colour=0,depth=0;for(uint32_t lod=0;lod<=f.threshold_count;lod++){uint32_t c=0,d=0;for(uint32_t p=f.first_part;p<f.first_part+f.part_count;p++)if(upload.parts[p].lod==lod){c+=bool(upload.parts[p].flags&2);d+=bool(upload.parts[p].flags&1);}colour=std::max(colour,c);depth=std::max(depth,d);}refs+=(actor.flags&2)?uint64_t(std::max(colour,depth))*2*views:uint64_t(colour)*8+uint64_t(depth)*(views>7?views-7:views);if(actor.flags&2)commands+=f.part_count*2ull;}if(refs>UINT32_MAX||commands>UINT32_MAX)throw std::runtime_error("resident capacity overflow");references=std::max(1u,uint32_t(refs));draws=std::max(1u,uint32_t(commands));}
+    // Spare slots and source rows let later frames add and remove actors in place (gpu_scene_place_members)
+    // instead of republishing the whole topology. Each spare copies a live actor's family, so its reserved
+    // capacity follows the population; it is invisible, owned by no registered actor, and casts nothing.
+    resident.free_slots.clear();uint32_t live=uint32_t(upload.actors.size());uint32_t spares=0;
+    const size_t live_objects=upload.objects.size(),live_updates=upload.appearance_updates.size(),live_sources=upload.sources.size();
+    // Only with derived capacity: a caller that sizes references/draws itself gets exactly its actors.
+    if(gpu_resident_deltas&&gpu_in_place&&!references&&!draws){const char* v=std::getenv("SE_VULKAN_GPU_OPAQUE_SPARE_SLOTS");spares=v?uint32_t(std::strtoul(v,nullptr,10)):std::max(64u,live/4);spares=std::min(spares,live<8192u?8192u-live:0u);}
+    for(uint32_t k=0;k<spares;k++){uint32_t from=k%live;auto a=upload.actors[from];a.flags&=~(1u|8u|16u);a.owner=gpu_tombstone_owner;a.generation=resident.registry.reserve_generation();a.hidden_views[0]=a.hidden_views[1]=0;a.appearance_count=0;
+        uint32_t index=uint32_t(upload.actors.size());upload.actors.push_back(a);upload.handles.push_back(0);upload.selectors.push_back({});upload.source.actors.push_back({});
+        upload.objects.insert(upload.objects.end(),upload.objects.begin()+size_t(from)*128,upload.objects.begin()+size_t(from)*128+128);upload.appearance_updates.push_back({index,uint32_t(upload.appearances.size()),0,0});resident.free_slots.push_back(index);}
+    resident.source_used=uint32_t(upload.sources.size()/64);if(spares)upload.sources.resize(upload.sources.size()+64ull*std::max<uint64_t>(1024,resident.source_used/2));
+    bool derived=!references||!draws;
+    auto derive=[&]{uint64_t refs=0,commands=upload.parts.size()*2ull;for(auto& actor:upload.actors){auto& f=upload.families[actor.family];uint32_t colour=0,depth=0;for(uint32_t lod=0;lod<=f.threshold_count;lod++){uint32_t c=0,d=0;for(uint32_t p=f.first_part;p<f.first_part+f.part_count;p++)if(upload.parts[p].lod==lod){c+=bool(upload.parts[p].flags&2);d+=bool(upload.parts[p].flags&1);}colour=std::max(colour,c);depth=std::max(depth,d);}refs+=(actor.flags&2)?uint64_t(std::max(colour,depth))*2*views:uint64_t(colour)*8+uint64_t(depth)*(views>7?views-7:views);}{std::vector<uint32_t> olds(upload.families.size());for(auto& actor:upload.actors)if(actor.flags&2)++olds[actor.family];for(uint32_t f=0;f<olds.size();f++)commands+=upload.families[f].part_count*2ull*old_range_slots(olds[f],spares!=0);}if(refs>UINT32_MAX||commands>UINT32_MAX)throw std::runtime_error("resident capacity overflow");references=std::max(1u,uint32_t(refs));draws=std::max(1u,uint32_t(commands));};
+    if(derived){derive();
+        // Spares never cost the publication: past the reference or argument storage limits, publish without them.
+        if(spares&&(references>gpu_opaque::storage_range/128-1||uint64_t(draws)*views>gpu_opaque::storage_range/32)){spares=0;resident.free_slots.clear();
+            upload.actors.resize(live);upload.handles.resize(live);upload.selectors.resize(live);upload.source.actors.resize(live);upload.objects.resize(live_objects);upload.appearance_updates.resize(live_updates);upload.sources.resize(live_sources);derive();}
+        // Headroom so in-place additions heavier than the actors they replace still fit, within the storage limits.
+        if(spares){references=uint32_t(std::min<uint64_t>(uint64_t(references)*5/4+1024,gpu_opaque::storage_range/128-1));draws=uint32_t(std::min<uint64_t>(uint64_t(draws)*5/4+256,gpu_opaque::storage_range/32/std::max(1u,views)));}}
     SevkOpaqueReferenceConfig config{};config.size=sizeof(config);config.abi_version=SEVK_ABI_VERSION;config.actor_count=uint32_t(upload.actors.size());config.family_count=uint32_t(upload.families.size());config.part_count=uint32_t(upload.parts.size());config.view_count=views;config.source_count=uint32_t(upload.sources.size()/64);config.reference_capacity=references;config.draw_capacity=draws;config.reserved=uint32_t(upload.batches.size());config.actors=upload.actors.data();config.families=upload.families.data();config.parts=upload.parts.data();config.source_instances=upload.sources.data();config.material_textures=upload.textures.data();config.material_count=uint32_t(upload.textures.size());
-    init_opaque_reference(config,true);set_opaque_stock_batches(upload.batches.data(),uint32_t(upload.batches.size()),upload.part_meshes.data(),uint32_t(upload.part_meshes.size()),upload.objects.data(),uint32_t(upload.objects.size()));
+    gpu_range_headroom=spares!=0;try{init_opaque_reference(config,true);}catch(...){gpu_range_headroom=false;throw;}gpu_range_headroom=false;set_opaque_stock_batches(upload.batches.data(),uint32_t(upload.batches.size()),upload.part_meshes.data(),uint32_t(upload.part_meshes.size()),upload.objects.data(),uint32_t(upload.objects.size()));
     update_opaque_reference_appearances(upload.appearance_updates.data(),uint32_t(upload.appearance_updates.size()),upload.appearances.data(),uint32_t(upload.appearances.size()));
     for(uint32_t i=0;i<upload.selectors.size();i++)std::memcpy(static_cast<uint8_t*>(opaque_reference.selectors.mapped)+i*sizeof(SevkOpaqueSelector),&upload.selectors[i],sizeof(SevkOpaqueSelector));check(vmaFlushAllocation(allocator,opaque_reference.selectors.memory,0,opaque_reference.selectors.bytes),"publish resident selector handoff");
     resident.group_actors.clear();resident.queries.clear();for(uint32_t i=0;i<upload.source.actors.size();i++){auto& actor=upload.source.actors[i];if(actor.input.group){auto& members=resident.group_actors[actor.input.group];if(members.empty())resident.queries.push_back({actor.input.group,0,actor.input.input.owner,0});members.push_back(i);}}
     resident.actor_indices.clear();resident.family_indices.clear();resident.source_offsets.clear();
-    for(uint32_t i=0;i<upload.handles.size();i++)resident.actor_indices.emplace(upload.handles[i],i);
+    for(uint32_t i=0;i<upload.handles.size();i++)if(upload.handles[i])resident.actor_indices.emplace(upload.handles[i],i); // spares hold handle 0
     for(uint32_t i=0;i<upload.source.families.size();i++)resident.family_indices.emplace(upload.source.families[i],i);
     uint32_t source_offset=0;for(auto& source:upload.source.sources){resident.source_offsets.emplace(source,source_offset);source_offset+=uint32_t(source->bytes.size()/64);}
     resident.topology_counts=resident.registry.topology_counts();
@@ -87,6 +107,47 @@ bool gpu_scene_patch_bindings(const std::vector<gpu_scene::ResidentActor>& chang
     for(auto& patch:patches){resident.upload.source.families[patch.family]=patch.replacement;for(auto& slot:r.slots)slot.pending_parts.emplace_back(patch.first,patch.count);}
     return true;
 }
+// In-place membership. Removed actors become invisible tombstone slots, added actors take free slots (a slot
+// that held the same family first, so reserved capacity is unchanged), and new instance sources append into the
+// spare rows of the published source table. Only actor inputs change, through the ordinary per-slot delta path, so
+// no table is replaced and the recording in flight is not waited for. Returns false with nothing changed when a
+// full publication is needed: an unpublished family, no free slot, no source rows, or a capacity limit.
+bool gpu_scene_place_members(const std::vector<gpu_scene::ResidentActor>& changed){
+    auto& resident=gpu_resident;auto& r=opaque_reference;
+    if(!gpu_resident_deltas||!gpu_in_place||!resident.published||!r.initialized)return false;
+    auto& counts=resident.registry.topology_counts();if(counts[0]==resident.topology_counts[0]&&counts[1]==resident.topology_counts[1])return false;
+    ++resident.placement_fallbacks; // undone on success
+    std::vector<std::pair<uint64_t,uint32_t>> removed;for(auto& [h,i]:resident.actor_indices)if(h&&!resident.registry.contains(h))removed.emplace_back(h,i);
+    std::vector<const gpu_scene::ResidentActor*> added;for(auto& a:changed)if(!resident.actor_indices.contains(a.handle))added.push_back(&a);
+    if(added.size()>resident.free_slots.size()+removed.size())return false;
+    std::vector<std::shared_ptr<const gpu_scene::Source>> sources;std::unordered_map<const gpu_scene::Source*,uint32_t> pending;uint64_t rows=resident.source_used;
+    for(auto* a:added){if(!resident.family_indices.contains(a->family))return false;
+        if(a->source&&!resident.source_offsets.contains(a->source)&&!pending.contains(a->source.get())){pending.emplace(a->source.get(),uint32_t(rows));rows+=a->source->bytes.size()/64;sources.push_back(a->source);}}
+    if(rows>r.source_count||(!sources.empty()&&!r.sources.mapped))return false;
+    // Slots: a free slot that held the same family first, then any.
+    std::unordered_map<uint32_t,std::vector<uint32_t>> pool;for(uint32_t i:resident.free_slots)pool[r.actors[i].family].push_back(i);for(auto& [h,i]:removed)pool[r.actors[i].family].push_back(i);
+    std::vector<uint32_t> slots(added.size(),UINT32_MAX);
+    for(size_t k=0;k<added.size();k++){auto found=pool.find(resident.family_indices.at(added[k]->family));if(found!=pool.end()&&!found->second.empty()){slots[k]=found->second.back();found->second.pop_back();}}
+    for(size_t k=0;k<added.size();k++)if(slots[k]==UINT32_MAX)for(auto& [family,list]:pool)if(!list.empty()){slots[k]=list.back();list.pop_back();break;}
+    auto tombstone=[&](const SevkOpaqueActor& from){auto t=from;t.flags&=~(1u|8u|16u);t.owner=gpu_tombstone_owner;t.hidden_views[0]=t.hidden_views[1]=0;t.depth_revision=from.depth_revision+1;return t;};
+    auto prospective=r.actors;for(auto& [h,i]:removed)prospective[i]=tombstone(r.actors[i]);
+    for(size_t k=0;k<added.size();k++){auto& a=*added[k];auto input=a.input.input;input.family=resident.family_indices.at(a.family);
+        input.source_first=a.source?(resident.source_offsets.contains(a.source)?resident.source_offsets.at(a.source):pending.at(a.source.get()))+a.input.source_first:0;input.source_count=a.input.source_count;prospective[slots[k]]=input;}
+    try{validate_opaque_reference_capacity(prospective);}catch(const std::runtime_error&){return false;}
+    --resident.placement_fallbacks;
+    // Commit. New source rows lie beyond every published actor's range, so frames in flight never read them.
+    if(!sources.empty()){for(auto& source:sources){uint32_t at=pending.at(source.get());std::memcpy(static_cast<uint8_t*>(r.sources.mapped)+uint64_t(at)*64,source->bytes.data(),source->bytes.size());
+            std::memcpy(r.source_inputs.data()+uint64_t(at)*64,source->bytes.data(),source->bytes.size());resident.source_offsets.emplace(source,at);}
+        check(vmaFlushAllocation(allocator,r.sources.memory,uint64_t(resident.source_used)*64,(rows-resident.source_used)*64),"flush appended resident sources");resident.source_used=uint32_t(rows);++opaque_source_epoch;}
+    if(!removed.empty()){std::vector<uint32_t> ids;std::vector<SevkOpaqueActor> tombs;std::vector<SevkOpaqueAppearanceUpdate> empty;
+        for(auto& [h,i]:removed){auto t=prospective[i];t.generation=resident.registry.reserve_generation();ids.push_back(i);tombs.push_back(t);empty.push_back({i,0,0,0});
+            gpu_scene_rebind_root(i,gpu_scene::ResidentActor{});resident.upload.source.actors[i]={};resident.upload.actors[i]=t;resident.upload.handles[i]=0;resident.actor_indices.erase(h);}
+        update_opaque_reference_actors(ids.data(),tombs.data(),uint32_t(ids.size()),nullptr,0,true);update_opaque_reference_appearances(empty.data(),uint32_t(empty.size()),nullptr,0);resident.tombstoned+=removed.size();}
+    // Added actors take their slots here; the delta path that follows commits their inputs, objects and appearances.
+    for(size_t k=0;k<added.size();k++){resident.actor_indices[added[k]->handle]=slots[k];resident.upload.handles[slots[k]]=added[k]->handle;}
+    resident.free_slots.clear();for(auto& [family,list]:pool)resident.free_slots.insert(resident.free_slots.end(),list.begin(),list.end());
+    resident.topology_counts[0]=counts[0];resident.topology_counts[1]=counts[1];resident.placed+=added.size();return true;
+}
 bool gpu_scene_can_rebind(const std::vector<gpu_scene::ResidentActor>& changed){
     auto& resident=gpu_resident;auto& counts=resident.registry.topology_counts();
     if(counts[0]!=resident.topology_counts[0]||counts[1]!=resident.topology_counts[1])return false;
@@ -108,8 +169,12 @@ void queue_gpu_scene_frame(const SevkOpaqueFrame& frame,const SevkOpaqueView* vi
         ++latch_waits;latch_wait_us+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-at).count());}
     // Rebinding and publication replace tables the in-flight recording reads (materials, parts, buffers): rare, so
     // they wait for it to end.
-    if(resident.topology!=resident.registry.topology())wait_scene_idle();
+    // In-place membership changes only actor inputs and needs neither. A binding patch or a family/source/group
+    // topology change of a published actor still takes the original path.
     auto changed=resident.registry.changed(resident.revision);
+    bool placed=resident.topology!=resident.registry.topology()&&gpu_scene_place_members(changed);
+    bool patch=!placed;if(placed)for(auto& actor:changed)if(!resident.family_indices.contains(actor.family)){patch=true;break;}
+    if(resident.topology!=resident.registry.topology()&&patch)wait_scene_idle();
     if(resident.topology!=resident.registry.topology()&&(!gpu_resident_deltas||!gpu_scene_can_rebind(changed))){publish_gpu_scene(opaque_reference.view_capacity,0,0);changed=resident.registry.changed(resident.revision);}
     if(!changed.empty()){
         std::unordered_map<uint64_t,uint32_t> indices;{GpuSceneCostScope cost(gpu_scene_costs,GpuSceneCosts::DeltaIndices);if(!gpu_resident_deltas)for(uint32_t i=0;i<resident.upload.handles.size();i++)indices.emplace(resident.upload.handles[i],i);}
@@ -137,5 +202,5 @@ void gpu_scene_visibility(const SevkPassQueryResult* results,uint32_t count){
 }
 void gpu_scene_selector(uint64_t handle,SevkOpaqueSelector& selector){
     if(recording)throw std::runtime_error("selector handoff during recording");auto& resident=gpu_resident;selector=resident.registry.actor(handle).input.selector;
-    if(resident.published){auto found=std::find(resident.upload.handles.begin(),resident.upload.handles.end(),handle);if(found!=resident.upload.handles.end()){wait(next_completion);check(vmaInvalidateAllocation(allocator,opaque_reference.selectors.memory,0,opaque_reference.selectors.bytes),"completed resident selector handoff");selector=static_cast<const SevkOpaqueSelector*>(opaque_reference.selectors.mapped)[found-resident.upload.handles.begin()];resident.registry.selector_handoff(handle,selector);}}
+    if(resident.published){auto found=resident.actor_indices.find(handle);if(found!=resident.actor_indices.end()){wait(next_completion);check(vmaInvalidateAllocation(allocator,opaque_reference.selectors.memory,0,opaque_reference.selectors.bytes),"completed resident selector handoff");selector=static_cast<const SevkOpaqueSelector*>(opaque_reference.selectors.mapped)[found->second];resident.registry.selector_handoff(handle,selector);}}
 }

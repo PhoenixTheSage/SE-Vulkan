@@ -56,7 +56,8 @@ static unsafe void ResidentDeltaChecks(NativeBackend backend,Func<byte[]> draw,A
     byte[] Source(float x){var bytes=new byte[64];BitConverter.GetBytes(1f).CopyTo(bytes,0);BitConverter.GetBytes(1f).CopyTo(bytes,20);BitConverter.GetBytes(1f).CopyTo(bytes,40);BitConverter.GetBytes(x).CopyTo(bytes,12);return bytes;}
     var sa=Source(0);var sb=Source(.5f);var constants=WorldConstants.Object(library.Load(WorldShaderVariants.Materials.Single(v=>v.Id==2).Vertex).Layout,MatrixD.CreateTranslation(0,0,-5),Vector3.One,Vector3.Zero,0,0);
     byte[] OldOracle(byte[] source,out float[] depth){backend.BeginPacketCollection();backend.AddWorldPacket(2,3,10,11,12,0,constants,source,1,0,1,new Vector3(0,0,-5),2,false);var image=draw();depth=backend.ReadbackShadow(0,256);return image;}
-    var oldFirst=OldOracle(sa,out var oldFirstDepth);var oldSecond=OldOracle(sb,out var oldSecondDepth);check(!oldFirst.SequenceEqual(oldSecond),"source rebind fixture has distinct transforms");
+    var oldFirst=OldOracle(sa,out var oldFirstDepth);var oldSecond=OldOracle(sb,out var oldSecondDepth);
+    var sc=Source(.25f);var oldThird=OldOracle(sc,out var oldThirdDepth);backend.BeginPacketCollection();var none=draw();check(!none.SequenceEqual(oldFirst)&&!oldThird.SequenceEqual(oldFirst),"in-place membership fixture has distinct images");check(!oldFirst.SequenceEqual(oldSecond),"source rebind fixture has distinct transforms");
     var oldPart=new NativePassPart{Mesh=3,Color=10,Normal=11,Extensions=12,First=0,Count=3,Material=10,Shader=2,Flags=2|8};
     var oldModel=backend.RegisterGpuModel(new[]{oldPart},true);var oldFamily=backend.RegisterGpuFamily(Array.Empty<float>(),new[]{oldModel});var sourceA=backend.RegisterGpuSource(sa,false);var sourceB=backend.RegisterGpuSource(sb,false);
     actor=new(){Family=oldFamily,Source=sourceA,SourceCount=1,Input=input,Selector=new(){Other=-1}};actor.Input.Owner=12000;actor.Input.Flags|=2;actor.Input.Inverse[0]=actor.Input.Inverse[5]=actor.Input.Inverse[10]=1;
@@ -64,6 +65,31 @@ static unsafe void ResidentDeltaChecks(NativeBackend backend,Func<byte[]> draw,A
     dormant=actor;dormant.Handle=0;dormant.Input.Owner=12001;dormant.Input.Flags&=~1u;dormant.Source=sourceB;backend.RegisterGpuActor(ref dormant,Array.Empty<NativeGpuOpaqueAppearance>());backend.PublishGpuScene(2,0,0);
     check(Frame().SequenceEqual(oldFirst),"resident source initial image matches OLD control");publications=backend.GetGpuTopologyCounts()[5];
     for(int turn=0;turn<4;turn++){actor.Source=turn%2==0?sourceB:sourceA;backend.UpdateGpuActors(new[]{actor},Array.Empty<NativeGpuOpaqueAppearance>());for(int slot=0;slot<2;slot++){check(Frame().SequenceEqual(turn%2==0?oldSecond:oldFirst),"resident source rebind matches OLD colour in slot "+slot);check(backend.ReadbackShadow(0,256).SequenceEqual(turn%2==0?oldSecondDepth:oldFirstDepth),"resident source rebind matches OLD depth in slot "+slot);}}
-    if(deltas)check(backend.GetGpuTopologyCounts()[5]==publications,"existing source rebind retains publication and GPU selectors");backend.ClearGpuScene();
+    if(deltas)check(backend.GetGpuTopologyCounts()[5]==publications,"existing source rebind retains publication and GPU selectors");
+    if(deltas&&Environment.GetEnvironmentVariable("SE_VULKAN_GPU_OPAQUE_IN_PLACE")!="0"){
+        // In-place membership: a removal leaves an invisible slot, and an actor of a published family takes a spare
+        // slot, appending its new instance source, without republishing.
+        backend.RemoveGpuResource(2,actor.Handle);
+        for(int slot=0;slot<2;slot++)check(Frame().SequenceEqual(none),"in-place removal leaves no geometry in slot "+slot);
+        var sourceC=backend.RegisterGpuSource(sc,false);var added=actor;added.Handle=0;added.Input.Owner=12002;added.Source=sourceC;added.Handle=backend.RegisterGpuActor(ref added,Array.Empty<NativeGpuOpaqueAppearance>());
+        for(int slot=0;slot<2;slot++){check(Frame().SequenceEqual(oldThird),"in-place addition with an appended source matches OLD colour in slot "+slot);check(backend.ReadbackShadow(0,256).SequenceEqual(oldThirdDepth),"in-place addition matches OLD depth in slot "+slot);}
+        for(int turn=0;turn<6;turn++){backend.RemoveGpuResource(2,added.Handle);added.Handle=0;added.Input.Owner=(uint)(12010+turn);added.Source=turn%2==0?sourceA:sourceC;added.Handle=backend.RegisterGpuActor(ref added,Array.Empty<NativeGpuOpaqueAppearance>());
+            check(Frame().SequenceEqual(turn%2==0?oldFirst:oldThird)&&Frame().SequenceEqual(turn%2==0?oldFirst:oldThird),"in-place remove/add churn matches OLD colour, turn "+turn);}
+        check(backend.GetGpuTopologyCounts()[5]==publications,"in-place membership changes retain the publication");
+        // Several additions in one frame each take their own slot, and spare slots never count as removed actors.
+        // Run with SE_VULKAN_GPU_OPAQUE_SPARE_SLOTS=1 too: then every free slot is needed (or the publication falls back).
+        backend.RemoveGpuResource(2,added.Handle);check(Frame().SequenceEqual(none),"in-place removal before a multi-addition frame");
+        // Hidden actors interleave with the visible one, so any slot collision leaves the visible actor overwritten.
+        var hidden=new ulong[2];for(int h=0;h<2;h++){if(h==1){added.Handle=0;added.Input.Owner=12030;added.Source=sourceC;added.Handle=backend.RegisterGpuActor(ref added,Array.Empty<NativeGpuOpaqueAppearance>());}
+            var extra=added;extra.Handle=0;extra.Input.Owner=(uint)(12020+h);extra.Input.Flags&=~1u;extra.Source=sourceA;hidden[h]=backend.RegisterGpuActor(ref extra,Array.Empty<NativeGpuOpaqueAppearance>());}
+        check(Frame().SequenceEqual(oldThird)&&Frame().SequenceEqual(oldThird),"three in-place additions in one frame take separate slots");
+        foreach(var h in hidden)backend.RemoveGpuResource(2,h);publications=backend.GetGpuTopologyCounts()[5];
+        // A family that is not published yet falls back to one full publication.
+        var freshModel=backend.RegisterGpuModel(new[]{oldPart},true);var freshFamily=backend.RegisterGpuFamily(Array.Empty<float>(),new[]{freshModel});
+        backend.RemoveGpuResource(2,added.Handle);var fresh=actor;fresh.Handle=0;fresh.Input.Owner=12100;fresh.Family=freshFamily;fresh.Source=sourceB;fresh.Handle=backend.RegisterGpuActor(ref fresh,Array.Empty<NativeGpuOpaqueAppearance>());
+        check(Frame().SequenceEqual(oldSecond)&&Frame().SequenceEqual(oldSecond),"unpublished family republishes and matches OLD colour");
+        check(backend.GetGpuTopologyCounts()[5]==publications+1,"unpublished family costs exactly one publication");
+    }
+    backend.ClearGpuScene();
 }
 }

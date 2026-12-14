@@ -104,7 +104,7 @@ void init_opaque_reference(const SevkOpaqueReferenceConfig& c,bool shared_geomet
         s.ranges.resize(s.batch_count);uint64_t total=0;std::vector<uint32_t> old_counts(c.family_count);
         if(gpu_resident_deltas)for(auto& actor:s.actors)if(actor.flags&2)++old_counts[actor.family];
         for(auto& part:s.part_inputs){uint64_t capacity=2;
-            if(gpu_resident_deltas)capacity+=2ull*old_counts[part.family];else for(auto& actor:s.actors)if((actor.flags&2)&&actor.family==part.family)capacity+=2;
+            if(gpu_resident_deltas)capacity+=2ull*old_range_slots(old_counts[part.family],gpu_range_headroom);else for(auto& actor:s.actors)if((actor.flags&2)&&actor.family==part.family)capacity+=2;
             if(capacity>UINT32_MAX-s.ranges[part.reserved].capacity)throw std::runtime_error("opaque batch capacity overflow");s.ranges[part.reserved].capacity+=uint32_t(capacity);}
         for(auto& range:s.ranges){if(range.capacity>opaque_caps.max_draw_count)throw std::runtime_error("opaque batch exceeds device indirect-count limit");range.first=uint32_t(total);total+=range.capacity;if(total>s.draw_capacity)throw std::runtime_error("opaque batch ranges exceed argument arena");}
         for(auto& part:s.part_inputs){auto& range=s.ranges[part.reserved];part.draw_first=range.first;part.draw_capacity=range.capacity;}}

@@ -19,7 +19,17 @@ public sealed partial class VulkanScene {
     readonly Dictionary<ulong,HashSet<string>> gpuFamilyMaterials=new();
     readonly Dictionary<(VulkanModel,bool),HashSet<string>> gpuRelevantMaterials=new();
     readonly HashSet<uint> gpuPreviousExclusions=new();
-    bool gpuActive,gpuTopologyDirty;ulong gpuIdentitySource;uint gpuEpoch,gpuViewCapacity;
+    bool gpuActive,gpuTopologyDirty,gpuPublished;ulong gpuIdentitySource;uint gpuEpoch,gpuViewCapacity;
+    // In-place membership (native gpu_scene_place_members): adding or removing an actor of an already published
+    // family reuses a spare slot, so only the first publication, view growth or a native fallback republishes.
+    // SE_VULKAN_GPU_OPAQUE_IN_PLACE=0 restores a full republication on every membership change.
+    public static bool GpuInPlaceMembership {get;}=System.Environment.GetEnvironmentVariable("SE_VULKAN_GPU_OPAQUE_IN_PLACE")!="0";
+    // A new family needs one full republication. Actors of families not yet placed wait (drawn by the CPU/native
+    // pass path) and register together every GpuRegisterInterval frames, so a stream of new models costs one
+    // republication per window instead of one per frame. The first publication is never deferred. SE_VULKAN_GPU_OPAQUE_REGISTER_FRAMES=1 registers at once.
+    public static int GpuRegisterInterval {get;set;}=int.TryParse(System.Environment.GetEnvironmentVariable("SE_VULKAN_GPU_OPAQUE_REGISTER_FRAMES"),out int frames)?Math.Max(1,frames):8;
+    readonly HashSet<ActorData> gpuDeferred=new();readonly HashSet<ulong> gpuPlacedFamilies=new();int gpuRegisterFrames;
+    public long GpuDeferredRegistrations{get;private set;}
     public bool GpuOpaqueOwnershipEnabled {get;set;}=true;
     public bool GpuSparseAppearanceEnabled {get;set;}=System.Environment.GetEnvironmentVariable("SE_VULKAN_GPU_OPAQUE_SPARSE_APPEARANCE")=="1";
     bool gpuSparseActive;
@@ -145,12 +155,15 @@ public sealed partial class VulkanScene {
         if(gpuSparseActive!=GpuSparseAppearanceEnabled){gpuSparseActive=GpuSparseAppearanceEnabled;foreach(var actor in buildActors.Values){actor.GpuBindingDirty=true;actor.GpuAppearanceDirty=true;gpuDirty.Add(actor);}}
         if(!backend.SharedModelGeometryEnabled||ShadowSystem==null||!ShadowSystem.StockSchedulingEnabled||!ShadowSystem.StockFittingEnabled||!GroupOcclusionEnabled)throw new InvalidOperationException("GPU opaque scene requires stock shared geometry, shadow policies and root occlusion");
         foreach(uint id in gpuPreviousExclusions)if(!buildLights.Excluded.Contains(id)&&buildActors.TryGetValue(id,out var d))gpuDirty.Add(d);foreach(uint id in buildLights.Excluded)if(!gpuPreviousExclusions.Contains(id)&&buildActors.TryGetValue(id,out var d))gpuDirty.Add(d);gpuPreviousExclusions.Clear();gpuPreviousExclusions.UnionWith(buildLights.Excluded);
+        bool registerNow=!GpuInPlaceMembership||GpuRegisterInterval<=1||++gpuRegisterFrames>=GpuRegisterInterval;if(registerNow){gpuRegisterFrames=0;if(gpuDeferred.Count!=0){gpuDirty.UnionWith(gpuDeferred);gpuDeferred.Clear();}}
         var updates=gpuUpdateList;var appearances=gpuAppearanceList;updates.Clear();appearances.Clear();foreach(var data in gpuDirty){if(BuildFrameOf(data).Destroyed||!buildActors.ContainsKey(data.Id))continue;if(!GpuActorSupported(data)){RemoveGpuActor(data);continue;}
             bool old=KnownStockOldPipeline(data)||data.StaticInstances!=null||data.InstanceBuffer!=uint.MaxValue;uint type=0,count=1;byte[] bytes=null;bool dither=false;if(old){var previous=data.RenderModel;data.RenderModel=data.Model;PrepareInstances(data,out type,out count,out bytes,out dither);data.RenderModel=previous;if(type==1||dither||count==0){RemoveGpuActor(data);continue;}}
             if(data.GpuOwned&&data.GpuOld!=old)RemoveGpuActor(data);
-            try{ulong family=GpuFamily(data,old,type);ulong source=0;if(old){if(bytes==null){if(gpuIdentitySource==0){var identity=new byte[64];BitConverter.GetBytes(1f).CopyTo(identity,0);BitConverter.GetBytes(1f).CopyTo(identity,20);BitConverter.GetBytes(1f).CopyTo(identity,40);gpuIdentitySource=backend.RegisterGpuSource(identity,false);}source=gpuIdentitySource;}else{if(type==3&&Enumerable.Range(0,bytes.Length/64).Any(i=>bytes[i*64+15]!=0)){RemoveGpuActor(data);continue;}if(!gpuSources.TryGetValue(bytes,out source)){source=backend.RegisterGpuSource(bytes,type==3||type==4);gpuSources.Add(bytes,source);}data.GpuSourceBytes=bytes;}}
+            try{ulong family=GpuFamily(data,old,type);
+                if(data.GpuHandle==0&&!registerNow&&gpuPublished&&!gpuPlacedFamilies.Contains(family)){gpuDeferred.Add(data);GpuDeferredRegistrations++;continue;}
+                ulong source=0;if(old){if(bytes==null){if(gpuIdentitySource==0){var identity=new byte[64];BitConverter.GetBytes(1f).CopyTo(identity,0);BitConverter.GetBytes(1f).CopyTo(identity,20);BitConverter.GetBytes(1f).CopyTo(identity,40);gpuIdentitySource=backend.RegisterGpuSource(identity,false);}source=gpuIdentitySource;}else{if(type==3&&Enumerable.Range(0,bytes.Length/64).Any(i=>bytes[i*64+15]!=0)){RemoveGpuActor(data);continue;}if(!gpuSources.TryGetValue(bytes,out source)){source=backend.RegisterGpuSource(bytes,type==3||type==4);gpuSources.Add(bytes,source);}data.GpuSourceBytes=bytes;}}
                 if(data.GpuHandle!=0&&!data.GpuBindingDirty&&!data.GpuAppearanceDirty&&GpuRootPosesActive&&GpuRootCovers(data,BuildFrameOf(data),old,type,family,source,count)){if(GpuRootPosesVerify)VerifyGpuRootPose(data,BuildFrameOf(data));GpuRootSkips++;continue;}
-                if(data.PassHandle!=0)RemoveNativePassActor(data,gpu:false);data.GpuSourceBytes=bytes;var input=GpuInput(data,old,type,family,source,appearances,data.GpuHandle==0||data.GpuBindingDirty||data.GpuAppearanceDirty);input.SourceCount=count;if(data.GpuHandle==0){data.GpuHandle=backend.RegisterGpuActor(ref input,GpuAppearanceArray(),appearances.Count);data.GpuOwned=true;data.GpuOld=old;gpuTopologyDirty=true;TrackGpuVisibleActor(data);SyncIndexMembership(data);}else updates.Add(input);
+                if(data.PassHandle!=0)RemoveNativePassActor(data,gpu:false);data.GpuSourceBytes=bytes;var input=GpuInput(data,old,type,family,source,appearances,data.GpuHandle==0||data.GpuBindingDirty||data.GpuAppearanceDirty);input.SourceCount=count;if(data.GpuHandle==0){data.GpuHandle=backend.RegisterGpuActor(ref input,GpuAppearanceArray(),appearances.Count);data.GpuOwned=true;data.GpuOld=old;gpuTopologyDirty=true;gpuPlacedFamilies.Add(family);TrackGpuVisibleActor(data);SyncIndexMembership(data);}else updates.Add(input);
                 // Same key the traversal would declare for this actor's root, kept resident as for pass-owned actors.
                 if(backend.StableMainOrderEnabled)backend.SetResidentMainOwner(data.Id,(data.Flags&RenderFlags.SkipInMainView)==0?MainGroupKey(data,true):null);data.GpuFamily=family;data.GpuSource=source;data.GpuType=type;data.GpuPoseCount=count;data.GpuPoseFlags=input.Input.Flags;data.GpuPoseGroup=input.Group;data.GpuBindingDirty=false;data.GpuAppearanceDirty=false;data.GpuFallbackReason=null;
             }catch(InvalidOperationException error){data.GpuFallbackReason=error.Message;RemoveGpuActor(data);}
@@ -170,7 +183,7 @@ public sealed partial class VulkanScene {
         // Reserve every cascade/probe role and both roles for current lights.
         // Light growth republishes capacity; it never disables a selected view.
         uint capacity=(uint)Math.Min(64,15+buildLights.Spots.Count*2);
-        if(gpuTopologyDirty||packed.Length>gpuViewCapacity){using var topologyProfile=ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.GpuTopologyPublication);backend.PublishGpuScene(capacity,0,0);gpuViewCapacity=capacity;gpuTopologyDirty=false;}
+        if((gpuTopologyDirty&&(!gpuPublished||!GpuInPlaceMembership))||packed.Length>gpuViewCapacity){using var topologyProfile=ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.GpuTopologyPublication);backend.PublishGpuScene(capacity,0,0);gpuViewCapacity=capacity;gpuPublished=true;}gpuTopologyDirty=false;
         var global=actorLodSettings.Global;var input=new NativeGpuOpaqueFrame{Coefficient=frame.Coefficient,Delta=frame.Delta,Flags=((frame.GlobalFlags&1)!=0?2u:0u)|((frame.GlobalFlags&2)!=0?1u:0u),Selection=(uint)frame.Selection,Epoch=++gpuEpoch,SmoothCameraDistance=frame.SmoothDistance,Hysteresis=global.HisteresisRatio,DeadZone=global.TransitionDeadZoneConst,DeadZoneMult=global.TransitionDeadZoneDistanceMult,MaximumSeconds=global.MaxTransitionInSeconds,MinimumSeconds=global.MinTransitionInSeconds,DistanceAdd=global.ObjectDistanceAdd,DistanceMult=global.ObjectDistanceMult};for(int n=0;n<3;n++)input.Camera[n]=frame.Camera[n];
         backend.SetSpotRedraw(buildLights.SpotStatic,buildLights.SpotDynamic);
         using(ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.NativePassPrepare))
@@ -182,5 +195,5 @@ public sealed partial class VulkanScene {
         }
         using(ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.GpuVisibilityPublication))backend.PublishGpuVisibility(results);
     }
-    void ClearGpuOwnership(){foreach(var data in buildActors.Values)RemoveGpuActor(data);if(gpuActive||gpuFamilies.Count!=0)backend.ClearGpuScene();gpuFamilies.Clear();gpuFamilyMaterials.Clear();gpuRelevantMaterials.Clear();gpuSources.Clear();gpuRoots.Clear();gpuIdentitySource=0;gpuDirty.Clear();gpuPreviousExclusions.Clear();gpuActive=false;gpuTopologyDirty=false;}
+    void ClearGpuOwnership(){foreach(var data in buildActors.Values)RemoveGpuActor(data);if(gpuActive||gpuFamilies.Count!=0)backend.ClearGpuScene();gpuFamilies.Clear();gpuFamilyMaterials.Clear();gpuRelevantMaterials.Clear();gpuSources.Clear();gpuRoots.Clear();gpuIdentitySource=0;gpuDirty.Clear();gpuPreviousExclusions.Clear();gpuActive=false;gpuTopologyDirty=false;gpuPublished=false;gpuDeferred.Clear();gpuPlacedFamilies.Clear();gpuRegisterFrames=0;}
 }

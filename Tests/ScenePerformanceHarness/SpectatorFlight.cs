@@ -28,7 +28,7 @@ public sealed partial class Plugin
     static bool ProductCameraMode => CameraSweepEnabled||FlightEnabled;
 
     // Accumulator slots. Times in Stopwatch ticks, counts in calls; drained at every present.
-    enum Acc { Update, Draw, Plan, Apply, Dispose, Copy, Join, MatCreate, MatPrepare, Foliage, NativeUpload, NativeRemove, DropRecipes, Count }
+    enum Acc { Update, Draw, Plan, Apply, Dispose, Copy, Join, MatCreate, MatPrepare, Foliage, NativeUpload, NativeRemove, DropRecipes, RenderDraw, RenderPresent, GameUpdate, Count }
     static readonly long[] accTicks=new long[(int)Acc.Count],accCalls=new long[(int)Acc.Count];
     static readonly Dictionary<MethodBase,Acc> accOf=new();
     [ThreadStatic] static int voxelDepth;
@@ -43,6 +43,7 @@ public sealed partial class Plugin
         public long[] Ticks,Calls;
         public long MeshUpdates,LodChanges,Groups,ResidentBytes,Recipes;
         public int Gc0,Gc1,Gc2;public double GcPauseMs;
+        public double GameUpdateMaxMs;public string SlowPhases;
     }
     static readonly List<FlightRow> flightRows=new(1<<16);
     static long flightStartTicks;
@@ -50,6 +51,13 @@ public sealed partial class Plugin
     void InstallFlight(Type renderer)
     {
         harmony.Patch(AccessTools.Method(renderer,"Present"),prefix:new HarmonyMethod(typeof(Plugin),nameof(FlightPresent)));
+        // Whole-frame attribution: renderer Draw and Present bodies on the render thread, and the
+        // game's update-thread tick (summed and max since the previous present).
+        void Wall(MethodBase method,Acc slot){if(method==null)throw new Exception("Flight hook target missing for "+slot);accOf[method]=slot;
+            harmony.Patch(method,prefix:new HarmonyMethod(typeof(Plugin),nameof(AccBegin)),postfix:new HarmonyMethod(typeof(Plugin),nameof(AccEnd)));}
+        Wall(AccessTools.Method(renderer,"Draw"),Acc.RenderDraw);
+        Wall(AccessTools.Method(renderer,"Present"),Acc.RenderPresent);
+        Wall(AccessTools.Method(typeof(MySandboxGame),"Update"),Acc.GameUpdate);
         if(expected!="Vulkan")return;
         voxelsFieldFlight=AccessTools.Field(typeof(MyVulkanRender),"voxels");
         var cell=AccessTools.Inner(typeof(VulkanVoxels),"Cell");
@@ -70,6 +78,9 @@ public sealed partial class Plugin
         // Managed half of every kind-3 removal: scans the whole world recipe dictionary.
         Time(AccessTools.Method(typeof(ClientPlugin.Rendering.Interop.NativeBackend),"DropWorldRecipes"),Acc.DropRecipes);
         recipesField=AccessTools.Field(typeof(ClientPlugin.Rendering.Interop.NativeBackend),"worldRecipes");
+        // GPU-resident opaque membership churn: every add/remove republishes the resident topology.
+        var track=AccessTools.Method(typeof(VulkanScene),"TrackGpuVisibleActor");var drop=AccessTools.Method(typeof(VulkanScene),"RemoveGpuActor");
+        if(track!=null&&drop!=null){harmony.Patch(track,prefix:new HarmonyMethod(typeof(Plugin),nameof(GpuActorAdded)));harmony.Patch(drop,prefix:new HarmonyMethod(typeof(Plugin),nameof(GpuActorRemoved)));}
     }
     static void AccBegin(MethodBase __originalMethod,out long __state)
     {
@@ -84,6 +95,43 @@ public sealed partial class Plugin
         if(slot<=Acc.Plan)voxelDepth--;
         if(slot==Acc.Join&&voxelDepth<=0)return;
         Interlocked.Add(ref accTicks[(int)slot],elapsed);Interlocked.Increment(ref accCalls[(int)slot]);
+        if(slot==Acc.GameUpdate){long prior;do prior=Interlocked.Read(ref gameUpdateMax);while(elapsed>prior&&Interlocked.CompareExchange(ref gameUpdateMax,elapsed,prior)!=prior);}
+    }
+    static long gameUpdateMax;
+    static readonly Dictionary<string,long[]> gpuChurn=new();
+    static string ActorModel(object data){var model=Traverse.Create(data).Field("Model").GetValue();return model==null?"(none)":Traverse.Create(model).Field("Name").GetValue<string>()??"(unnamed)";}
+    static void Churn(object data,int which){if(!flightRecording)return;string name;try{name=ActorModel(data);}catch{name="?";}lock(gpuChurn){if(!gpuChurn.TryGetValue(name,out var c))gpuChurn[name]=c=new long[2];c[which]++;}}
+    static void GpuActorAdded(object data)=>Churn(data,0);
+    static void GpuActorRemoved(object data){if(Traverse.Create(data).Field("GpuHandle").GetValue<ulong>()!=0)Churn(data,1);}
+    ulong[] legTopology,legCosts;
+    // Per recorded leg: the renderer's completed frames (all lanes of each frame together), so the
+    // slowest frames keep a consistent phase breakdown. Needs SE_VULKAN_CPU_DETAIL=1.
+    static readonly ClientPlugin.Diagnostics.RendererCpuProfiler.Window flightWindow=new();
+    static string flightWindowLeg;
+    readonly List<object> flightPhaseLegs=new();
+    void CloseFlightWindow()
+    {
+        if(flightWindowLeg==null||!ClientPlugin.Diagnostics.RendererCpuProfiler.Enabled){flightWindowLeg=null;return;}
+        var totals=flightWindow.Capture();var tails=flightWindow.CaptureTails();var names=Enum.GetNames(typeof(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase));
+        var backend=(flightRenderer==null?null:BackendField?.GetValue(flightRenderer)) as ClientPlugin.Rendering.Interop.NativeBackend;ulong[] topology=null,costs=null;
+        try{topology=backend?.GetGpuTopologyCounts();costs=backend?.GetGpuCpuCosts();}catch{}
+        object churn;lock(gpuChurn){churn=gpuChurn.OrderByDescending(e=>e.Value[0]+e.Value[1]).Take(25).ToDictionary(e=>e.Key,e=>new{Added=e.Value[0],Removed=e.Value[1]});gpuChurn.Clear();}
+        string[] costNames={"Snapshot","Capacity","Initialize","InitRanges","InitBuffers","InitPipeline","StockPublication","DeltaIndices","DeltaInputs","DeltaAppearance","FrameValidation","StockGeometry","RecordingMembership","OwnedBindings"};
+        flightPhaseLegs.Add(new{Leg=flightWindowLeg,totals.Frames,GpuChurn=churn,
+            Publications=topology!=null&&legTopology!=null?(long)(topology[5]-legTopology[5]):-1,TopologyCounts=topology,
+            PublicationCostsMs=costs!=null&&legCosts!=null?costNames.Select((n,i)=>(n,calls:costs[i*2]-legCosts[i*2],ms:(costs[i*2+1]-legCosts[i*2+1])/1e6)).Where(x=>x.calls!=0).ToDictionary(x=>x.n,x=>new{Calls=x.calls,Ms=Math.Round(x.ms,1)}):null,
+            MeanWallMs=totals.Rows.Where(r=>r.WallMs>=.05).OrderByDescending(r=>r.WallMs).ToDictionary(r=>r.Phase,r=>Math.Round(r.WallMs,3)),
+            Slowest=tails.Slowest.Select(f=>new{f.Frame.Sequence,f.Frame.FrameWallMs,f.Frame.Gen0Collections,f.Frame.Gen1Collections,f.Frame.Gen2Collections,
+                Phases=f.PhaseWallMs.Select((w,i)=>(w,i)).Where(x=>x.w>=1).OrderByDescending(x=>x.w).ToDictionary(x=>names[x.i],x=>Math.Round(x.w,2))}).ToArray()});
+        flightWindowLeg=null;
+    }
+    // With SE_VULKAN_CPU_DETAIL=1, a slow present interval records the latest completed renderer
+    // frame's largest wall phases (pipelined: may be the frame before the one being presented).
+    static string SlowPhases()
+    {
+        if(!ClientPlugin.Diagnostics.RendererCpuProfiler.Enabled)return "";
+        var snap=ClientPlugin.Diagnostics.RendererCpuProfiler.Capture();
+        return snap.Sequence+":"+string.Join(" ",snap.Rows.Where(r=>r.WallMs>=2).OrderByDescending(r=>r.WallMs).Take(12).Select(r=>r.Phase+"="+r.WallMs.ToString("F1",CultureInfo.InvariantCulture)));
     }
     // The managed NativeBackend wrappers are inlined into the cell code, so Harmony cannot see them.
     // Instead the native function-pointer delegates are replaced with timed pass-throughs. Each call
@@ -132,14 +180,17 @@ public sealed partial class Plugin
         removeField.SetValue(api,WrapNative((Delegate)removeField.GetValue(api),1,ps=>System.Linq.Expressions.Expression.Equal(ps[1],System.Linq.Expressions.Expression.Constant(3u))));
         nativeWrapped=true;
     }
+    static object flightRenderer;
     static void FlightPresent(object __instance)
     {
-        WrapNativeOnce(__instance);
+        flightRenderer=__instance;WrapNativeOnce(__instance);
         long now=Stopwatch.GetTimestamp();
-        if(!flightRecording){lastPresent=now;for(int i=0;i<(int)Acc.Count;i++){Interlocked.Exchange(ref accTicks[i],0);Interlocked.Exchange(ref accCalls[i],0);}return;}
+        if(!flightRecording){lastPresent=now;Interlocked.Exchange(ref gameUpdateMax,0);for(int i=0;i<(int)Acc.Count;i++){Interlocked.Exchange(ref accTicks[i],0);Interlocked.Exchange(ref accCalls[i],0);}return;}
         var row=new FlightRow{T=(now-flightStartTicks)*1000.0/Stopwatch.Frequency,Interval=lastPresent==0?0:(now-lastPresent)*1000.0/Stopwatch.Frequency,Phase=flightPhase,
             Ticks=new long[(int)Acc.Count],Calls=new long[(int)Acc.Count],Gc0=GC.CollectionCount(0),Gc1=GC.CollectionCount(1),Gc2=GC.CollectionCount(2),GcPauseMs=GC.GetTotalPauseDuration().TotalMilliseconds};
-        lastPresent=now;
+        lastPresent=now;row.GameUpdateMaxMs=Interlocked.Exchange(ref gameUpdateMax,0)*1000.0/Stopwatch.Frequency;
+        if(row.Interval>=40)row.SlowPhases=SlowPhases();
+        flightWindow.AddCompleted();
         for(int i=0;i<(int)Acc.Count;i++){row.Ticks[i]=Interlocked.Exchange(ref accTicks[i],0);row.Calls[i]=Interlocked.Exchange(ref accCalls[i],0);}
         if(voxelsFieldFlight?.GetValue(__instance) is VulkanVoxels voxels){row.MeshUpdates=voxels.MeshUpdates;row.LodChanges=voxels.LodChanges;row.Groups=voxels.Materials.ResidentGroups;row.ResidentBytes=voxels.Materials.ResidentBytes;}
         if(backendForRecipes!=null&&recipesField?.GetValue(backendForRecipes) is System.Collections.ICollection recipes)row.Recipes=recipes.Count;
@@ -212,9 +263,11 @@ public sealed partial class Plugin
         var leg=flightLegs[flightLeg];double t=now-flightLegAt;
         if(t>=leg.Duration)
         {
-            if(++flightLeg>=flightLegs.Count){FinishFlight();return;}
+            if(++flightLeg>=flightLegs.Count){CloseFlightWindow();FinishFlight();return;}
             leg=flightLegs[flightLeg];flightLegAt=now;t=0;
         }
+        if(flightWindowLeg!=(leg.Record?leg.Name:null)){CloseFlightWindow();if(leg.Record){flightWindow.Reset();flightWindowLeg=leg.Name;lock(gpuChurn)gpuChurn.Clear();
+            var backend=(flightRenderer==null?null:BackendField?.GetValue(flightRenderer)) as ClientPlugin.Rendering.Interop.NativeBackend;try{legTopology=backend?.GetGpuTopologyCounts();legCosts=backend?.GetGpuCpuCosts();}catch{legTopology=legCosts=null;}}}
         flightPhase=leg.Name;flightRecording=leg.Record;
         var (position,forward,up)=leg.At(t);
         MySpectator.Static.Position=position;MySpectator.Static.SetTarget(position+forward,up);
@@ -227,18 +280,20 @@ public sealed partial class Plugin
         var csv=new StringBuilder();
         csv.Append("t_ms,phase,interval_ms");
         foreach(var name in Enum.GetNames(typeof(Acc)).Take((int)Acc.Count))csv.Append(',').Append(name.ToLowerInvariant()).Append("_ms,").Append(name.ToLowerInvariant()).Append("_n");
-        csv.AppendLine(",mesh_updates,lod_changes,groups,resident_mb,gc0,gc1,gc2,gc_pause_ms,recipes");
+        csv.AppendLine(",mesh_updates,lod_changes,groups,resident_mb,gc0,gc1,gc2,gc_pause_ms,recipes,gameupdate_max_ms,slow_phases");
         double ms(long ticks)=>ticks*1000.0/Stopwatch.Frequency;
         foreach(var r in rows)
         {
             csv.Append(r.T.ToString("F3",CultureInfo.InvariantCulture)).Append(',').Append(r.Phase).Append(',').Append(r.Interval.ToString("F3",CultureInfo.InvariantCulture));
             for(int i=0;i<(int)Acc.Count;i++)csv.Append(',').Append(ms(r.Ticks[i]).ToString("F3",CultureInfo.InvariantCulture)).Append(',').Append(r.Calls[i]);
             csv.Append(',').Append(r.MeshUpdates).Append(',').Append(r.LodChanges).Append(',').Append(r.Groups).Append(',').Append((r.ResidentBytes/1048576.0).ToString("F1",CultureInfo.InvariantCulture))
-               .Append(',').Append(r.Gc0).Append(',').Append(r.Gc1).Append(',').Append(r.Gc2).Append(',').Append(r.GcPauseMs.ToString("F3",CultureInfo.InvariantCulture)).Append(',').Append(r.Recipes).AppendLine();
+               .Append(',').Append(r.Gc0).Append(',').Append(r.Gc1).Append(',').Append(r.Gc2).Append(',').Append(r.GcPauseMs.ToString("F3",CultureInfo.InvariantCulture)).Append(',').Append(r.Recipes)
+               .Append(',').Append(r.GameUpdateMaxMs.ToString("F3",CultureInfo.InvariantCulture)).Append(',').Append('"').Append(r.SlowPhases).Append('"').AppendLine();
         }
         File.WriteAllText(Path.Combine(reports,"flight-frames.csv"),csv.ToString());
         var buckets=new List<object>();string[] labels={"0","1-9","10-99","100-999","1000-4999","5000+"};
         for(int which=0;which<2;which++)for(int b=0;b<6;b++)buckets.Add(new{Call=which==0?"upload_voxel_mesh":"remove_world_mesh",IndexInUpdate=labels[b],Calls=bucketCalls[which,b],MeanUs=bucketCalls[which,b]==0?0:bucketTicks[which,b]*1e6/Stopwatch.Frequency/bucketCalls[which,b]});
+        File.WriteAllText(Path.Combine(reports,"flight-phases.json"),JsonSerializer.Serialize(flightPhaseLegs,sweepJson));
         File.WriteAllText(Path.Combine(reports,"flight-native.json"),JsonSerializer.Serialize(buckets,sweepJson));
         if(expected=="Vulkan")File.WriteAllText(Path.Combine(reports,"vulkan-status.txt"),ClientPlugin.Diagnostics.VulkanDiagnostics.Report());
         File.WriteAllText(Path.Combine(reports,"result.json"),JsonSerializer.Serialize(new{SpectatorFlight=true,Frames=rows.Length,Backend=expected,Scope="Scripted spectator flight; per-present intervals with voxel work drained at each present. Renderer defaults kept."},sweepJson));

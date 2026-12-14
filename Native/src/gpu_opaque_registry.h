@@ -192,6 +192,8 @@ public:
                 if(std::memcmp(&pose,&actor.input.input,sizeof(pose))==0)continue;actor.input.input=pose;actor.revision=++revision_;dirty.insert(h);++root_recomposed_;}}
     }
     uint64_t root_recomposed()const{return root_recomposed_;}
+    // A fresh selector generation for a published slot that no registered actor occupies (an in-place tombstone).
+    uint32_t reserve_generation(){if(selector_generation==UINT32_MAX)throw std::runtime_error("resident selector generation exhausted");return ++selector_generation;}
     size_t root_bindings()const{size_t n=0;for(auto& [owner,children]:root_children)n+=children.size();return n;}
     void retire_model(uint64_t handle){models.remove(handle);}
     void retire_family(uint64_t handle){families.remove(handle);}

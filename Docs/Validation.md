@@ -1176,3 +1176,34 @@ Record laps and the GPU-scene CPU cost buckets on Pertam:
 - `CpuMean` is 3.3–3.5 ms latched and 3.5–3.8 ms on the recorder. Most of that is the render thread waiting in `BuildJoin`.
 
 **Result.** With the frame-build trims, root-relative poses and this change, every latched lane is under the 4.17 ms target. The earlier "not kept" result for this change ran the stale 12:50 DLL and is superseded.
+
+## In-place GPU-scene membership, 2026-12-13
+
+**Problem.** In the spectator flight's 1500 m/s planet leg, the GPU-resident scene republished its whole topology 71 times in 20 s: snapshot 2.8 s, initialize 1.9 s, buffer init 1.3 s. Environment items streaming in and out (dead/desert trees and bushes, several hundred adds and removes each) caused it. Every registration or removal changed the actor count, and that forced `publish_gpu_scene`.
+
+**Change** (`SE_VULKAN_GPU_OPAQUE_IN_PLACE`, default on; Vulkan-only, because DX11 has no GPU-resident scene):
+- **Spare slots.** A derived-capacity publication appends spare actor slots (`_SPARE_SLOTS`, default max(64, live/4), capped at 8,192 actors) and spare source rows. Each spare copies a live actor's family, so batch ranges follow the population. Spares are invisible and owned by no registered actor.
+- **Headroom.** Reference/draw capacity gets 25% headroom, and OLD families' batch ranges get n/4+1 extra instances. Spares and headroom are dropped if they would exceed the storage limits.
+- **Placement.** `gpu_scene_place_members` tombstones removed actors, puts added actors of published families into free slots (same family first), and appends new instance sources to the mapped source buffer. It validates the prospective table first, and on any failure (slots, family, source rows, capacity) falls back to one full publication.
+- **Registration window.** On the managed side, actors of a model not yet published register every `_REGISTER_FRAMES` (default 8) frames, drawn by the CPU path meanwhile. The first publication is never deferred.
+
+**Defects found on the way.**
+- Spares raised a real scene past the 8,192-actor admission limit at the first publication. The fix caps the spare count.
+- Spare slots (handle 0) entered `actor_indices`, so placement treated a spare as a removed actor. That put one slot in the pool twice, and the game failed with "invalid appearance update range". `GpuOpaqueStockRaster --resident-delta-only` with `SE_VULKAN_GPU_OPAQUE_SPARE_SLOTS=1` reproduces that failure on the unfixed DLL.
+- Test projects copy `Assets/Native/win-x64/se_vulkan_native.dll` into their own bin at build time. After `build-native.ps1 -Deploy`, rebuild the test project, or it runs the previous DLL.
+
+**Tests.**
+- `GpuOpaqueStockRaster --resident-delta-only` (new lane; needs `SE_VULKAN_GPU_OPAQUE=1`, `_DEVICE_LOCAL=1`, `_RESIDENT_DELTAS=1`, `_OWNED_INPUTS=1` in the parent shell) covers in-place removal, addition with an appended source (colour and depth), remove/add churn, three additions in one frame, retained publication count, and exactly one publication for an unpublished family. Results: 158 checks in place (also with one spare), 120 with `_IN_PLACE=0`, zero core/synchronization errors.
+- `GpuSceneLiveTests`: 183 checks in place, including the registration-window check; 181 with it off.
+- `WorldPassGpuTests` (551) and `VoxelGpuTests` pass.
+- The full stock raster lane still stops at the older OLD-0 pixel mismatch noted above.
+
+**Paired flight** (Pertam, product defaults, CPU detail; `_IN_PLACE=0` run `Vulkan-fb60e058…`, then on `Vulkan-5c3a7dc8…`):
+
+| Leg | Frames off / on | Median ms | p99 ms | >50 ms frames | Republishes |
+|---|---|---|---|---|---|
+| rock-150 | 5,964 / 6,160 | 3.11 / 3.00 | 7.1 / 7.3 | 4 / 1 | 3 / 0 |
+| planet-500 | 1,608 / 1,786 | 8.72 / 8.59 | 115 / 48 | 35 / 18 | 27 / 6 |
+| planet-1500 | 98 / 407 | 148 / 14.3 | 670 / 466 | 87 / 51 | 74 / 15 |
+
+The remaining planet-1500 republishes are new models and capacity fallbacks. Clipmap and voxel work dominate that leg's tail now.

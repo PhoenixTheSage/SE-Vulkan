@@ -270,6 +270,9 @@ struct IndexedMotionState {
 };
 struct GpuResidentState {uint64_t publications{},frames{};gpu_scene::Registry registry;gpu_scene::Upload upload;uint64_t topology{},revision{};bool published{};std::array<uint32_t,64> view_map{},next_view_map{};std::vector<SevkPassQuery> queries;std::unordered_map<uint64_t,std::vector<uint32_t>> group_actors;
     std::array<uint64_t,5> topology_counts{};
+    // In-place membership (gpu_scene_place_members): published slots no registered actor occupies, source rows
+    // in use (the rest of the published source table is spare), and counters.
+    std::vector<uint32_t> free_slots;uint32_t source_used{};uint64_t placed{},tombstoned{},placement_fallbacks{};
     std::unordered_map<uint64_t,uint32_t> actor_indices;
     std::map<std::shared_ptr<const gpu_scene::Family>,uint32_t> family_indices;
     std::map<std::shared_ptr<const gpu_scene::Source>,uint32_t> source_offsets;
@@ -959,6 +962,11 @@ struct Renderer {uint32_t recipe_generation=1;
     OpaqueStockState opaque_stock;
     GpuResidentState gpu_resident;GpuSceneCosts gpu_scene_costs;std::mutex world_descriptor_mutex;
     bool gpu_resident_deltas=[](){auto value=std::getenv("SE_VULKAN_GPU_OPAQUE_RESIDENT_DELTAS");return value&&std::strcmp(value,"1")==0;}();
+    // SE_VULKAN_GPU_OPAQUE_IN_PLACE=0: every resident membership change republishes the whole topology.
+    // Set by publish_gpu_scene around init when spare slots exist: OLD families get room for in-place additions.
+    bool gpu_range_headroom{};
+    static uint64_t old_range_slots(uint32_t n,bool headroom){return headroom&&n?uint64_t(n)+n/4+1:n;}
+    bool gpu_in_place=[](){auto value=std::getenv("SE_VULKAN_GPU_OPAQUE_IN_PLACE");return !(value&&std::strcmp(value,"0")==0);}();
     bool gpu_owned_inputs=[](){auto value=std::getenv("SE_VULKAN_GPU_OPAQUE_OWNED_INPUTS");return value&&std::strcmp(value,"1")==0;}();
     bool opaque_conditional{};
     SevkStats stats{}; std::string error, shader_directory, cache_directory, recent_validation, last_validation_error;

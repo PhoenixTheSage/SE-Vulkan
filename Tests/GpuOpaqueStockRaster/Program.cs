@@ -110,6 +110,15 @@ static unsafe int Run(string bin,bool placeholderOnly,bool conditionalSpotOnly,b
  if(placeholderOnly){var stats=backend.GetStats();Check(stats.ValidationEnabled!=0&&stats.ValidationErrors==0,"canonical NEW placeholder has zero core/synchronization errors");File.WriteAllText(Path.Combine(output,"result-placeholder.json"),System.Text.Json.JsonSerializer.Serialize(new{Checks=checks,stats.ValidationEnabled,stats.ValidationErrors,Scope="Canonical newer-pipeline placeholder versus incompatible first-actor data; exact material RGB/marker and HDR/depth on both frame slots; world background clear. Excludes later resident pose/appearance cases."},new System.Text.Json.JsonSerializerOptions{WriteIndented=true}));return 0;}
  if(parallelMainOnly){ParallelStockMainChecks(backend,Draw,Check,actor,gpuActor,placeholder,frame,views,gpuViews);Console.WriteLine(checks+" mixed parallel main checks passed");return 0;}
  if(parallelSpotsOnly){ParallelStockSpotChecks(backend,Draw,Check,actor,gpuActor,placeholder,frame,projection,shadow);Console.WriteLine(checks+" mixed conditional spot checks passed");return 0;}
+ // Resident registry deltas and in-place membership (rebinds, tombstones, spare slots, appended sources) alone.
+ // Needs SE_VULKAN_GPU_OPAQUE=1, _DEVICE_LOCAL=1, _RESIDENT_DELTAS=1 and _OWNED_INPUTS=1 in the parent environment.
+ if(Environment.GetCommandLineArgs().Contains("--resident-delta-only")){
+     // The OLD source fixture needs the stock OLD pipelines and meshes the full lane prepares before it.
+     foreach(uint id in new uint[]{0,32,2,34}){var spec=WorldShaderVariants.Materials.Single(s=>s.Id==id);backend.InitializeGpuStockPipeline(id,true,VulkanShaderArtifact.FromCompilation(batch.Compile(library.GpuOpaqueRequest(spec.Vertex)),"gpu-old-vs-"+id),VulkanShaderArtifact.FromCompilation(batch.Compile(library.GpuOpaqueRequest(spec.Pixel)),"gpu-old-ps-"+id));}
+     var stockShadowConstants=new byte[1200];BitConverter.GetBytes(1u).CopyTo(stockShadowConstants,1192);backend.SetShadowPassConstants(stockShadowConstants);
+     backend.UploadTexture(13,1,1,0,new byte[]{255,255,255,255},false);for(ulong m=2;m<=3;m++)backend.UploadWorldMesh(m,new[]{V(-.7f,-.7f),V(.7f,-.7f),V(0,.7f)},new uint[]{0,1,2});
+     ResidentDeltaChecks(backend,Draw,Check,actor,gpuActor,placeholder,frame,views,gpuViews,library);
+     Check(backend.GetStats().ValidationEnabled!=0&&backend.GetStats().ValidationErrors==0,"resident delta lane has zero core/synchronization errors");Console.WriteLine(checks+" resident delta checks passed");return 0;}
  (NativeGpuOpaqueView[] Views,float[] Depth) CheckRetainedSpot(byte[] mainGbuffer){
      // GPU static signatures must retain exactly the prior depth image when
      // neither geometry membership nor LOD/appearance changed.
