@@ -9,7 +9,7 @@ public sealed partial class VulkanVoxels
 {
     internal int CollectGuestDepth(Vector3D camera,BoundingFrustumD[] views)
     {
-        RequireOwner();int cells=0;
+        RequireOwner();FlushMeshes();int cells=0;
         foreach(var actor in actors.Values) {
             if((actor.Flags&(RenderFlags.Visible|RenderFlags.CastShadows|RenderFlags.SkipInDepth))!=(RenderFlags.Visible|RenderFlags.CastShadows))continue;
             foreach(var cell in actor.Cells) {

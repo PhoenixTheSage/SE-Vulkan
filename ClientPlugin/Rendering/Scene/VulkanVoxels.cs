@@ -48,6 +48,33 @@ public sealed partial class VulkanVoxels : IDisposable
         RequireOwner();
         beforeResourceChange?.Invoke();
     }
+    // Batched cell geometry (SE_VULKAN_VOXEL_BATCH=0 restores one native call per part): cell
+    // applies and deletions queue their uploads and removals, and FlushMeshes sends them in one
+    // native call after the clipmap update and after message replay. A part uploaded and deleted
+    // before the flush never reaches native code. Ids are fresh per upload and never reused.
+    public static bool BatchEnabled=Environment.GetEnvironmentVariable("SE_VULKAN_VOXEL_BATCH")!="0";
+    private readonly List<(ulong Id,MyVertexFormatVoxelSingleData[] Vertices,uint[] Indices)> pendingUploads=new();
+    private readonly Dictionary<ulong,int> pendingUploadAt=new();private readonly List<ulong> pendingRemoves=new();
+    public long BatchedFlushes {get;private set;}public long CancelledUploads {get;private set;}
+    private void UploadMesh(ulong id,MyVertexFormatVoxelSingleData[] vertices,uint[] indices)
+    {
+        if(!BatchEnabled){backend.UploadVoxelMesh(id,vertices,indices);return;}
+        pendingUploadAt.Add(id,pendingUploads.Count);pendingUploads.Add((id,vertices,indices));
+    }
+    private void RemoveMesh(ulong id)
+    {
+        if(!BatchEnabled){backend.RemoveResource(3,id);return;}
+        if(pendingUploadAt.TryGetValue(id,out int at)){pendingUploadAt.Remove(id);pendingUploads[at]=default;CancelledUploads++;return;}
+        pendingRemoves.Add(id);
+    }
+    private void FlushMeshes()
+    {
+        if(pendingUploadAt.Count==0&&pendingRemoves.Count==0){pendingUploads.Clear();return;}
+        RequireOwner();BeforeResourceChange();
+        if(pendingUploadAt.Count!=pendingUploads.Count)pendingUploads.RemoveAll(u=>u.Vertices==null);
+        try{backend.ApplyVoxelMeshes(pendingUploads,pendingRemoves);BatchedFlushes++;}
+        finally{pendingUploads.Clear();pendingUploadAt.Clear();pendingRemoves.Clear();}
+    }
     private void RequireOwner(){int current=Thread.CurrentThread.ManagedThreadId;if(thread==0)thread=current;if(thread!=current)throw new InvalidOperationException("Voxel scene callback must run on the render owner thread.");}
     // Frame split (milestone 4, slice 3): voxels are Build state. Their messages run in Apply: Process validates against
     // the Apply ID set, copies what the message carries and queues it in issue order. FlushMessages replays the queue on
@@ -89,7 +116,7 @@ public sealed partial class VulkanVoxels : IDisposable
     public void FlushMessages()
     {
         if(!LatchedMessages)LatchMessages();
-        if(latchedOps.Count==0)return;RequireOwner();
+        if(latchedOps.Count==0){FlushMeshes();return;}RequireOwner();
         // Replay a snapshot: a failing create rethrows with the rest of the queue left for the next flush.
         var queued=latchedOps.ToArray();latchedOps.Clear();
         foreach(var op in queued)
@@ -106,11 +133,13 @@ public sealed partial class VulkanVoxels : IDisposable
                 case OpKind.Dither:if(actors.TryGetValue(op.Id,out var changed))changed.Dither=op.Dither;break;
             }
         }
+        FlushMeshes();
     }
     public void Update(MatrixD cameraWorld,BoundingFrustumD frustum,float far,bool smooth)
     {
         RequireOwner();FlushMessages();foreach(var actor in actors.Values.ToArray())
         {actor.Clipmap.DoVisibilityUpdates=true;if(MyClipmap.EnableUpdate)actor.Clipmap.Update(ref cameraWorld,frustum,far,smooth);}
+        FlushMeshes();
     }
     public float ProbeDrawDistance,ShadowDrawDistance;
     internal System.Func<BoundingBoxD, Vector3D, uint> CascadeMaskFor;
@@ -255,7 +284,7 @@ public sealed partial class VulkanVoxels : IDisposable
     }
     struct CellDraw {public Actor Actor;public Cell Cell;public MatrixD Matrix;public double Distance;public bool Outside,OutsideProbe,Casts;public Vector3 Origin;public float Radius;public uint Cascades;public int PartStart,PartCount;}
     readonly List<CellDraw> cellScratch=new();readonly List<MyVoxelMaterialTriple> frameMaterials=new();readonly List<Part> retiredParts=new();readonly List<byte[]> partConstants=new();
-    public void Clear(){RequireOwner();ops.Clear();latchedOps.Clear();applyActors.Clear();foreach(var actor in actors.Values.ToArray())actor.Dispose();actors.Clear();Foliage.Clear();Materials.ClearResident();}
+    public void Clear(){RequireOwner();ops.Clear();latchedOps.Clear();applyActors.Clear();foreach(var actor in actors.Values.ToArray())actor.Dispose();actors.Clear();FlushMeshes();Foliage.Clear();Materials.ClearResident();}
     public void Dispose(){Clear();Foliage.Dispose();Materials.Dispose();}
     private sealed class Part {public NativeBackend.WorldRecipe Recipe;public ulong Mesh;public MyVoxelMaterialTriple Material;public MyVertexFormatVoxelSingleData[] Vertices;public uint[] Indices;public List<VulkanFoliage.Stream> Foliage;public int FoliageVersion;public float Density;}
     private sealed class Actor : IMyVoxelActor,IDisposable
@@ -316,7 +345,7 @@ public sealed partial class VulkanVoxels : IDisposable
         private void Apply(MyVertexFormatVoxelSingleData[] vertices,uint[] indices,MyVoxelMeshPartIndex[] parts,BoundingBox bounds)
         {
             if(dead||Actor.Dead)return;var uploaded=new List<Part>();
-            if(Parts.Count!=0||Array.Exists(parts,part=>part.IndexCount!=0))Actor.Scene.BeforeResourceChange();
+            if(!BatchEnabled&&(Parts.Count!=0||Array.Exists(parts,part=>part.IndexCount!=0)))Actor.Scene.BeforeResourceChange();
             try
             {
                 foreach(var part in parts)
@@ -331,12 +360,12 @@ public sealed partial class VulkanVoxels : IDisposable
                         for(int i=0;i<own.Length;++i){uint original=indices[part.StartIndex+i];if(original>=vertices.Length)throw new InvalidOperationException("Voxel index out of bounds.");if(!map.TryGetValue(original,out uint mapped)){mapped=(uint)packed.Count;map.Add(original,mapped);packed.Add(vertices[original]);}own[i]=mapped;}
                         native.Vertices=packed.ToArray();native.Indices=own;
                     }
-                    Actor.Scene.backend.UploadVoxelMesh(native.Mesh,native.Vertices,native.Indices);uploaded.Add(native);
+                    Actor.Scene.UploadMesh(native.Mesh,native.Vertices,native.Indices);uploaded.Add(native);
                 }
-                foreach(var old in Parts){Actor.Scene.Foliage.Retire(old.Foliage);Actor.Scene.backend.RemoveResource(3,old.Mesh);}Parts.Clear();Parts.AddRange(uploaded);Bounds=bounds;Actor.Scene.MeshUpdates++;
+                foreach(var old in Parts){Actor.Scene.Foliage.Retire(old.Foliage);Actor.Scene.RemoveMesh(old.Mesh);}Parts.Clear();Parts.AddRange(uploaded);Bounds=bounds;Actor.Scene.MeshUpdates++;
             }
-            catch{foreach(var part in uploaded)Actor.Scene.backend.RemoveResource(3,part.Mesh);throw;}
+            catch{foreach(var part in uploaded)Actor.Scene.RemoveMesh(part.Mesh);throw;}
         }
-        public void Dispose(){if(dead)return;if(Parts.Count!=0)Actor.Scene.BeforeResourceChange();dead=true;foreach(var part in Parts){Actor.Scene.Foliage.Retire(part.Foliage);Actor.Scene.backend.RemoveResource(3,part.Mesh);}Parts.Clear();Visible=false;}
+        public void Dispose(){if(dead)return;if(Parts.Count!=0&&!BatchEnabled)Actor.Scene.BeforeResourceChange();dead=true;foreach(var part in Parts){Actor.Scene.Foliage.Retire(part.Foliage);Actor.Scene.RemoveMesh(part.Mesh);}Parts.Clear();Visible=false;}
     }
 }

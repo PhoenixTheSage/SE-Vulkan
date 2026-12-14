@@ -43,3 +43,73 @@ void build_voxel_array(uint64_t id,uint32_t size,bool srgb,const uint64_t* sourc
         transient.completion=next_completion;world.atlas_transients.push_back(std::move(transient));auto it=world.arrays.find(id);if(it!=world.arrays.end()){Texture t{};t.image=it->second;retired.push_back({next_completion,t,{}});it->second=image;recycle_cached_array(id);}else world.arrays.emplace(id,image);
     }catch(...){flush_uploads();wait(next_completion);for(auto view:transient.views)vkDestroyImageView(device,view,nullptr);for(auto set:transient.sets)vkFreeDescriptorSets(device,descriptors,1,&set);destroy_image(image);throw;}
 }
+// One frame's voxel cell geometry changes (sevk_apply_voxel_meshes). Per-part calls paid the API
+// lock, a cell settle, a staging allocation, two barrier calls and (on removal) a full collect each;
+// a fast planet flight makes ~7,500 uploads and as many removals in one clipmap update. Here the
+// cells settle once, uploads share 16 MiB staging chunks with merged barriers, and collection runs
+// once. Uploads apply before removals: ids are never reused, so order between them is free.
+// Voxel parts suballocate shared vertex/index pages (the geometry arena) even when the world arena
+// is off: two buffer creations per part were most of the remaining ~50 us per uploaded part.
+// SE_VULKAN_VOXEL_ARENA=0 keeps standalone buffers unless the world arena is on.
+bool voxel_arena=[]{const char* v=std::getenv("SE_VULKAN_VOXEL_ARENA");return !(v&&std::strcmp(v,"0")==0);}();
+void apply_voxel_meshes(const SevkVoxelMeshUpload* uploads,uint32_t count,const uint64_t* removes,uint32_t remove_count){
+    if(recording || (count && !uploads) || (remove_count && !removes))throw std::runtime_error("invalid voxel mesh batch");
+    constexpr uint32_t stride=24;
+    for(uint32_t u=0;u<count;++u){const auto& x=uploads[u];
+        if(!x.id || !x.vertices || !x.indices || !x.vertex_count || x.vertex_count>10000000 || !x.index_count || x.index_count%3 || x.index_count>30000000)throw std::runtime_error("invalid world mesh");
+        for(uint32_t i=0;i<x.index_count;++i)if(x.indices[i]>=x.vertex_count)throw std::runtime_error("world index outside vertex array");}
+    for(uint32_t r=0;r<remove_count;++r)if(!removes[r])throw std::runtime_error("invalid resource kind/id");
+    if(!count && !remove_count)return;
+    settle_cells();
+    constexpr uint64_t chunk_limit=16ull*1024*1024;
+    std::vector<Mesh> made;std::vector<uint64_t> offsets;std::vector<VkBufferMemoryBarrier2> barriers;
+    for(uint32_t begin=0;begin<count;){
+        uint32_t end=begin;uint64_t bytes=0;
+        while(end<count){uint64_t b=uint64_t(uploads[end].vertex_count)*stride+uint64_t(uploads[end].index_count)*4;if(end>begin && bytes+b>chunk_limit)break;bytes+=b;++end;}
+        made.assign(end-begin,Mesh{});offsets.assign(end-begin,0);Buffer staging{};
+        try{
+            staging=make_buffer(bytes,VK_BUFFER_USAGE_TRANSFER_SRC_BIT,true);uint64_t at=0;
+            for(uint32_t u=begin;u<end;++u){
+                const auto& x=uploads[u];auto& m=made[u-begin];uint64_t vb=uint64_t(x.vertex_count)*stride,ib=uint64_t(x.index_count)*4;
+                std::memcpy(static_cast<uint8_t*>(staging.mapped)+at,x.vertices,vb);std::memcpy(static_cast<uint8_t*>(staging.mapped)+at+vb,x.indices,ib);offsets[u-begin]=at;at+=vb+ib;
+                m.vertex_stride=stride;m.index_count=x.index_count;
+                if(world.geometry_arena_requested||voxel_arena){auto v=allocate_geometry(world.vertex_pages,vb,stride,VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+                    m.vertex_page=v.page;m.vertex_offset=v.offset;m.vertex_allocation=v.allocation;m.vertices.handle=world.vertex_pages[v.page].buffer.handle;m.vertices.bytes=vb;
+                    auto i=allocate_geometry(world.index_pages,ib,4,VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+                    m.index_page=i.page;m.index_offset=i.offset;m.index_allocation=i.allocation;m.indices.handle=world.index_pages[i.page].buffer.handle;m.indices.bytes=ib;
+                }else{m.vertices=make_buffer(vb,ray_geometry_usage(VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_VERTEX_BUFFER_BIT),false);m.indices=make_buffer(ib,ray_geometry_usage(VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_INDEX_BUFFER_BIT),false);}
+            }
+            check(vmaFlushAllocation(allocator,staging.memory,0,bytes),"flush voxel mesh batch");
+            immediate([&](VkCommandBuffer cmd){
+                auto add=[&](VkBuffer buffer,VkDeviceSize offset,VkDeviceSize size,VkPipelineStageFlags2 src,VkAccessFlags2 src_access,VkPipelineStageFlags2 dst,VkAccessFlags2 dst_access){
+                    VkBufferMemoryBarrier2 b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};b.srcStageMask=src;b.srcAccessMask=src_access;b.dstStageMask=dst;b.dstAccessMask=dst_access;
+                    b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;b.buffer=buffer;b.offset=offset;b.size=size;barriers.push_back(b);};
+                auto emit=[&]{if(barriers.empty())return;VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};d.bufferMemoryBarrierCount=uint32_t(barriers.size());d.pBufferMemoryBarriers=barriers.data();vkCmdPipelineBarrier2(cmd,&d);barriers.clear();};
+                barriers.clear();
+                // Arena ranges may have been read by an earlier frame before their previous owner retired.
+                for(auto& m:made)if(m.vertex_allocation){
+                    add(m.vertices.handle,m.vertex_offset,m.vertices.bytes,VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT|VK_ACCESS_2_INDEX_READ_BIT,VK_PIPELINE_STAGE_2_TRANSFER_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                    add(m.indices.handle,m.index_offset,m.indices.bytes,VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT|VK_ACCESS_2_INDEX_READ_BIT,VK_PIPELINE_STAGE_2_TRANSFER_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);}
+                emit();
+                for(size_t k=0;k<made.size();++k){auto& m=made[k];
+                    VkBufferCopy v{offsets[k],m.vertex_offset,m.vertices.bytes},i{offsets[k]+m.vertices.bytes,m.index_offset,m.indices.bytes};
+                    vkCmdCopyBuffer(cmd,staging.handle,m.vertices.handle,1,&v);vkCmdCopyBuffer(cmd,staging.handle,m.indices.handle,1,&i);
+                    add(m.vertices.handle,m.vertex_offset,m.vertices.bytes,VK_PIPELINE_STAGE_2_TRANSFER_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT);
+                    add(m.indices.handle,m.index_offset,m.indices.bytes,VK_PIPELINE_STAGE_2_TRANSFER_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,VK_ACCESS_2_INDEX_READ_BIT);}
+                emit();});
+            destroy_buffer(staging);
+            for(uint32_t u=begin;u<end;++u){
+                auto& m=made[u-begin];uint64_t id=uploads[u].id;uint64_t uploaded=m.vertices.bytes+m.indices.bytes;
+                m.ray_stamp=++ray.geometry_stamp;invalidate_world_recipes(3,id,false,false);
+                auto old=world.meshes.find(id);if(old!=world.meshes.end()){saved_shadows=false;retired.push_back({next_completion,{},old->second});old->second=std::move(m);}else world.meshes.emplace(id,std::move(m));
+                m=Mesh{};stats.uploaded_bytes+=uploaded;
+            }
+        }catch(...){destroy_buffer(staging);for(auto& m:made)destroy_mesh(m);throw;}
+        begin=end;
+    }
+    for(uint32_t r=0;r<remove_count;++r){
+        uint64_t id=removes[r];invalidate_world_recipes(3,id,true,false);
+        auto it=world.meshes.find(id);if(it!=world.meshes.end()){retired.push_back({next_completion,{},it->second});world.meshes.erase(it);++world_mesh_revision;}
+    }
+    stats.textures=textures.size();stats.meshes=meshes.size();collect();
+}

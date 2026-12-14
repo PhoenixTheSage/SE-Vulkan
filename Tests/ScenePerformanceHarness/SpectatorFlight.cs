@@ -123,6 +123,9 @@ public sealed partial class Plugin
         var voxelApi=AccessTools.Property(backendType,"VoxelApi").GetValue(backend);
         var meshField=AccessTools.Field(voxelApi.GetType(),"Mesh");
         meshField.SetValue(voxelApi,WrapNative((Delegate)meshField.GetValue(voxelApi),0));
+        // Batched cell geometry (one call per clipmap update) counts as upload time; absent on older plugins.
+        var applyField=AccessTools.Field(voxelApi.GetType(),"Apply");
+        if(applyField!=null)applyField.SetValue(voxelApi,WrapNative((Delegate)applyField.GetValue(voxelApi),0));
         var api=AccessTools.Field(backendType,"api").GetValue(null);
         var removeField=AccessTools.Field(api.GetType(),"RemoveResource");
         // Only world meshes (kind 3), which is what voxel cells release.

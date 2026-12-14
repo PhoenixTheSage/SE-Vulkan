@@ -348,6 +348,10 @@ SEVK_API int32_t SEVK_CALL sevk_build_voxel_array(void* ctx,uint64_t id,uint32_t
 /* Voxel vertex is the stock 24-byte packed VRage format. Arrays contain
  * each layer's tightly packed mip chain. Kind 5 removes arrays, kind 6 material groups. */
 SEVK_API int32_t SEVK_CALL sevk_upload_voxel_mesh(void* ctx,uint64_t id,const void* vertices,uint32_t vertex_count,const uint32_t* indices,uint32_t index_count);
+/* One frame's voxel cell geometry changes in a single call: every upload, then every removal
+ * (kind 3). Ids are fresh per upload. Inputs are validated before anything changes. */
+typedef struct SevkVoxelMeshUpload { uint64_t id; const void* vertices; const uint32_t* indices; uint32_t vertex_count,index_count; } SevkVoxelMeshUpload;
+SEVK_API int32_t SEVK_CALL sevk_apply_voxel_meshes(void* ctx,const SevkVoxelMeshUpload* uploads,uint32_t upload_count,const uint64_t* removes,uint32_t remove_count);
 SEVK_API int32_t SEVK_CALL sevk_upload_voxel_array(void* ctx,uint64_t id,uint32_t width,uint32_t height,uint32_t format,uint32_t srgb,uint32_t layers,uint32_t mips,const void* data,uint64_t bytes);
 SEVK_API int32_t SEVK_CALL sevk_set_voxel_material(void* ctx,uint64_t id,const void* constants,uint32_t bytes,const uint64_t* arrays,uint64_t random_texture);
 /* Copied, additive ABI-1 environment packets. Kind 0 atmosphere; 1 clouds.

@@ -385,6 +385,7 @@ public sealed partial class NativeBackend : IDisposable
             "sevk_upload_texture_mips",
             "sevk_upload_voxel_array",
             "sevk_upload_voxel_mesh",
+            "sevk_apply_voxel_meshes",
             "sevk_upload_world_cube",
             "sevk_upload_world_mesh",
         })

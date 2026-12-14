@@ -13,7 +13,7 @@ void update_recipe_dependencies(WorldRecipe& r){
 }
 void brief_recipe(const WorldRecipe& r){if(r.index==UINT32_MAX)return;if(world.recipe_brief.size()<=r.index)world.recipe_brief.resize(size_t(r.index)+1);auto& b=world.recipe_brief[r.index];
     b.generation=r.generation;b.object_bytes=r.packet.object_bytes;b.alive=r.alive;b.valid=r.valid;b.instanced=world.pipelines[r.packet.pipeline].type>=2;b.decal=world_blended_decal(r.packet.pipeline);}
-void invalidate_world_recipes(uint32_t kind,uint64_t id,bool retire=false){settle_cells();
+void invalidate_world_recipes(uint32_t kind,uint64_t id,bool retire=false,bool settle=true){if(settle)settle_cells();
     pass_scene.scene.invalidate_dependency(kind,id);
     if(kind==0&&opaque_reference.initialized&&std::find(opaque_reference.material_ids.begin(),opaque_reference.material_ids.end(),id)!=opaque_reference.material_ids.end())opaque_reference.materials_dirty={true,true};
     if(kind==0&&opaque_stock.ready&&std::find(opaque_reference.material_ids.begin(),opaque_reference.material_ids.end(),id)!=opaque_reference.material_ids.end())opaque_stock.materials_dirty={true,true};
