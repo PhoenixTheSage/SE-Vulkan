@@ -1400,4 +1400,32 @@ It also checks the counters, that a cell needs no recommit, and that a removed c
 - Result at 1500 m/s: `VoxelEmit` 3.97 → 1.39 ms, frame 12.4 → 9.5 ms, p50 9.65 → 6.62 ms. `EnvironmentGpuTests` checks that batched streams draw the same pixels as single uploads, and that one batch uploads and removes.
 - **Cell commits did not move:** `VoxelCommit` stays at about 0.5 ms per frame (57 µs per cell), with 11.7 ms in a clipmap burst, after batching recipe registration.
 
-**Still open.** At 1500 m/s, frames over 50 ms add up to about 2.7 s (DX11: 6.5 s), and the median frame is 9.4 ms. Foliage generation and cell commits are the largest remaining voxel costs in that leg. DX11 holds the planet at a 1.1 ms median.
+### Slow frames at 1500 m/s, 2026-12-14
+
+Two kinds (`Vulkan-5b06aeef…`, per-present rows):
+- **Clipmap bursts:** 32 frames over 50 ms, 2.44 s in all.
+  - The voxel `Update` takes 46–52 ms; native mesh upload alone takes 22–38 ms of that.
+  - The voxel `Draw` that follows takes about 36 ms, mostly cell commits.
+- **GPU-scene republications:** about 140 ms each. There were 3 at 1500 m/s (`PlaceNewFamily` ×2, `PlaceNoSourceRows` ×1) and one during the planet hold. The render thread waits in `BuildJoin` while `NativePassPublication` runs.
+
+**Native per-part costs** (`VoxelCells` timers, `Vulkan-20a02a39…`, 243,000 parts in the leg):
+
+| step | per part |
+|---|---|
+| upload | 2.0 µs |
+| removal | 1.7 µs (invalidation 1.45 µs of it) |
+| recipe validation | 0.8 µs |
+| recipe publication | 2.0 µs |
+
+Publication and invalidation are dependency bookkeeping: about 9 hash-set inserts and erases per recipe, several of them in sets shared by every recipe of a material group. The managed calls also wait about 0.45 s (mesh batch) and 0.1 s (recipes) per leg to enter native code, since both are plain calls.
+
+**Fix:** swap-remove dependency buckets (`RecipeBucket`). Each recipe keeps its bucket pointer and slot, and a bucket is erased once empty. Results (`Vulkan-940baf8a…`):
+- publication 475 → 146 ms, invalidation 354 → 142 ms
+- frames over 50 ms 37 → 23 (2.76 → 1.72 s), p99 60 → 49 ms
+- `VoxelGpuTests`, `WorldPassGpuTests`, `EnvironmentGpuTests` and `GpuSceneLiveTests` (183) pass
+
+**Next, not done:**
+- **Recipe registration in stage B.** The native commit would register resident recipes itself and the mesh batch would become deferrable, removing both build-thread waits. The recorder checks every queued recipe (`retired queued recipe`), so retirement must stay on protected paths.
+- **GPU-scene republication.** Place new families in place, and reclaim source rows: rows are appended but never freed, and `PlaceNoSourceRows` follows.
+
+**Still open** (after foliage batching and the dependency buckets below). At 1500 m/s, frames over 50 ms add up to about 1.7 s (DX11: 6.5 s), and the median frame is 6.6 ms. DX11 holds the planet at a 1.1 ms median.

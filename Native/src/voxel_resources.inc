@@ -111,15 +111,19 @@ void apply_voxel_meshes(const SevkVoxelMeshUpload* uploads,uint32_t count,const 
     for(uint32_t r=0;r<remove_count;++r)if(!removes[r])throw std::runtime_error("invalid resource kind/id");
     if(!count && !remove_count)return;
     std::vector<MeshBatchItem> items(count);for(uint32_t u=0;u<count;++u){const auto& x=uploads[u];items[u]={x.id,x.vertices,x.indices,x.vertex_count,x.index_count,x.index_count};}
-    settle_cells();upload_mesh_batch(items.data(),count,24);
-    remove_mesh_batch(removes,remove_count);
+    using clock=std::chrono::steady_clock;auto ns=[](clock::time_point a,clock::time_point b){return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(b-a).count());};
+    auto t0=clock::now();settle_cells();auto t1=clock::now();upload_mesh_batch(items.data(),count,24);auto t2=clock::now();
+    remove_mesh_batch(removes,remove_count);auto t3=clock::now();
+    auto& s=voxels.stats;++s.mesh_batches;s.mesh_uploads+=count;s.mesh_removes+=remove_count;s.mesh_settle_ns+=ns(t0,t1);s.mesh_upload_ns+=ns(t1,t2);s.mesh_remove_ns+=ns(t2,t3);
 }
 void remove_mesh_batch(const uint64_t* removes,uint32_t remove_count){
+    using clock=std::chrono::steady_clock;uint64_t invalidate_ns=0;
     for(uint32_t r=0;r<remove_count;++r){
-        uint64_t id=removes[r];invalidate_world_recipes(3,id,true,false);
+        uint64_t id=removes[r];auto ta=clock::now();invalidate_world_recipes(3,id,true,false);invalidate_ns+=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now()-ta).count());
         auto it=world.meshes.find(id);if(it!=world.meshes.end()){retired.push_back({next_completion,{},it->second});world.meshes.erase(it);++world_mesh_revision;}
     }
-    stats.textures=textures.size();stats.meshes=meshes.size();collect();
+    auto tc=clock::now();stats.textures=textures.size();stats.meshes=meshes.size();collect();
+    voxels.stats.remove_invalidate_ns+=invalidate_ns;voxels.stats.remove_collect_ns+=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now()-tc).count());
 }
 // One frame's foliage stream changes (sevk_apply_foliage, deferrable): uploads then removals, in one batch on the
 // geometry pages. Per-stream sevk_upload_foliage/sevk_remove_resource were plain calls: each waited for the recording

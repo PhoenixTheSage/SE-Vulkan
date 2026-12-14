@@ -1,12 +1,18 @@
 static_assert(sizeof(SevkWorldRecipe)==56 && sizeof(SevkRecipeDraw)==48 && sizeof(SevkRecipeStats)==40);
 void remove_recipe_dependencies(WorldRecipe& r){
-    for(const auto& dep:r.dependencies){auto it=world.recipe_dependencies.find(dep);if(it!=world.recipe_dependencies.end()){it->second.erase(r.index);if(it->second.empty())world.recipe_dependencies.erase(it);}}
+    for(const auto& ref:r.dependencies){
+        auto& list=ref.bucket->recipes;uint32_t moved=list.back();list[ref.slot]=moved;list.pop_back();
+        if(moved!=r.index)for(auto& other:world.recipes[moved].dependencies)if(other.bucket==ref.bucket){other.slot=ref.slot;break;}
+        if(list.empty())world.recipe_dependencies.erase(ref.dep);
+    }
     r.dependencies.clear();
 }
 void update_recipe_dependencies(WorldRecipe& r){
     if(r.index==UINT32_MAX)return;
     remove_recipe_dependencies(r);
-    auto add=[&](uint32_t kind,uint64_t id){RecipeDependency dep{kind,id};if(std::find(r.dependencies.begin(),r.dependencies.end(),dep)==r.dependencies.end()){r.dependencies.push_back(dep);world.recipe_dependencies[dep].insert(r.index);}};
+    r.dependencies.reserve(9);
+    auto add=[&](uint32_t kind,uint64_t id){RecipeDependency dep{kind,id};for(const auto& ref:r.dependencies)if(ref.dep==dep)return;
+        auto& bucket=world.recipe_dependencies[dep];r.dependencies.push_back({dep,&bucket,uint32_t(bucket.recipes.size())});bucket.recipes.push_back(r.index);};
     add(3,r.packet.mesh);add(8,r.packet.pipeline);add(8,world_base_pipeline(r.packet.pipeline)+32);
     if(world_voxel(r.packet.pipeline)){add(6,r.packet.color);for(auto id:r.arrays)add(5,id);add(0,r.random);add(0,r.packet.alpha);}
     else for(auto id:{r.packet.color,r.packet.normal,r.packet.extensions,r.packet.alpha})add(0,id);
@@ -18,8 +24,8 @@ void invalidate_world_recipes(uint32_t kind,uint64_t id,bool retire=false,bool s
     if(kind==0&&opaque_reference.initialized&&std::find(opaque_reference.material_ids.begin(),opaque_reference.material_ids.end(),id)!=opaque_reference.material_ids.end())opaque_reference.materials_dirty={true,true};
     if(kind==0&&opaque_stock.ready&&std::find(opaque_reference.material_ids.begin(),opaque_reference.material_ids.end(),id)!=opaque_reference.material_ids.end())opaque_stock.materials_dirty={true,true};
     auto found=world.recipe_dependencies.find({kind,id});if(found==world.recipe_dependencies.end())return;
-    if(retire){auto indices=std::vector<uint32_t>(found->second.begin(),found->second.end());for(uint32_t index:indices){auto& r=world.recipes[index];if(!r.alive)continue;r.valid=false;r.alive=false;r.material_epochs={};brief_recipe(r);remove_recipe_dependencies(r);world.free_recipes.push_back(index);--world.recipe_live;++world.recipe_retired;}}
-    else for(uint32_t index:found->second){auto& r=world.recipes[index];r.valid=false;r.material_epochs={};brief_recipe(r);}
+    if(retire){auto indices=found->second.recipes;for(uint32_t index:indices){auto& r=world.recipes[index];if(!r.alive)continue;r.valid=false;r.alive=false;r.material_epochs={};brief_recipe(r);remove_recipe_dependencies(r);world.free_recipes.push_back(index);--world.recipe_live;++world.recipe_retired;}}
+    else for(uint32_t index:found->second.recipes){auto& r=world.recipes[index];r.valid=false;r.material_epochs={};brief_recipe(r);}
 }
 void validate_world_recipe(WorldRecipe& r){
     if(r.valid)return;
@@ -30,10 +36,14 @@ void validate_world_recipe(WorldRecipe& r){
     if(world_voxel(packet.pipeline)){const auto& m=world.voxel_materials.at(packet.color);for(uint32_t i=0;i<3;i++)r.arrays[i]=m.arrays[i];r.random=m.random;}
     update_recipe_dependencies(r);r.valid=true;brief_recipe(r);++world.current().recipe_stats.revalidated;
 }
-uint64_t register_world_recipe(const SevkWorldRecipe& source){settle_cells();
+// A validated recipe, not yet published (no slot, generation or dependencies).
+WorldRecipe make_world_recipe(const SevkWorldRecipe& source){
     if(recording || source.size!=sizeof(source) || source.reserved)throw std::runtime_error("invalid world recipe registration");
     WorldRecipe r{};r.alive=true;r.packet.size=sizeof(SevkWorldDraw);r.packet.pipeline=source.pipeline;r.packet.mesh=source.mesh;r.packet.color=source.color;r.packet.normal=source.normal;r.packet.extensions=source.extensions;r.packet.alpha=source.alpha;r.packet.object_bytes=source.object_bytes;
     validate_world_recipe(r); // Validate before publishing a handle or consuming a reusable slot.
+    return r;
+}
+uint64_t publish_world_recipe(WorldRecipe&& r){
     uint32_t index;
     if(world.free_recipes.empty()){if(world.recipes.size()>=65536)throw std::runtime_error("world recipe table exceeds65536 live/retired slots");index=uint32_t(world.recipes.size());world.recipes.emplace_back();}
     else {index=world.free_recipes.back();world.free_recipes.pop_back();}
@@ -41,11 +51,15 @@ uint64_t register_world_recipe(const SevkWorldRecipe& source){settle_cells();
     world.recipes[index]=std::move(r);update_recipe_dependencies(world.recipes[index]);brief_recipe(world.recipes[index]);++world.recipe_live;++world.recipe_registered;
     return (uint64_t(world.recipes[index].generation)<<32)|(uint64_t(index)+1);
 }
-// Batch form: every recipe validates before any handle is published, so a bad entry registers nothing.
+uint64_t register_world_recipe(const SevkWorldRecipe& source){settle_cells();return publish_world_recipe(make_world_recipe(source));}
+// Batch form: every recipe validates (once) before any handle is published, so a bad entry registers nothing.
 void register_world_recipes(const SevkWorldRecipe* sources,uint32_t count,uint64_t* handles){
-    for(uint32_t i=0;i<count;++i){const auto& s=sources[i];if(recording || s.size!=sizeof(s) || s.reserved)throw std::runtime_error("invalid world recipe registration");
-        WorldRecipe r{};r.alive=true;r.packet.size=sizeof(SevkWorldDraw);r.packet.pipeline=s.pipeline;r.packet.mesh=s.mesh;r.packet.color=s.color;r.packet.normal=s.normal;r.packet.extensions=s.extensions;r.packet.alpha=s.alpha;r.packet.object_bytes=s.object_bytes;validate_world_recipe(r);}
-    for(uint32_t i=0;i<count;++i)handles[i]=register_world_recipe(sources[i]);
+    using clock=std::chrono::steady_clock;auto ns=[](clock::time_point a,clock::time_point b){return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(b-a).count());};
+    auto t0=clock::now();settle_cells();std::vector<WorldRecipe> made;made.reserve(count);
+    for(uint32_t i=0;i<count;++i)made.push_back(make_world_recipe(sources[i]));
+    auto t1=clock::now();
+    for(uint32_t i=0;i<count;++i)handles[i]=publish_world_recipe(std::move(made[i]));
+    auto t2=clock::now();auto& s=voxels.stats;++s.recipe_batches;s.recipe_count+=count;s.recipe_ns+=ns(t0,t2);s.recipe_validate_ns+=ns(t0,t1);
 }
 // Deferred world intake (opt-in, SE_VULKAN_DEFERRED_WORLD_QUEUE=1; off by default because the build then
 // lengthens recording and BeginFrame waited for it more often in paired runs): queue_world_recipes checks

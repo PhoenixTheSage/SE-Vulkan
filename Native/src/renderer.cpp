@@ -303,7 +303,11 @@ struct EnvironmentState {
 };
 struct RecipeDependency {uint32_t kind;uint64_t id;bool operator==(const RecipeDependency& b)const{return kind==b.kind&&id==b.id;}};
 struct RecipeDependencyHash {size_t operator()(const RecipeDependency& k)const noexcept{return std::hash<uint64_t>{}(k.id)^(size_t(k.kind)*0x9e3779b9u);}};
-struct WorldRecipe {uint32_t index=UINT32_MAX;std::vector<RecipeDependency> dependencies;SevkWorldDraw packet{};Mesh* geometry{};uint32_t generation{};bool alive{},valid{};uint64_t arrays[3]{},random{};
+// Recipes that use one resource, unordered; each recipe keeps its slot here, so removal is a swap with the last entry.
+// A bucket is erased once empty, and no recipe then points at it.
+struct RecipeBucket {std::vector<uint32_t> recipes;};
+struct RecipeDependencyRef {RecipeDependency dep;RecipeBucket* bucket;uint32_t slot;};
+struct WorldRecipe {uint32_t index=UINT32_MAX;std::vector<RecipeDependencyRef> dependencies;SevkWorldDraw packet{};Mesh* geometry{};uint32_t generation{};bool alive{},valid{};uint64_t arrays[3]{},random{};
     // Plan 2 D2: the recording thread writes the material cache per draw while Build reads packet and geometry for
     // the next frame's draws; its own cache line keeps those writes from invalidating the lines Build reads.
     alignas(64) std::array<VkDescriptorSet,2> materials{};std::array<uint64_t,2> material_epochs{};};
@@ -367,7 +371,7 @@ struct WorldState {ModelState models;
     // Compact per-recipe summary the world intake checks handles and spans against: the full records are
     // large and scattered, so a 3,000-draw scan of them is cache-bound.
     struct RecipeBrief {uint32_t generation{},object_bytes{};bool alive{},valid{},instanced{},decal{};};std::vector<RecipeBrief> recipe_brief;
-    std::deque<WorldRecipe> recipes;std::vector<uint32_t> free_recipes;std::unordered_map<RecipeDependency,std::unordered_set<uint32_t>,RecipeDependencyHash> recipe_dependencies;uint32_t recipe_live{},recipe_registered{},recipe_retired{};
+    std::deque<WorldRecipe> recipes;std::vector<uint32_t> free_recipes;std::unordered_map<RecipeDependency,RecipeBucket,RecipeDependencyHash> recipe_dependencies;uint32_t recipe_live{},recipe_registered{},recipe_retired{};
     bool parallel_cascades{};
     bool parallel_queue{};
     VkCommandPool cascade_pools[2][8]{};VkCommandBuffer cascade_commands[2][8]{};

@@ -14,7 +14,7 @@ namespace ClientPlugin.Rendering.Interop;
     public float CenterX,CenterY,CenterZ,OriginX,OriginY,OriginZ,Radius;
     public uint Flags,Cascades,Reserved;
 }
-[StructLayout(LayoutKind.Sequential,Pack=8)] public struct NativeVoxelCellStats {public uint Size,Cells,Parts,Records,Draws,Stale,Frames,Reserved;public ulong ObjectBytes,DrawsTotal,StaleTotal;}
+[StructLayout(LayoutKind.Sequential,Pack=8)] public struct NativeVoxelCellStats {public uint Size,Cells,Parts,Records,Draws,Stale,Frames,Reserved;public ulong ObjectBytes,DrawsTotal,StaleTotal,MeshBatches,MeshUploads,MeshRemoves,MeshSettleNs,MeshUploadNs,MeshRemoveNs,RecipeBatches,RecipeCount,RecipeNs,RecipeValidateNs,RemoveInvalidateNs,RemoveCollectNs;}
 
 // Resident voxel cells (se_voxel_cells.h). Stage A commits changed cells and adds one record per drawn cell to the
 // frame's emission; stage B queues both right after the world queue, before the cell emission that appends the
@@ -40,7 +40,7 @@ public sealed partial class NativeBackend
         }
     }
     public void SetVoxelLayout(uint layout,NativeVoxelLayout value){value.Bytes=value.Size;Check(voxelLayout(context,layout,ref value),context);}
-    public NativeVoxelCellStats GetVoxelCellStats(){var stats=new NativeVoxelCellStats{Size=56};if(VoxelCellsAvailable)Check(voxelStats(context,ref stats),context);return stats;}
+    public NativeVoxelCellStats GetVoxelCellStats(){var stats=new NativeVoxelCellStats{Size=152};if(VoxelCellsAvailable)Check(voxelStats(context,ref stats),context);return stats;}
     readonly List<NativeVoxelCommit> voxelCommits=new();readonly List<NativeVoxelPart> voxelParts=new();NativeVoxelCommit[] commitArray=Array.Empty<NativeVoxelCommit>();NativeVoxelPart[] partArray=Array.Empty<NativeVoxelPart>();
     public void CommitVoxelCell(ulong handle,List<NativeVoxelPart> parts)
     {

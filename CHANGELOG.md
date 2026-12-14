@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Cut the slow frames when voxel clipmaps stream in bursts at 1500 m/s. Each world recipe sat in about nine hash sets, one per resource it uses (mesh, pipeline, voxel material group, arrays), and voxel streaming adds and drops about 240,000 recipes in a 20 s leg. Each set is now a plain list in which every recipe keeps its own slot, so adding and removing are O(1) and never hash. Batched recipe registration also validates each recipe once instead of twice.
+
+  In the 1500 m/s planet leg:
+
+  | | before | after |
+  |---|---|---|
+  | recipe publication | 475 ms | 146 ms |
+  | recipe invalidation on mesh removal | 354 ms | 142 ms |
+  | frames over 50 ms | 37 | 23 |
+  | time in those frames | 2.76 s | 1.72 s (DX11: 6.5 s) |
+  | 99th-percentile frame | 60 ms | 49 ms |
+- The spectator flight's `VoxelCells` counters now also report native voxel mesh batches and recipe registrations by step.
 - Cut the voxel grass cost when flying fast over planets. Every new or retired grass stream was its own native call, and each one waited for the frame being recorded and the cell-emission job, then created three GPU buffers. At 1500 m/s that cost 2.8 ms per frame. A frame's grass uploads and removals now go out in one deferred call, which stage B replays, using the shared geometry pages and staging. Set `SE_VULKAN_FOLIAGE_BATCH=0` to send one call per stream.
 
   In the 1500 m/s planet leg:

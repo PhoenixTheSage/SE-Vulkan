@@ -138,13 +138,16 @@ public sealed partial class Plugin
     {
         var backend=(flightRenderer==null?null:BackendField?.GetValue(flightRenderer)) as ClientPlugin.Rendering.Interop.NativeBackend;var voxels=flightRenderer==null?null:voxelsFieldFlight?.GetValue(flightRenderer) as VulkanVoxels;
         if(backend==null||voxels==null)return null;var stats=backend.GetVoxelCellStats();
-        return new[]{(long)stats.Frames,(long)stats.DrawsTotal,(long)stats.StaleTotal,voxels.ResidentDraws,voxels.ResidentCommits,stats.Cells,stats.Parts};
+        return new[]{(long)stats.Frames,(long)stats.DrawsTotal,(long)stats.StaleTotal,voxels.ResidentDraws,voxels.ResidentCommits,stats.Cells,stats.Parts,
+            (long)stats.MeshBatches,(long)stats.MeshUploads,(long)stats.MeshRemoves,(long)stats.MeshSettleNs,(long)stats.MeshUploadNs,(long)stats.MeshRemoveNs,(long)stats.RecipeBatches,(long)stats.RecipeCount,(long)stats.RecipeNs,(long)stats.RecipeValidateNs,(long)stats.RemoveInvalidateNs,(long)stats.RemoveCollectNs};
     }
     [MethodImpl(MethodImplOptions.NoInlining)]
     object VoxelCellsDelta()
     {
         var now=VoxelCellsSnapshot();var at=voxelCellsAt;if(now==null||at==null)return null;
-        return new{Frames=now[0]-at[0],NativeDraws=now[1]-at[1],Stale=now[2]-at[2],ManagedParts=now[3]-at[3],Commits=now[4]-at[4],LiveCells=now[5],LiveParts=now[6]};
+        double Ms(int i)=>Math.Round((now[i]-at[i])/1e6,1);
+        return new{Frames=now[0]-at[0],NativeDraws=now[1]-at[1],Stale=now[2]-at[2],ManagedParts=now[3]-at[3],Commits=now[4]-at[4],LiveCells=now[5],LiveParts=now[6],
+            MeshBatches=now[7]-at[7],MeshUploads=now[8]-at[8],MeshRemoves=now[9]-at[9],MeshSettleMs=Ms(10),MeshUploadMs=Ms(11),MeshRemoveMs=Ms(12),RecipeBatches=now[13]-at[13],Recipes=now[14]-at[14],RecipeMs=Ms(15),RecipeValidateMs=Ms(16),RemoveInvalidateMs=Ms(17),RemoveCollectMs=Ms(18)};
     }
     // SE_VULKAN_FLIGHT_RESIDENT_AB=1: during planet-hold the camera is still; resident cells go off, on, off in the same
     // process with a full-frame screenshot in each phase, so terrain parity is judged against an off/off control.
