@@ -104,6 +104,7 @@ class Program
         backend.BeginUploads();scene.Materials.Prepare(Enumerable.Range(0,22).Select(i=>new MyVoxelMaterialTriple(i,-1,-1)));backend.EndUploads();
         Check(scene.Materials.Get(lookupTriple)!=cachedGroup && scene.Materials.AtlasStatus=="512px:1","replacement resolves a new atlas without changing its tier");
         scene.Materials.ClearResident();Check(scene.Materials.ResolvedCount==0 && scene.Materials.ResidentBytes==0,"voxel unload clears lookup references and residency");
+        long geometryBaseline=VoxelGeometry.LiveCount;
         meshCountsAtHandoff.Clear();int notified=0;fake.Actor.CellChange+=(_,_,_)=>notified++;fake.Actor.BeginBatch(MyVoxelActorTransitionMode.Immediate);var cell=fake.Actor.CreateCell(Vector3D.Zero,0);cell.SetVisible(true);Check(!cell.Visible,"visibility remains staged before batch commit");
         var list=new MyList<MyVertexFormatVoxelSingleData>();foreach(var v in vertices)list.Add(v);ushort[] input={0,1,2};var processor=fake.VoxelRenderDataProcessorProvider.GetRenderDataProcessor(3,3,1);fixed(ushort* p=input)processor.AddPart(list,p,3,new MyVoxelMaterialTriple(0,-1,-1));var data=new MyVoxelRenderCellData();processor.GetDataAndDispose(ref data);
         Check(data.VertexCount==3&&data.IndexCount==3,"worker processor returns owned packed cell data");IMyVoxelUpdateBatch batch=null;cell.UpdateMesh(ref data,ref batch);Check(data.Vertices==null&&data.Indices==null,"cell takes ownership and disposes native mesher buffers");batch.Commit();Check(scene.MeshUpdates==0,"cell mesh replacement waits for actor batch");fake.Actor.EndBatch(true);scene.FlushMessages();Check(cell.Visible&&notified==1&&scene.MeshUpdates==1,"atomic batch applies mesh and visibility notifications");
@@ -136,13 +137,14 @@ class Program
             bool same=true;for(int c=0;c<multiCells.Count;c++)
             {
                 var uploaded=(System.Collections.IList)multiCells[c].GetType().GetField("Parts")!.GetValue(multiCells[c])!;same&=uploaded.Count==2;
-                for(int k=0;k<uploaded.Count&&same;k++){var part=uploaded[k]!;var pv=(MyVertexFormatVoxelSingleData[])part.GetType().GetField("Vertices")!.GetValue(part)!;var pi=(uint[])part.GetType().GetField("Indices")!.GetValue(part)!;
+                for(int k=0;k<uploaded.Count&&same;k++){var part=uploaded[k]!;var geometry=(VoxelGeometry)part.GetType().GetField("Geometry")!.GetValue(part)!;var pv=geometry.CopyVertices();var pi=geometry.CopyIndices();
                     same&=pi.SequenceEqual(expected[c][k].I)&&pv.Length==expected[c][k].V.Length&&pv.Select(v=>v.Position).SequenceEqual(expected[c][k].V.Select(v=>v.Position));}
             }
             Check(same,"multi-material cells repack each part to its own vertices in first-use order ("+(VulkanVoxels.ParallelRepackEnabled?"parallel":"owner thread")+")");
             fake.Actor.BeginBatch();foreach(IMyVoxelActorCell mc in multiCells)fake.Actor.DeleteCell(mc);fake.Actor.EndBatch(false);scene.FlushMessages();
         }
         scene.Update(MatrixD.Identity,null,100,false);Check(fake.Updates==1,"owner thread pumps API-neutral LOD controller");scene.Process(new MyRenderMessageRemoveRenderObject{ID=5});scene.FlushMessages();Check(fake.Unloaded&&scene.ActorCount==0,"voxel actor removal unloads clipmap");
+        Check(VoxelGeometry.LiveCount==geometryBaseline,"every cell's native geometry is freed when its part retires or its actor unloads ("+(VoxelGeometry.LiveCount-geometryBaseline)+" left)");
         backend.BeginPacketCollection();backend.RemoveResource(3,104);backend.RemoveResource(6,103);foreach(ulong id in new ulong[]{100,101,102})backend.RemoveResource(5,id);foreach(ulong id in new ulong[]{110,111,112})backend.RemoveResource(0,id);backend.BeginFrame(projection,Vector3.Forward,Vector3.One,Vector3.Zero,Color.Black);backend.EndFrame();
         var stats=backend.GetStats();Check(stats.ValidationEnabled!=0,"Khronos validation is enabled");Check(stats.ValidationErrors==0,"zero core/synchronization validation errors");Check(stats.Meshes==0&&stats.Textures==1,"unload returns resources to native fallback baseline");
         File.WriteAllText(Path.Combine(output,"result.json"),JsonSerializer.Serialize(new{Checks=checks,ValidationErrors=stats.ValidationErrors,Frames=stats.SubmittedFrames,WorldDraws=backend.GetWorkStats().WorldDraws,UploadBatches=backend.GetWorkStats().UploadBatches},new JsonSerializerOptions{WriteIndented=true}));return 0;

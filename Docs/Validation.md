@@ -1238,3 +1238,33 @@ The asteroid and hold legs are unchanged. The slow frames left in this leg are m
 **Tests.**
 - `VoxelGpuTests` adds a multi-material check: four two-material cells in one batch, compared with a dictionary-repack reference. It passes with the parallel repack on and off.
 - `WorldPassGpuTests` (551), `GpuSceneLiveTests` (183), `GpuOpaqueStockRaster --resident-delta-only` (158) and the stock geometry replace/remove lanes pass.
+
+## Voxel part geometry off the GC heap, 2026-12-14
+
+**Problem.** After the clipmap fixes, the slow 1500 m/s frames ran several gen-1 collections each. Every voxel part kept its vertex and index arrays for the cell's lifetime, because foliage generation reads them later. Streaming thousands of cells a second therefore promoted that geometry out of gen 0. Multi-material cells also allocated a full-cell copy first.
+
+**Change.** `VoxelGeometry` holds a part's geometry in `Marshal.AllocHGlobal` memory:
+- `UpdateMesh` copies the cell straight into it.
+- `CellMesh.Prepare` packs each material part into its own geometry, or hands the cell's geometry to a single full-range part, whose indices it now validates.
+- Retirement, cell disposal and failed or skipped applies free it. A finalizer covers anything missed.
+- The batched upload passes its pointers without pinning and reuses its packing arrays.
+- `VulkanFoliage.GeneratePoints` gains a pointer overload; the array overload validates indices and forwards.
+- Native memory has no GC safety net, so `FlushMessages` and `Update` wait for a running plan-ahead worker (which can read part geometry for foliage) before any cell can be freed.
+
+**Tests.**
+- `VoxelGpuTests` reads the multi-material result through `VoxelGeometry`, and adds "every cell's native geometry is freed when its part retires or its actor unloads". It passes with the batch and parallel repack on, with the parallel repack off, and with the batch off.
+- `WorldPassGpuTests` (551), `EnvironmentGpuTests`, `GpuSceneLiveTests` (183) and `GpuOpaqueStockRaster --resident-delta-only` (158) pass.
+- `GuestDepthGpuTests` fails "accepted froxel history reduces current center-pixel rejection" with and without this change.
+
+**Build pitfall found on the way.** Restoring a source file with `Copy-Item` keeps its old timestamp, so MSBuild skips recompiling it. The deployed native DLL kept temporary diagnostics until the file was touched and rebuilt. Check a deployed DLL for leftover diagnostic strings after such a restore.
+
+**Paired flight** (this change `Vulkan-8871adac…`, then HEAD `Vulkan-ac8200b1…`, same native DLL):
+
+| Leg | gen0 / gen1 / gen2 | GC pause | p99 / max frame |
+|---|---|---|---|
+| planet-500, HEAD | 465 / 212 / 2 | 1,621 ms | 21.4 / 145 ms |
+| planet-500, native geometry | 288 / 62 / 1 | 960 ms | 17.9 / 168 ms |
+| planet-1500, HEAD | 441 / 250 / 3 | 1,895 ms | 159 / 302 ms |
+| planet-1500, native geometry | 284 / 84 / 0 | 1,175 ms | 150 / 250 ms |
+
+Rock legs, with no planet streaming, run about 200 gen-0 collections and 450 ms of pause per 20 s leg in both runs, so the voxel share of the planet-1500 pause fell from about 1.45 s to about 0.7 s. Frame-time tails moved little: the planet-1500 leg's 99th percentile and its count of frames over 50 ms (53 vs 60) stayed within noise. Its remaining slow frames are not mainly GC.

@@ -43,25 +43,25 @@ public sealed partial class NativeBackend
     }
     public void UploadVoxelMesh(ulong id,MyVertexFormatVoxelSingleData[] vertices,uint[] indices)
     {Check(VoxelApi.Mesh(context,id,vertices,(uint)vertices.Length,indices,(uint)indices.Length),context);}
-    // One clipmap update's cell geometry: all uploads, then all removals, in one native call.
-    public void ApplyVoxelMeshes(List<(ulong Id,MyVertexFormatVoxelSingleData[] Vertices,uint[] Indices)> uploads,List<ulong> removes)
+    public unsafe void UploadVoxelMesh(ulong id,ClientPlugin.Rendering.Scene.VoxelGeometry geometry)
+    {if(geometry==null||geometry.Disposed)throw new ObjectDisposedException(nameof(geometry));Check(VoxelApi.MeshPointer(context,id,(IntPtr)geometry.Vertices,(uint)geometry.VertexCount,(IntPtr)geometry.Indices,(uint)geometry.IndexCount),context);}
+    // Native-heap geometry needs no pinning; the packing buffers are reused across flushes.
+    VoxelMeshUpload[] voxelPacked=new VoxelMeshUpload[64];ulong[] voxelRemoves=new ulong[64];
+    public unsafe void ApplyVoxelMeshes(List<(ulong Id,ClientPlugin.Rendering.Scene.VoxelGeometry Geometry)> uploads,List<ulong> removes)
     {
         if(uploads.Count==0&&removes.Count==0)return;
-        var packed=new VoxelMeshUpload[uploads.Count];var pins=new GCHandle[uploads.Count*2];int pinned=0;
-        try
+        if(voxelPacked.Length<uploads.Count)voxelPacked=new VoxelMeshUpload[Math.Max(uploads.Count,voxelPacked.Length*2)];
+        if(voxelRemoves.Length<removes.Count)voxelRemoves=new ulong[Math.Max(removes.Count,voxelRemoves.Length*2)];
+        for(int i=0;i<uploads.Count;i++)
         {
-            for(int i=0;i<uploads.Count;i++)
-            {
-                var (id,vertices,indices)=uploads[i];
-                pins[pinned++]=GCHandle.Alloc(vertices,GCHandleType.Pinned);pins[pinned++]=GCHandle.Alloc(indices,GCHandleType.Pinned);
-                packed[i]=new VoxelMeshUpload{Id=id,Vertices=pins[pinned-2].AddrOfPinnedObject(),Indices=pins[pinned-1].AddrOfPinnedObject(),VertexCount=(uint)vertices.Length,IndexCount=(uint)indices.Length};
-            }
-            var ids=removes.ToArray();
-            Check(VoxelApi.Apply(context,packed,(uint)packed.Length,ids,(uint)ids.Length),context);
+            var (id,g)=uploads[i];if(g==null||g.Disposed)throw new ObjectDisposedException("voxel geometry");
+            voxelPacked[i]=new VoxelMeshUpload{Id=id,Vertices=(IntPtr)g.Vertices,Indices=(IntPtr)g.Indices,VertexCount=(uint)g.VertexCount,IndexCount=(uint)g.IndexCount};
         }
-        finally{for(int i=0;i<pinned;i++)pins[i].Free();}
+        removes.CopyTo(voxelRemoves);
+        Check(VoxelApi.Apply(context,voxelPacked,(uint)uploads.Count,voxelRemoves,(uint)removes.Count),context);
         foreach(ulong id in removes)DropWorldRecipes(3,id);
     }
+    // One clipmap update's cell geometry: all uploads, then all removals, in one native call.
     public void UploadVoxelArray(ulong id,int width,int height,int format,bool srgb,int layers,int mips,byte[] bytes)
     {Check(VoxelApi.Array(context,id,(uint)width,(uint)height,TextureFormat(format),srgb?1u:0u,(uint)layers,(uint)mips,bytes,(ulong)bytes.Length),context);}
     public void BuildVoxelArray(ulong id,int size,bool srgb,ulong[] sources){Check(VoxelApi.Build(context,id,(uint)size,srgb?1u:0u,sources,(uint)sources.Length),context);}
@@ -71,6 +71,7 @@ public sealed partial class NativeBackend
 internal sealed class VoxelFunctions
 {
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int MeshFn(IntPtr context,ulong id,[In] MyVertexFormatVoxelSingleData[] vertices,uint count,uint[] indices,uint indexCount);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int MeshPointerFn(IntPtr context,ulong id,IntPtr vertices,uint count,IntPtr indices,uint indexCount);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int ArrayFn(IntPtr context,ulong id,uint width,uint height,uint format,uint srgb,uint layers,uint mips,byte[] data,ulong bytes);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int MaterialFn(IntPtr context,ulong id,byte[] constants,uint count,ulong[] arrays,ulong random);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int StatsFn(IntPtr context,ref NativeVoxelStats stats);
@@ -78,11 +79,11 @@ internal sealed class VoxelFunctions
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int ApplyFn(IntPtr context,[In] VoxelMeshUpload[] uploads,uint count,[In] ulong[] removes,uint removeCount);
     internal readonly BuildFn Build;internal readonly ApplyFn Apply;
     internal readonly StatsFn Stats;
-    internal readonly MeshFn Mesh;internal readonly ArrayFn Array;internal readonly MaterialFn Material;
+    internal readonly MeshFn Mesh;internal readonly MeshPointerFn MeshPointer;internal readonly ArrayFn Array;internal readonly MaterialFn Material;
     internal VoxelFunctions(Func<string,IntPtr> symbol)
     {
         T Get<T>(string name)where T:Delegate=>(T)Marshal.GetDelegateForFunctionPointer(symbol(name),typeof(T));
-        Build=Get<BuildFn>("sevk_build_voxel_array");Stats=Get<StatsFn>("sevk_get_voxel_stats");Mesh=Get<MeshFn>("sevk_upload_voxel_mesh");Array=Get<ArrayFn>("sevk_upload_voxel_array");Material=Get<MaterialFn>("sevk_set_voxel_material");Apply=Get<ApplyFn>("sevk_apply_voxel_meshes");
+        Build=Get<BuildFn>("sevk_build_voxel_array");Stats=Get<StatsFn>("sevk_get_voxel_stats");Mesh=Get<MeshFn>("sevk_upload_voxel_mesh");MeshPointer=Get<MeshPointerFn>("sevk_upload_voxel_mesh");Array=Get<ArrayFn>("sevk_upload_voxel_array");Material=Get<MaterialFn>("sevk_set_voxel_material");Apply=Get<ApplyFn>("sevk_apply_voxel_meshes");
     }
 }
 

@@ -49,11 +49,11 @@ public sealed class VulkanFoliage : IDisposable
             var first=definition.Entries[0];int at=id*16;foreach(float f in new[]{first.Size.X,first.Size.Y,first.SizeVariation}){Buffer.BlockCopy(BitConverter.GetBytes(f),0,table,at,4);at+=4;}Buffer.BlockCopy(BitConverter.GetBytes((uint)definition.Entries.Length),0,table,at,4);resident.Add(id,material);return material;
         }catch{backend.RemoveResource(5,material.Color);backend.RemoveResource(5,material.Normal);throw;}
     }
-    public List<Stream> Generate(MyVertexFormatVoxelSingleData[] vertices,uint[] indices,MyVoxelMaterialTriple triple,int lod,MatrixD actor)
+    public unsafe List<Stream> Generate(VoxelGeometry geometry,MyVoxelMaterialTriple triple,int lod,MatrixD actor)
     {
         var streams=new List<Stream>();
         try{byte[] ids={triple.I0,triple.I1,triple.I2};for(int slot=0;slot<3;++slot){byte id=ids[slot];if(id==255 || !materials.TryGetFoliage(id,out var definition) || !(definition.Density>0) || (definition.Entries==null || definition.Entries.Length==0))continue;
-            var points=GeneratePoints(vertices,indices,slot,id,definition.Density*Density/(1<<lod),1<<lod,actor);
+            var points=GeneratePoints(geometry.Vertices,geometry.Indices,geometry.IndexCount,slot,id,definition.Density*Density/(1<<lod),1<<lod,actor);
             if(points.Length==0)continue;PrepareResourceChange();var stream=new Stream{Mesh=next++,Material=id};backend.UploadFoliage(stream.Mesh,points);streams.Add(stream);GeneratedPoints+=points.Length;
         }return streams;}catch{Retire(streams);throw;}
     }
@@ -66,10 +66,16 @@ public sealed class VulkanFoliage : IDisposable
     public void Dispose()=>Clear();
     // Source: FoliageStreaming.hlsl. Copy triangle distribution and Park-Miller
     // sequence once per replacement, avoiding Vulkan transform-feedback extensions.
-    public static NativeFoliagePoint[] GeneratePoints(MyVertexFormatVoxelSingleData[] vertices,uint[] indices,int slot,byte material,float density,float scale,MatrixD rotation)
+    public static unsafe NativeFoliagePoint[] GeneratePoints(MyVertexFormatVoxelSingleData[] vertices,uint[] indices,int slot,byte material,float density,float scale,MatrixD rotation)
+    {
+        foreach(uint index in indices)if(index>=(uint)vertices.Length)throw new IndexOutOfRangeException("foliage vertex index");
+        fixed(MyVertexFormatVoxelSingleData* v=vertices)fixed(uint* i=indices)return GeneratePoints(v,i,indices.Length,slot,material,density,scale,rotation);
+    }
+    // Indices are validated against the vertex count when the part geometry is prepared.
+    public static unsafe NativeFoliagePoint[] GeneratePoints(MyVertexFormatVoxelSingleData* vertices,uint* indices,int indexCount,int slot,byte material,float density,float scale,MatrixD rotation)
     {
         var result=new List<NativeFoliagePoint>();
-        unchecked{for(int i=0;i<indices.Length;i+=3){var a=vertices[indices[i]];var b=vertices[indices[i+1]];var c=vertices[indices[i+2]];Vector3 p0=a.Position*scale,p1=b.Position*scale,p2=c.Position*scale;
+        unchecked{for(int i=0;i+2<indexCount;i+=3){var a=vertices[indices[i]];var b=vertices[indices[i+1]];var c=vertices[indices[i+2]];Vector3 p0=a.Position*scale,p1=b.Position*scale,p2=c.Position*scale;
             float weight=(((a.Material.PackedValue>>24)==slot?1:0)+((b.Material.PackedValue>>24)==slot?1:0)+((c.Material.PackedValue>>24)==slot?1:0))/3f;
             if(weight==0)continue;uint Seed(float v)=> (uint)(v*10+.5f);uint seed=Seed(p0.X)^(Seed(p1.X)*10)^(Seed(p2.X)*1000)^Seed(p0.Y)^(Seed(p1.Y)*10)^(Seed(p2.Y)*1000)^Seed(p0.Z)^(Seed(p1.Z)*10)^(Seed(p2.Z)*1000)^material;
             var random=new StockRandom(0x12345678^seed);float spawn=Vector3.Cross(p1-p0,p2-p0).Length()*.5f*density*weight;int count=Math.Min(24,(int)spawn+(random.Float()<spawn-(float)Math.Floor(spawn)?1:0));
