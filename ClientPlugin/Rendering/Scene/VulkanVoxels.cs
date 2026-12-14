@@ -118,7 +118,7 @@ public sealed partial class VulkanVoxels : IDisposable
     }
     // Part geometry is native memory: a plan-ahead worker that may read it (foliage) finishes before any replay,
     // clipmap update or cell disposal can free it.
-    void WaitPlan(){if(planTask!=null)planTask.Value.Wait();}
+    void WaitPlan(){if(planTask!=null)using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.VoxelPlanWait,false))planTask.Value.Wait();}
     public void FlushMessages()
     {
         WaitPlan();if(!LatchedMessages)LatchMessages();
@@ -158,7 +158,7 @@ public sealed partial class VulkanVoxels : IDisposable
     // same point and in the same order as before: foliage retirement, materials, recipes, packets,
     // foliage and visibility. Everything the plan reads is fixed before the shadow fit returns.
     public static bool PlanAheadEnabled=System.Environment.GetEnvironmentVariable("SE_VULKAN_VOXEL_PLAN_AHEAD")!="0";
-    RenderJobs.Job? planTask;Vector3D planCamera;
+    RenderJobs.Job? planTask;Vector3D planCamera;long planTicks,emitTicks,emitDraws;
     // Emit-ahead (job graph, plan item 2.2; SE_VULKAN_VOXEL_EMIT_AHEAD=0 turns it off): the plan job
     // continues into material preparation and emission into its own packet emitter, overlapping the
     // actor traversal. Draw splices the emitter where voxels used to emit, so the merged packet list
@@ -184,7 +184,7 @@ public sealed partial class VulkanVoxels : IDisposable
         if(!FastPathEnabled||!PlanAheadEnabled||!backend.WorldLayouts.TryGetValue(20,out var single)||!backend.WorldLayouts.TryGetValue(21,out var triple))return;
         // First use of a layout fills shared reflection caches; do it on this thread.
         VoxelObjectConstants.Warm(single);VoxelObjectConstants.Warm(triple);
-        planCamera=camera;bool ahead=EmitAheadEnabled;emittedAhead=false;planTask=RenderJobs.Start(()=>{Plan(camera,frustum,false);if(ahead)EmitAhead(camera);});
+        planCamera=camera;bool ahead=EmitAheadEnabled;emittedAhead=false;planTask=RenderJobs.Start(()=>{long t0=System.Diagnostics.Stopwatch.GetTimestamp();Plan(camera,frustum,false);long t1=System.Diagnostics.Stopwatch.GetTimestamp();planTicks=t1-t0;if(ahead){long draws=Draws;EmitAhead(camera);emitTicks=System.Diagnostics.Stopwatch.GetTimestamp()-t1;emitDraws=Draws-draws;}});
     }
     void DropPlan(){var task=planTask;planTask=null;if(task==null)return;task.Value.Join();if(emittedAhead){emittedAhead=false;backend.DiscardEmitter(emitter,true);}foreach(var item in cellScratch)RecycleConstants(item);}
     void RecycleConstants(CellDraw item){for(int i=0;i<item.PartCount;i++)ReflectedConstantBuffer.Recycle(partConstants[item.PartStart+i]);}
@@ -192,7 +192,9 @@ public sealed partial class VulkanVoxels : IDisposable
     {
         RequireOwner();FlushMessages();
         if(planTask!=null&&planCamera==camera){var task=planTask.Value;planTask=null;task.Wait();
-            if(emittedAhead){emittedAhead=false;backend.SpliceEmitter(emitter);foreach(uint id in aheadVisible)visible.Add(id);EmitAheadFrames++;return;}
+            // Plan and emission ran on a job (unscoped there); charge their time to this frame.
+            RendererCpuProfiler.Add(RendererCpuProfiler.Phase.VoxelCull,planTicks);
+            if(emittedAhead){RendererCpuProfiler.Add(RendererCpuProfiler.Phase.VoxelEmit,emitTicks,emitDraws);emittedAhead=false;using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.VoxelSplice,false))backend.SpliceEmitter(emitter);foreach(uint id in aheadVisible)visible.Add(id);EmitAheadFrames++;return;}
             if(EmitAheadEnabled)EmitAheadFallbacks++;
             Materials.BeginFrame();Foliage.BeginFrame();Emit(camera,visible);return;}
         Materials.BeginFrame();Foliage.BeginFrame();DropPlan();

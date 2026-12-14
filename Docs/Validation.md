@@ -1327,3 +1327,27 @@ The lane passes with 173 checks (165 with retention off, 158 with repartition of
 | median frame | 12.1 ms | 11.7 ms | 2.8 ms |
 
 Stalls at 1500 m/s are now below DX11's. The steady frame cost near a planet is still about four times DX11's (planet-hold 5.5 ms against 1.1 ms).
+
+## Near-planet frame cost, 2026-12-14
+
+**Measurement.** New timers: `VoxelCull` and `VoxelEmit` charge the plan-ahead job's time to the frame that joins it. `VoxelPlanWait` times the wait in `FlushMessages`, which is where `Draw` actually waits for that job. `VoxelSplice` is also timed. The flight's `VoxelCalls` gives per-frame counts (VoxelEmit calls = voxel packets). Run `Vulkan-71b0652f…` and later ones:
+
+| per frame | rock-hold | planet-hold |
+|---|---|---|
+| frame | 3.2 ms | 5.5 ms |
+| voxel cells planned | 143 | 756 |
+| voxel packets | 1,875 | 8,779 |
+| plan (cull and object constants, job) | 0.27 ms | 1.26 ms |
+| emission (job) | 0.29 ms | 1.06 ms |
+| `VoxelsAndBillboards` (build thread; mostly the wait for the job) | 0.14 ms | 1.87 ms |
+| splice | 0.10 ms | 0.39 ms |
+| `QueueWorld` (launch thread) | 0.76 ms | 1.76 ms |
+| `StageGate` (build waits for the launch thread) | 0.54 ms | 1.63 ms |
+
+The planet costs about 6,900 extra packets a frame, at roughly 350 ns each across the voxel job, the build thread and the launch thread. A planet cell has about 12 material parts. Each part gets its own packet and its own object-constants block, although the blocks differ only by layout (single or triple material).
+
+**Tried and reverted: parallel plan.** The plan ran in contiguous cell ranges on up to 8 workers, merged in order. The voxel lane passed with it forced on for every frame. In flight (`Vulkan-ce621370…`), the plan's ranges fell only from 1.13 to 0.82 ms, while the launch thread's `QueueWorld` rose from 1.76 to 2.14 ms and `StageGate` from 1.63 to 2.01 ms. The planet-hold frame went from 5.5 to 5.8 ms. On this box the workers take CPU from the launch thread, so parallelising per-packet work does not shorten the frame. Batched pool rents and a per-thread layout memo were part of the same trial and were reverted with it.
+
+**Where the time can come from.**
+- **Shared per-cell constants.** Write one block per cell and layout instead of one per part (about 12× fewer). Native must then accept repeated object spans: `queue_world_recipes` requires `object_offset == cursor`, and old cells, the indirect plan and the GPU object upload assume one span per draw.
+- **GPU-resident voxel cells.** Like the resident GPU scene for grids: cells change only when the clipmap changes, so steady frames would send no voxel packets. This needs camera-relative transforms on the GPU and GPU culling of cells.

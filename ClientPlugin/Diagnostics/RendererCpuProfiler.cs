@@ -129,6 +129,13 @@ public static class RendererCpuProfiler
         if(active&&Environment.CurrentManagedThreadId==ownerManaged)return new Scope(phase,counters,Current);
         return default;
     }
+    // Time measured off the profiled threads (a job), charged to the calling lane once joined.
+    public static void Add(Phase phase,long ticks,long calls=1)
+    {
+        if(!Enabled)return;
+        var target=workerActive?workerCounters:active&&Environment.CurrentManagedThreadId==ownerManaged?Current:null;
+        if(target==null)return;ref var c=ref target[(int)phase];c.Calls+=calls;c.Wall+=ticks;
+    }
     static int ownerManaged;
     [ThreadStatic]static Counter[] workerCounters;
     [ThreadStatic]static bool workerActive;
