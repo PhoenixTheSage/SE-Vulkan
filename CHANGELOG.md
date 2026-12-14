@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Cut the voxel grass cost when flying fast over planets. Every new or retired grass stream was its own native call, and each one waited for the frame being recorded and the cell-emission job, then created three GPU buffers. At 1500 m/s that cost 2.8 ms per frame. A frame's grass uploads and removals now go out in one deferred call, which stage B replays, using the shared geometry pages and staging. Set `SE_VULKAN_FOLIAGE_BATCH=0` to send one call per stream.
+
+  In the 1500 m/s planet leg:
+
+  | | before | after |
+  |---|---|---|
+  | grass upload per frame | 2.8 ms | under 0.05 ms |
+  | frame | 12.4 ms | 9.5 ms |
+  | median frame | 9.7 ms | 6.6 ms |
+  | fps | 81 | 105 |
+- Register the draw recipes of newly committed voxel cells in one native call per frame (`sevk_register_world_recipes`) instead of one call per part.
+- CPU detail adds voxel timers: `VoxelFoliagePrepare`, `VoxelFoliageUpload`, `VoxelCommit`, `VoxelCommitMaterials` and `VoxelCommitRecipes`.
 - Keep voxel cells resident in the native renderer. Each frame used to send one packet and one object-constants block for every material part of every visible voxel cell: about 8,800 for a planet view. Native now keeps each cell's parts and writes their constants itself. Each frame, the plugin sends one record per drawn cell (transform, LOD, dither, spherize, shadow cascades), and the cell-emission job turns these records into draws. A cell is recommitted only when its meshes or material groups change. Culling, shadow cascades, foliage and visibility stay in the plugin.
 
   Results in the spectator flight 150 m above Pertam:

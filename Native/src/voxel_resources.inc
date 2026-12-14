@@ -52,15 +52,13 @@ void build_voxel_array(uint64_t id,uint32_t size,bool srgb,const uint64_t* sourc
 // is off: two buffer creations per part were most of the remaining ~50 us per uploaded part.
 // SE_VULKAN_VOXEL_ARENA=0 keeps standalone buffers unless the world arena is on.
 bool voxel_arena=[]{const char* v=std::getenv("SE_VULKAN_VOXEL_ARENA");return !(v&&std::strcmp(v,"0")==0);}();
-void apply_voxel_meshes(const SevkVoxelMeshUpload* uploads,uint32_t count,const uint64_t* removes,uint32_t remove_count){
-    if(recording || (count && !uploads) || (remove_count && !removes))throw std::runtime_error("invalid voxel mesh batch");
-    constexpr uint32_t stride=24;
+// A batch of new meshes (ids not reused): shared 16 MiB staging chunks with merged barriers, suballocated from the
+// geometry pages when the arena is on. draw_count is the mesh's index_count (foliage: points, with 3 dummy indices).
+struct MeshBatchItem {uint64_t id;const void* vertices;const uint32_t* indices;uint32_t vertex_count,index_count,draw_count;};
+void upload_mesh_batch(const MeshBatchItem* uploads,uint32_t count,uint32_t stride){
     for(uint32_t u=0;u<count;++u){const auto& x=uploads[u];
         if(!x.id || !x.vertices || !x.indices || !x.vertex_count || x.vertex_count>10000000 || !x.index_count || x.index_count%3 || x.index_count>30000000)throw std::runtime_error("invalid world mesh");
         for(uint32_t i=0;i<x.index_count;++i)if(x.indices[i]>=x.vertex_count)throw std::runtime_error("world index outside vertex array");}
-    for(uint32_t r=0;r<remove_count;++r)if(!removes[r])throw std::runtime_error("invalid resource kind/id");
-    if(!count && !remove_count)return;
-    settle_cells();
     constexpr uint64_t chunk_limit=16ull*1024*1024;
     std::vector<Mesh> made;std::vector<uint64_t> offsets;std::vector<VkBufferMemoryBarrier2> barriers;
     for(uint32_t begin=0;begin<count;){
@@ -72,14 +70,14 @@ void apply_voxel_meshes(const SevkVoxelMeshUpload* uploads,uint32_t count,const 
             for(uint32_t u=begin;u<end;++u){
                 const auto& x=uploads[u];auto& m=made[u-begin];uint64_t vb=uint64_t(x.vertex_count)*stride,ib=uint64_t(x.index_count)*4;
                 std::memcpy(static_cast<uint8_t*>(staging.mapped)+at,x.vertices,vb);std::memcpy(static_cast<uint8_t*>(staging.mapped)+at+vb,x.indices,ib);offsets[u-begin]=at;at+=vb+ib;
-                m.vertex_stride=stride;m.index_count=x.index_count;
+                m.vertex_stride=stride;m.index_count=x.draw_count;
                 if(world.geometry_arena_requested||voxel_arena){auto v=allocate_geometry(world.vertex_pages,vb,stride,VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
                     m.vertex_page=v.page;m.vertex_offset=v.offset;m.vertex_allocation=v.allocation;m.vertices.handle=world.vertex_pages[v.page].buffer.handle;m.vertices.bytes=vb;
                     auto i=allocate_geometry(world.index_pages,ib,4,VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
                     m.index_page=i.page;m.index_offset=i.offset;m.index_allocation=i.allocation;m.indices.handle=world.index_pages[i.page].buffer.handle;m.indices.bytes=ib;
                 }else{m.vertices=make_buffer(vb,ray_geometry_usage(VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_VERTEX_BUFFER_BIT),false);m.indices=make_buffer(ib,ray_geometry_usage(VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_INDEX_BUFFER_BIT),false);}
             }
-            check(vmaFlushAllocation(allocator,staging.memory,0,bytes),"flush voxel mesh batch");
+            check(vmaFlushAllocation(allocator,staging.memory,0,bytes),"flush mesh batch");
             immediate([&](VkCommandBuffer cmd){
                 auto add=[&](VkBuffer buffer,VkDeviceSize offset,VkDeviceSize size,VkPipelineStageFlags2 src,VkAccessFlags2 src_access,VkPipelineStageFlags2 dst,VkAccessFlags2 dst_access){
                     VkBufferMemoryBarrier2 b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};b.srcStageMask=src;b.srcAccessMask=src_access;b.dstStageMask=dst;b.dstAccessMask=dst_access;
@@ -107,9 +105,33 @@ void apply_voxel_meshes(const SevkVoxelMeshUpload* uploads,uint32_t count,const 
         }catch(...){destroy_buffer(staging);for(auto& m:made)destroy_mesh(m);throw;}
         begin=end;
     }
+}
+void apply_voxel_meshes(const SevkVoxelMeshUpload* uploads,uint32_t count,const uint64_t* removes,uint32_t remove_count){
+    if(recording || (count && !uploads) || (remove_count && !removes))throw std::runtime_error("invalid voxel mesh batch");
+    for(uint32_t r=0;r<remove_count;++r)if(!removes[r])throw std::runtime_error("invalid resource kind/id");
+    if(!count && !remove_count)return;
+    std::vector<MeshBatchItem> items(count);for(uint32_t u=0;u<count;++u){const auto& x=uploads[u];items[u]={x.id,x.vertices,x.indices,x.vertex_count,x.index_count,x.index_count};}
+    settle_cells();upload_mesh_batch(items.data(),count,24);
+    remove_mesh_batch(removes,remove_count);
+}
+void remove_mesh_batch(const uint64_t* removes,uint32_t remove_count){
     for(uint32_t r=0;r<remove_count;++r){
         uint64_t id=removes[r];invalidate_world_recipes(3,id,true,false);
         auto it=world.meshes.find(id);if(it!=world.meshes.end()){retired.push_back({next_completion,{},it->second});world.meshes.erase(it);++world_mesh_revision;}
     }
     stats.textures=textures.size();stats.meshes=meshes.size();collect();
+}
+// One frame's foliage stream changes (sevk_apply_foliage, deferrable): uploads then removals, in one batch on the
+// geometry pages. Per-stream sevk_upload_foliage/sevk_remove_resource were plain calls: each waited for the recording
+// and the cell-emission job and made three buffers; at 1500 m/s that cost about 0.7 ms per call on the build thread.
+void apply_foliage(const SevkFoliageUpload* uploads,uint32_t count,const SevkFoliagePoint* points,uint64_t point_count,const uint64_t* removes,uint32_t remove_count){
+    if(recording || (count && (!uploads || !points)) || (remove_count && !removes))throw std::runtime_error("invalid foliage batch");
+    for(uint32_t r=0;r<remove_count;++r)if(!removes[r])throw std::runtime_error("invalid resource kind/id");
+    static const uint32_t dummy[3]{};std::vector<MeshBatchItem> items(count);uint64_t at=0;
+    for(uint32_t u=0;u<count;++u){const auto& x=uploads[u];if(!x.id || !x.count || x.count>4000000 || at+x.count>point_count)throw std::runtime_error("invalid foliage upload");
+        items[u]={x.id,points+at,dummy,x.count,3,x.count};at+=x.count;}
+    if(at!=point_count)throw std::runtime_error("foliage point count mismatch");
+    if(!count && !remove_count)return;
+    settle_cells();upload_mesh_batch(items.data(),count,16);
+    if(remove_count)remove_mesh_batch(removes,remove_count);else{stats.textures=textures.size();stats.meshes=meshes.size();}
 }

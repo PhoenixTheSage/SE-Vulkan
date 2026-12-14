@@ -42,6 +42,42 @@ public sealed partial class NativeBackend
         return hint;
         }
     }
+    public struct WorldRecipeRequest {public uint Pipeline;public int Bytes;public ulong Mesh,Color,Normal,Extensions,Alpha;public WorldRecipe Hint;}
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int RegisterRecipesFn(IntPtr context,[In] RecipeDefinition[] recipes,uint count,[Out] ulong[] handles);
+    private RegisterRecipesFn registerRecipes;private bool registerRecipesProbed;
+    private RecipeDefinition[] batchDefinitions=new RecipeDefinition[64];private ulong[] batchHandles=new ulong[64];private RecipeKey[] batchKeys=new RecipeKey[64];
+    private readonly Dictionary<RecipeKey,int> batchAt=new();private int[] batchSlot=new int[64];
+    // EnsureWorldRecipe for many requests: the recipes not yet live register in one native call (each single
+    // registration waited for the recording and the cell-emission job). results[i] answers requests[i].
+    public void EnsureWorldRecipes(WorldRecipeRequest[] requests,int count,WorldRecipe[] results)
+    {
+        if(!registerRecipesProbed){registerRecipesProbed=true;try{registerRecipes=(RegisterRecipesFn)Marshal.GetDelegateForFunctionPointer(GetSymbol("sevk_register_world_recipes"),typeof(RegisterRecipesFn));}catch(EntryPointNotFoundException){}}
+        if(registerRecipes==null){for(int i=0;i<count;i++){var h=requests[i].Hint;ref var q=ref requests[i];results[i]=EnsureWorldRecipe(ref h,q.Pipeline,q.Mesh,q.Color,q.Normal,q.Extensions,q.Alpha,q.Bytes);}return;}
+        lock(worldRecipes){
+            int n=0;batchAt.Clear();if(batchSlot.Length<count)Array.Resize(ref batchSlot,Math.Max(count,batchSlot.Length*2));
+            for(int i=0;i<count;i++)
+            {
+                ref var q=ref requests[i];var key=new RecipeKey{Pipeline=q.Pipeline,Bytes=checked((uint)q.Bytes),Mesh=q.Mesh,Color=q.Color,Normal=q.Normal,Extensions=q.Extensions,Alpha=q.Alpha};
+                var hint=q.Hint;batchSlot[i]=-1;
+                if(hint!=null&&hint.Alive&&ReferenceEquals(hint.Owner,this)&&hint.Key.Equals(key)){results[i]=hint;continue;}
+                if(worldRecipes.TryGetValue(key,out hint)&&hint.Alive){results[i]=hint;continue;}
+                results[i]=null;
+                if(!batchAt.TryGetValue(key,out int at)){at=n++;batchAt.Add(key,at);
+                    if(batchDefinitions.Length<n){Array.Resize(ref batchDefinitions,n*2);Array.Resize(ref batchHandles,n*2);Array.Resize(ref batchKeys,n*2);}
+                    batchKeys[at]=key;batchDefinitions[at]=new RecipeDefinition{Size=56,Pipeline=key.Pipeline,Bytes=key.Bytes,Mesh=key.Mesh,Color=key.Color,Normal=key.Normal,Extensions=key.Extensions,Alpha=key.Alpha};}
+                batchSlot[i]=at;
+            }
+            if(n==0)return;
+            Check(registerRecipes(context,batchDefinitions,(uint)n,batchHandles),context);
+            var made=new WorldRecipe[n];
+            for(int k=0;k<n;k++)
+            {
+                var key=batchKeys[k];bool known=worldRecipes.ContainsKey(key);var recipe=made[k]=new WorldRecipe{Owner=this,Alive=true,Handle=batchHandles[k],Key=key};worldRecipes[key]=recipe;
+                if(!known){if(!worldRecipesByMesh.TryGetValue(key.Mesh,out var keys))worldRecipesByMesh.Add(key.Mesh,keys=new List<RecipeKey>(2));keys.Add(key);}
+            }
+            for(int i=0;i<count;i++)if(batchSlot[i]>=0)results[i]=made[batchSlot[i]];
+        }
+    }
     private WorldRecipe PacketRecipe(in WorldPacket packet){var recipe=packet.Recipe;return EnsureWorldRecipe(ref recipe,packet.Pipeline,packet.Mesh,packet.Color,packet.Normal,packet.Extensions,packet.Alpha,packet.Constants.Length);}
     // Advanced whenever handles may retire; native cell parts then recommit.
     public uint WorldRecipeRevision {get;private set;}

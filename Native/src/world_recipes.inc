@@ -41,6 +41,12 @@ uint64_t register_world_recipe(const SevkWorldRecipe& source){settle_cells();
     world.recipes[index]=std::move(r);update_recipe_dependencies(world.recipes[index]);brief_recipe(world.recipes[index]);++world.recipe_live;++world.recipe_registered;
     return (uint64_t(world.recipes[index].generation)<<32)|(uint64_t(index)+1);
 }
+// Batch form: every recipe validates before any handle is published, so a bad entry registers nothing.
+void register_world_recipes(const SevkWorldRecipe* sources,uint32_t count,uint64_t* handles){
+    for(uint32_t i=0;i<count;++i){const auto& s=sources[i];if(recording || s.size!=sizeof(s) || s.reserved)throw std::runtime_error("invalid world recipe registration");
+        WorldRecipe r{};r.alive=true;r.packet.size=sizeof(SevkWorldDraw);r.packet.pipeline=s.pipeline;r.packet.mesh=s.mesh;r.packet.color=s.color;r.packet.normal=s.normal;r.packet.extensions=s.extensions;r.packet.alpha=s.alpha;r.packet.object_bytes=s.object_bytes;validate_world_recipe(r);}
+    for(uint32_t i=0;i<count;++i)handles[i]=register_world_recipe(sources[i]);
+}
 // Deferred world intake (opt-in, SE_VULKAN_DEFERRED_WORLD_QUEUE=1; off by default because the build then
 // lengthens recording and BeginFrame waited for it more often in paired runs): queue_world_recipes checks
 // the frame contract and copies the blobs at once, but recipe validation and draw construction, and the

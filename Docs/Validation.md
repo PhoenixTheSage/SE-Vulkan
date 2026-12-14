@@ -1393,4 +1393,11 @@ It also checks the counters, that a cell needs no recommit, and that a removed c
 
 **Foliage at 1500 m/s.** The flight's `fol` column rose from about 2.3 s to 4.3 s per leg with the same number of `Generate` calls. The first foliage upload of a frame joins the previous launch (`BeforeResourceChange`). `Draw` now reaches that join earlier, so the wait moved into the foliage timer. The frame itself fell by 3.5 ms.
 
+**Foliage batching** (`Vulkan-5b06aeef…`):
+- Measured cause: each grass stream upload or removal was a plain native `call()`. A plain call waits for the in-flight recording and joins the cell-emission job (now larger, since it writes voxel constants), then creates a staging buffer and two mesh buffers.
+- At 1500 m/s, `VoxelFoliageUpload` was 2.79 ms per frame over 3.9 `Generate` calls. Point generation itself (`VoxelFoliagePrepare`, parallel) was 0.17 ms.
+- `sevk_apply_foliage` is deferrable, so a capturing stage A queues it and stage B replays it in issue order with `sevk_queue_foliage`. It also uses the voxel mesh batch's shared staging and geometry pages.
+- Result at 1500 m/s: `VoxelEmit` 3.97 → 1.39 ms, frame 12.4 → 9.5 ms, p50 9.65 → 6.62 ms. `EnvironmentGpuTests` checks that batched streams draw the same pixels as single uploads, and that one batch uploads and removes.
+- **Cell commits did not move:** `VoxelCommit` stays at about 0.5 ms per frame (57 µs per cell), with 11.7 ms in a clipmap burst, after batching recipe registration.
+
 **Still open.** At 1500 m/s, frames over 50 ms add up to about 2.7 s (DX11: 6.5 s), and the median frame is 9.4 ms. Foliage generation and cell commits are the largest remaining voxel costs in that leg. DX11 holds the planet at a 1.1 ms median.

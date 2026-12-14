@@ -259,12 +259,17 @@ public sealed partial class VulkanVoxels : IDisposable
         using var emitProfile=RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.VoxelEmit,false);
         PrepareFoliage();
         bool grass=Foliage.Density>0;double grassRange=Foliage.Distance*(double)Foliage.Distance;
+        staleCells.Clear();
+        foreach(var item in cellScratch)
+        {
+            var cell=item.Cell;bool stale=cell.Dirty||cell.ResolvedVersion!=Materials.GroupVersion;
+            if(!stale)foreach(var part in cell.Parts)if(part.Recipe==null||!part.Recipe.Alive){stale=true;break;}
+            if(stale)staleCells.Add(cell);
+        }
+        if(staleCells.Count!=0)CommitCells(staleCells);
         foreach(var item in cellScratch)
         {
             var cell=item.Cell;var actor=item.Actor;
-            bool stale=cell.Dirty||cell.ResolvedVersion!=Materials.GroupVersion;
-            if(!stale)foreach(var part in cell.Parts)if(part.Recipe==null||!part.Recipe.Alive){stale=true;break;}
-            if(stale)CommitCell(cell);
             ref var r=ref backend.AddVoxelRecord();
             FillRecord(ref r,cell.Handle,item.Matrix,cell.Offset,cell.Lod,actor.Dither,actor.SpherizeRadius,actor.SpherizeCenter-camera);
             r.OriginX=item.Origin.X;r.OriginY=item.Origin.Y;r.OriginZ=item.Origin.Z;r.Radius=item.Radius;
@@ -273,7 +278,7 @@ public sealed partial class VulkanVoxels : IDisposable
             if(item.Outside||item.Distance>=grassRange||!grass)continue;
             foreach(var part in cell.Parts)
             {
-                if((part.Foliage==null || part.FoliageVersion!=Materials.Version || part.Density!=Foliage.Density)&&FoliageTurn(part)){long at=System.Diagnostics.Stopwatch.GetTimestamp();Foliage.Retire(part.Foliage);part.Foliage=Foliage.Generate(part.Geometry,part.Material,cell.Lod,actor.Matrix,part.PreparedFoliage);part.PreparedFoliage=null;part.FoliageVersion=Materials.Version;part.Density=Foliage.Density;foliageTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-at;foliageCount++;}
+                if((part.Foliage==null || part.FoliageVersion!=Materials.Version || part.Density!=Foliage.Density)&&FoliageTurn(part)){long at=System.Diagnostics.Stopwatch.GetTimestamp();Foliage.Retire(part.Foliage);part.Foliage=Foliage.Generate(part.Geometry,part.Material,cell.Lod,actor.Matrix,part.PreparedFoliage);part.PreparedFoliage=null;part.FoliageVersion=Materials.Version;part.Density=Foliage.Density;long spent=System.Diagnostics.Stopwatch.GetTimestamp()-at;foliageTicks+=spent;foliageCount++;RendererCpuProfiler.Add(RendererCpuProfiler.Phase.VoxelFoliageUpload,spent);}
                 if(part.Foliage!=null)Foliage.Draw(part.Foliage,MatrixD.CreateScale(1.0/(1<<cell.Lod))*item.Matrix,actor.Dither);
             }
         }
@@ -291,17 +296,33 @@ public sealed partial class VulkanVoxels : IDisposable
         r.SpherizeRadius=spherizeRadius??0;r.SpherizeStart=spherizeRadius.HasValue?spherizeRadius.Value*1.1f:0;
         r.CenterX=(float)spherizeCenter.X;r.CenterY=(float)spherizeCenter.Y;r.CenterZ=(float)spherizeCenter.Z;
     }
-    void CommitCell(Cell cell)
+    // Stale cells commit together: every recipe they lack registers in one native call, then each cell's parts go
+    // to the commit list that stage B sends.
+    readonly List<Cell> staleCells=new();NativeBackend.WorldRecipeRequest[] recipeRequests=new NativeBackend.WorldRecipeRequest[256];NativeBackend.WorldRecipe[] recipeResults=new NativeBackend.WorldRecipe[256];
+    void CommitCells(List<Cell> cells)
     {
-        if(cell.Handle==0)cell.Handle=++nextCellHandle;
-        commitScratch.Clear();
-        foreach(var part in cell.Parts)
+        long at=System.Diagnostics.Stopwatch.GetTimestamp();int n=0;
+        foreach(var cell in cells)n+=cell.Parts.Count;
+        if(recipeRequests.Length<n){recipeRequests=new NativeBackend.WorldRecipeRequest[n*2];recipeResults=new NativeBackend.WorldRecipe[n*2];}
+        int k=0;
+        foreach(var cell in cells)foreach(var part in cell.Parts)
         {
-            bool single=part.Material.SingleMaterial;uint pipeline=single?20u:21u;ulong material=Materials.Get(part.Material);
-            var recipe=backend.EnsureWorldRecipe(ref part.Recipe,pipeline,part.Mesh,material,0,0,0,(int)(single?residentSingleBytes:residentTripleBytes));
-            commitScratch.Add(new NativeVoxelPart{Recipe=recipe.Handle,Layout=single?0u:1u});
+            bool single=part.Material.SingleMaterial;
+            recipeRequests[k++]=new NativeBackend.WorldRecipeRequest{Pipeline=single?20u:21u,Mesh=part.Mesh,Color=Materials.Get(part.Material),Bytes=(int)(single?residentSingleBytes:residentTripleBytes),Hint=part.Recipe};
         }
-        backend.CommitVoxelCell(cell.Handle,commitScratch);cell.Committed=true;cell.Dirty=false;cell.ResolvedVersion=Materials.GroupVersion;ResidentCommits++;
+        long materialsAt=System.Diagnostics.Stopwatch.GetTimestamp();RendererCpuProfiler.Add(RendererCpuProfiler.Phase.VoxelCommitMaterials,materialsAt-at,n);
+        backend.EnsureWorldRecipes(recipeRequests,n,recipeResults);
+        RendererCpuProfiler.Add(RendererCpuProfiler.Phase.VoxelCommitRecipes,System.Diagnostics.Stopwatch.GetTimestamp()-materialsAt);
+        k=0;
+        foreach(var cell in cells)
+        {
+            if(cell.Handle==0)cell.Handle=++nextCellHandle;
+            commitScratch.Clear();
+            foreach(var part in cell.Parts){var recipe=part.Recipe=recipeResults[k++];commitScratch.Add(new NativeVoxelPart{Recipe=recipe.Handle,Layout=part.Material.SingleMaterial?0u:1u});}
+            backend.CommitVoxelCell(cell.Handle,commitScratch);cell.Committed=true;cell.Dirty=false;cell.ResolvedVersion=Materials.GroupVersion;ResidentCommits++;
+        }
+        Array.Clear(recipeRequests,0,n);Array.Clear(recipeResults,0,n);
+        RendererCpuProfiler.Add(RendererCpuProfiler.Phase.VoxelCommit,System.Diagnostics.Stopwatch.GetTimestamp()-at,cells.Count);
     }
     // One cell pass: the material set and the emitted packets both use the
     // same transform, bounds and cull decision, so survivors are recorded once
@@ -354,7 +375,7 @@ public sealed partial class VulkanVoxels : IDisposable
                 uint pipeline=part.Material.SingleMaterial?20u:21u;ulong material=Materials.Get(part.Material);
                 if(backend.WorldRecipesEnabled)backend.EnsureWorldRecipe(ref part.Recipe,pipeline,part.Mesh,material,0,0,0,objectConstants.Length);
                 backend.AddWorldPacket(pipeline,part.Mesh,material,0,0,0,objectConstants,null,1,(item.Casts?0u:512u)|(outside?4096u:0u)|(outsideProbe?16384u:0u),item.Cascades,item.Origin,item.Radius,recipe:part.Recipe);Draws++;
-                if(!outside && distance<Foliage.Distance*Foliage.Distance && Foliage.Density>0){if((part.Foliage==null || part.FoliageVersion!=Materials.Version || part.Density!=Foliage.Density)&&FoliageTurn(part)){long at=System.Diagnostics.Stopwatch.GetTimestamp();Foliage.Retire(part.Foliage);part.Foliage=Foliage.Generate(part.Geometry,part.Material,cell.Lod,actor.Matrix,part.PreparedFoliage);part.PreparedFoliage=null;part.FoliageVersion=Materials.Version;part.Density=Foliage.Density;foliageTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-at;foliageCount++;}
+                if(!outside && distance<Foliage.Distance*Foliage.Distance && Foliage.Density>0){if((part.Foliage==null || part.FoliageVersion!=Materials.Version || part.Density!=Foliage.Density)&&FoliageTurn(part)){long at=System.Diagnostics.Stopwatch.GetTimestamp();Foliage.Retire(part.Foliage);part.Foliage=Foliage.Generate(part.Geometry,part.Material,cell.Lod,actor.Matrix,part.PreparedFoliage);part.PreparedFoliage=null;part.FoliageVersion=Materials.Version;part.Density=Foliage.Density;long spent=System.Diagnostics.Stopwatch.GetTimestamp()-at;foliageTicks+=spent;foliageCount++;RendererCpuProfiler.Add(RendererCpuProfiler.Phase.VoxelFoliageUpload,spent);}
                     if(part.Foliage!=null)Foliage.Draw(part.Foliage,MatrixD.CreateScale(1.0/(1<<cell.Lod))*matrix,actor.Dither);}
             }
             seen|=!outside;
@@ -384,7 +405,7 @@ public sealed partial class VulkanVoxels : IDisposable
         if(FoliageBudgetMs>0){int take=Math.Max(4,(int)(FoliageBudgetMs/Math.Max(.01,foliageMsPerPart)));if(foliageJobs.Count>take){foliageJobs.Sort((a,b)=>a.Distance.CompareTo(b.Distance));FoliageDeferred+=foliageJobs.Count-take;foliageJobs.RemoveRange(take,foliageJobs.Count-take);}}
         if(!FoliageParallelEnabled||foliageJobs.Count<2){foreach(var job in foliageJobs)job.Part.PreparedFoliage=Foliage.Points(job.Part.Geometry,job.Part.Material,job.Lod,job.Matrix);}
         else{var jobs=foliageJobs;RenderJobs.For(jobs.Count,i=>{var job=jobs[i];job.Part.PreparedFoliage=Foliage.Points(job.Part.Geometry,job.Part.Material,job.Lod,job.Matrix);});}
-        foliageSelected=true;
+        foliageSelected=true;RendererCpuProfiler.Add(RendererCpuProfiler.Phase.VoxelFoliagePrepare,System.Diagnostics.Stopwatch.GetTimestamp()-foliageStart,foliageJobs.Count);
     }
     // When a selection ran only its (prepared) parts generate this frame; otherwise the time budget alone decides.
     bool FoliageTurn(Part part)

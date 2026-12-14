@@ -32,6 +32,19 @@ public sealed partial class NativeBackend
     public void QueueEnvironment(List<NativeEnvironmentDraw> draws){foreach(var draw in draws)if(draw.Constants==null || draw.Constants.Length!=144)throw new ArgumentException("Stock environment constants must contain 144 bytes.");Check(EnvironmentApi.Queue(context,draws.ToArray(),(uint)draws.Count),context);}
     private void ClearEnvironmentPackets(){if(WorldReady)Check(EnvironmentApi.Queue(context,null,0),context);}
     public void UploadFoliage(ulong id,NativeFoliagePoint[] points)=>Check(EnvironmentApi.UploadFoliage(context,id,points,(uint)points.Length),context);
+    // One frame's foliage stream uploads and removals in one deferrable call (see sevk_apply_foliage).
+    NativeFoliageUpload[] foliageUploads=new NativeFoliageUpload[64];NativeFoliagePoint[] foliagePoints=new NativeFoliagePoint[1<<14];ulong[] foliageRemoves=new ulong[64];
+    public void ApplyFoliage(List<(ulong Id,NativeFoliagePoint[] Points)> uploads,List<ulong> removes)
+    {
+        int n=0;long total=0;foreach(var u in uploads)if(u.Points!=null){n++;total+=u.Points.Length;}
+        if(n==0&&removes.Count==0)return;
+        if(foliageUploads.Length<n)Array.Resize(ref foliageUploads,Math.Max(n,foliageUploads.Length*2));
+        if(foliagePoints.Length<total)Array.Resize(ref foliagePoints,(int)Math.Max(total,foliagePoints.Length*2L));
+        if(foliageRemoves.Length<removes.Count)Array.Resize(ref foliageRemoves,Math.Max(removes.Count,foliageRemoves.Length*2));
+        int k=0,at=0;foreach(var u in uploads){if(u.Points==null)continue;foliageUploads[k++]=new NativeFoliageUpload{Id=u.Id,Count=(uint)u.Points.Length};Array.Copy(u.Points,0,foliagePoints,at,u.Points.Length);at+=u.Points.Length;}
+        removes.CopyTo(foliageRemoves);
+        Check(EnvironmentApi.ApplyFoliage(context,foliageUploads,(uint)n,foliagePoints,(ulong)total,foliageRemoves,(uint)removes.Count),context);
+    }
     public void QueueFoliage(List<NativeFoliageDraw> draws,byte[] materials)=>Check(EnvironmentApi.QueueFoliage(context,draws.ToArray(),(uint)draws.Count,materials,(uint)(materials?.Length??0)),context);
     private void ClearFoliagePackets(){if(WorldReady)Check(EnvironmentApi.QueueFoliage(context,null,0,null,0),context);}
     public NativeEnvironmentStats GetEnvironmentStats(){var result=new NativeEnvironmentStats{Size=(uint)Marshal.SizeOf(typeof(NativeEnvironmentStats)),AbiVersion=AbiVersion};Check(EnvironmentApi.Stats(context,ref result),context);return result;}
@@ -60,13 +73,15 @@ internal sealed class EnvironmentFunctions
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int QueueFn(IntPtr ctx,[In] NativeEnvironmentDraw[] draws,uint count);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int StatsFn(IntPtr ctx,ref NativeEnvironmentStats stats);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int FoliageUploadFn(IntPtr ctx,ulong id,[In] NativeFoliagePoint[] points,uint count);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int FoliageApplyFn(IntPtr ctx,[In] NativeFoliageUpload[] uploads,uint count,[In] NativeFoliagePoint[] points,ulong pointCount,[In] ulong[] removes,uint removeCount);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int FoliageQueueFn(IntPtr ctx,[In] NativeFoliageDraw[] draws,uint count,byte[] table,uint bytes);
     internal readonly InitFn Init;internal readonly QueueFn Queue;internal readonly StatsFn Stats;
-    internal readonly FoliageUploadFn UploadFoliage;internal readonly FoliageQueueFn QueueFoliage;
+    internal readonly FoliageUploadFn UploadFoliage;internal readonly FoliageQueueFn QueueFoliage;internal readonly FoliageApplyFn ApplyFoliage;
     internal EnvironmentFunctions(Func<string,IntPtr> symbol)
     {
         T Get<T>(string name)where T:Delegate=>(T)Marshal.GetDelegateForFunctionPointer(symbol(name),typeof(T));
         Init=Get<InitFn>("sevk_init_environment");Queue=Get<QueueFn>("sevk_queue_environment");Stats=Get<StatsFn>("sevk_get_environment_stats");
-        UploadFoliage=Get<FoliageUploadFn>("sevk_upload_foliage");QueueFoliage=Get<FoliageQueueFn>("sevk_queue_foliage");
+        UploadFoliage=Get<FoliageUploadFn>("sevk_upload_foliage");QueueFoliage=Get<FoliageQueueFn>("sevk_queue_foliage");ApplyFoliage=Get<FoliageApplyFn>("sevk_apply_foliage");
     }
 }
+[StructLayout(LayoutKind.Sequential,Pack=8)] public struct NativeFoliageUpload {public ulong Id;public uint Count,Reserved;}

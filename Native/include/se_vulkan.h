@@ -324,6 +324,8 @@ SEVK_API int32_t SEVK_CALL sevk_world_main_owners(void* ctx,const SevkMainOwnerO
 SEVK_API int32_t SEVK_CALL sevk_world_resident_main_owners(void* ctx,const SevkMainOwnerOrder* set,uint32_t set_count,const uint32_t* removed,uint32_t removed_count);
 SEVK_API int32_t SEVK_CALL sevk_get_model_group_stats(void* ctx,SevkModelGroupStats* stats);
 SEVK_API int32_t SEVK_CALL sevk_register_world_recipe(void* context,const SevkWorldRecipe* recipe,uint64_t* handle);
+/* Registers count recipes in one call (one recording wait instead of one per recipe). All are validated first. */
+SEVK_API int32_t SEVK_CALL sevk_register_world_recipes(void* context,const SevkWorldRecipe* recipes,uint32_t count,uint64_t* handles);
 /* Plan 2 B4: the object blob of the next world queue, owned by native. The caller writes object_bytes of
    constants at *objects and passes that same pointer to sevk_queue_world_recipes, which then skips its copy.
    Valid until that queue call; any other world queue in between invalidates it (the queue then copies). */
@@ -373,6 +375,10 @@ SEVK_API int32_t SEVK_CALL sevk_get_environment_stats(void* ctx,SevkEnvironmentS
 typedef struct SevkFoliagePoint { float position[3]; uint32_t normal_seed_material; } SevkFoliagePoint;
 typedef struct SevkFoliageDraw { uint32_t size,kind,reserved[2];uint64_t mesh,color,normal;uint8_t object_constants[128]; } SevkFoliageDraw;
 SEVK_API int32_t SEVK_CALL sevk_upload_foliage(void* ctx,uint64_t id,const SevkFoliagePoint* points,uint32_t count);
+/* One frame's foliage streams: uploads[i] takes the next uploads[i].count points; removes are stream ids. Deferrable:
+   a capturing build stage queues it, so uploads and removals keep issue order with sevk_queue_foliage. */
+typedef struct SevkFoliageUpload { uint64_t id; uint32_t count, reserved; } SevkFoliageUpload;
+SEVK_API int32_t SEVK_CALL sevk_apply_foliage(void* ctx,const SevkFoliageUpload* uploads,uint32_t upload_count,const SevkFoliagePoint* points,uint64_t point_count,const uint64_t* removes,uint32_t remove_count);
 SEVK_API int32_t SEVK_CALL sevk_queue_foliage(void* ctx,const SevkFoliageDraw* draws,uint32_t count,const void* materials,uint32_t bytes);
 /* ABI-1 copied glass packets. Pipeline 0..4 glass rigid/skinned/generic/cube/deformed; 5..9 stock Holo partners.
  * Material is the reflected 96-byte TransparentConstants. Objects/instances are copied before return. */

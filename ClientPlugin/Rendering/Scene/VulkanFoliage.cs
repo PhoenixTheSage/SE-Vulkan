@@ -35,7 +35,21 @@ public sealed class VulkanFoliage : IDisposable
         if(OffOwner)throw new VulkanVoxels.OwnerThreadRequired();
         BeforeResourceChange?.Invoke();
     }
-    public void EndFrame()=>backend.QueueFoliage(packets,table);
+    // Stream uploads and removals wait here until Flush sends them in one deferrable native call (EndFrame, Clear).
+    // Per-stream calls waited for the recording and the cell-emission job each time. A stream uploaded and retired
+    // before the flush never reaches native code. Removals keep their order with the draws: the flush runs right
+    // before the queue that stops drawing them. SE_VULKAN_FOLIAGE_BATCH=0 restores one call per stream.
+    public static bool BatchEnabled=Environment.GetEnvironmentVariable("SE_VULKAN_FOLIAGE_BATCH")!="0";
+    private readonly List<(ulong Id,NativeFoliagePoint[] Points)> pendingUploads=new();private readonly Dictionary<ulong,int> pendingAt=new();private readonly List<ulong> pendingRemoves=new();
+    public long Flushes {get;private set;}
+    public void Flush()
+    {
+        if(pendingUploads.Count==0&&pendingRemoves.Count==0)return;
+        if(OffOwner)throw new VulkanVoxels.OwnerThreadRequired();
+        try{backend.ApplyFoliage(pendingUploads,pendingRemoves);Flushes++;}
+        finally{pendingUploads.Clear();pendingAt.Clear();pendingRemoves.Clear();}
+    }
+    public void EndFrame(){Flush();backend.QueueFoliage(packets,table);}
     private Material Get(byte id)
     {
         if(resident.TryGetValue(id,out var cached)&&cached.Version==materials.Version)return cached;
@@ -62,15 +76,22 @@ public sealed class VulkanFoliage : IDisposable
     {
         var streams=new List<Stream>();
         try{var all=prepared??Points(geometry,triple,lod,actor);byte[] ids={triple.I0,triple.I1,triple.I2};for(int slot=0;slot<3;++slot){byte id=ids[slot];var points=all[slot];
-            if(points==null||points.Length==0)continue;PrepareResourceChange();var stream=new Stream{Mesh=next++,Material=id};backend.UploadFoliage(stream.Mesh,points);streams.Add(stream);GeneratedPoints+=points.Length;
+            if(points==null||points.Length==0)continue;var stream=new Stream{Mesh=next++,Material=id};if(BatchEnabled){if(OffOwner)throw new VulkanVoxels.OwnerThreadRequired();pendingAt[stream.Mesh]=pendingUploads.Count;pendingUploads.Add((stream.Mesh,points));}else{PrepareResourceChange();backend.UploadFoliage(stream.Mesh,points);}streams.Add(stream);GeneratedPoints+=points.Length;
         }return streams;}catch{Retire(streams);throw;}
     }
     public void Draw(List<Stream> streams,MatrixD matrix,float dither)
     {
         foreach(var stream in streams){var material=Get(stream.Material);packets.Add(new NativeFoliageDraw{Size=168,Kind=material.Kind,Mesh=stream.Mesh,Color=material.Color,Normal=material.Normal,Constants=Shaders.WorldConstants.Object(backend.EnvironmentLayouts[4],matrix,Vector3.One,Vector3.Zero,1,dither)});}
     }
-    public void Retire(List<Stream> streams){if(streams==null||streams.Count==0)return;PrepareResourceChange();foreach(var stream in streams)backend.RemoveResource(3,stream.Mesh);streams.Clear();}
-    public void Clear(){packets.Clear();foreach(var m in resident.Values){backend.RemoveResource(5,m.Color);backend.RemoveResource(5,m.Normal);}resident.Clear();Array.Clear(table,0,table.Length);}
+    public void Retire(List<Stream> streams)
+    {
+        if(streams==null||streams.Count==0)return;
+        if(!BatchEnabled){PrepareResourceChange();foreach(var stream in streams)backend.RemoveResource(3,stream.Mesh);streams.Clear();return;}
+        if(OffOwner)throw new VulkanVoxels.OwnerThreadRequired();
+        foreach(var stream in streams){if(pendingAt.TryGetValue(stream.Mesh,out int at)){pendingUploads[at]=(stream.Mesh,null);pendingAt.Remove(stream.Mesh);}else pendingRemoves.Add(stream.Mesh);}
+        streams.Clear();
+    }
+    public void Clear(){Flush();packets.Clear();foreach(var m in resident.Values){backend.RemoveResource(5,m.Color);backend.RemoveResource(5,m.Normal);}resident.Clear();Array.Clear(table,0,table.Length);}
     public void Dispose()=>Clear();
     // Source: FoliageStreaming.hlsl. Copy triangle distribution and Park-Miller
     // sequence once per replacement, avoiding Vulkan transform-feedback extensions.
