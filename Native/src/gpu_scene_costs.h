@@ -13,7 +13,9 @@ struct GpuSceneCosts {
         FrameValidation,StockGeometry,RecordingMembership,OwnedBindings,
         // Counts only (no time): why an in-place membership change fell back to a full publication.
         PlaceNoSlots,PlaceNewFamily,PlaceNoSourceRows,PlaceCapacity,PlaceRanges,
-        RangeRepartition,Count};
+        RangeRepartition,
+        // A full publication (publish_gpu_scene) end to end, its wait for an idle scene, and its one zero-fill submission.
+        PublishTotal,PublishIdle,InitFills,Count};
     bool enabled=[](){auto value=std::getenv("SE_VULKAN_CPU_DETAIL");return value&&std::strcmp(value,"1")==0;}();
     std::array<uint64_t,Count*2> values{};
 };

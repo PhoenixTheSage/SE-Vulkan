@@ -1463,4 +1463,25 @@ Paired flight, toggle only (`SE_VULKAN_VOXEL_DEFERRED_MESHES`):
 
 Most of the remaining slow time is GPU-scene republication (about 150 ms each; the run-to-run count differs, 3 against 4, so the slow-ms row is partly that). The off run's 10 frames over 50 ms match the stage-B registration run (8). One pair only.
 
+### Cheaper GPU-scene publications, 2026-12-14
+
+Why the remaining publications happen (1500 m/s): a model family's first actor (`PlaceNewFamily`, 5 of 8 in the last flights) or a full source table (`PlaceNoSourceRows`; rows are appended and never reclaimed). Families register lazily with their first actor, so they cannot be published ahead; placing a new family in place means growing the published family, part, role-part, batch, range, group and stock tables, a project of its own. This round makes each publication cheaper instead.
+
+Paired flight, toggle only (`SE_VULKAN_GPU_OPAQUE_BATCH_FILLS`), 4 publications in each run:
+
+| per publication | off (`Vulkan-14cc9140…`) | on (`Vulkan-c8e1b569…`) |
+|---|---|---|
+| total | 136.2 ms | 124.1 ms |
+| registry snapshot and tables | 34.8 ms | 33.3 ms |
+| initialization | 61.3 ms | 54.0 ms |
+| of which buffers | 41.8 ms | 35.6 ms (the one fill submission: 18.8 ms) |
+| stock publication | 5.9 ms | 6.0 ms |
+| idle wait | 0 | 0 |
+
+The batched fill still waits about 19 ms, mostly for the GPU to finish work queued before it; about 31 ms per publication is outside the timed scopes, including two waits for the last submission (`wait(next_completion)`). Frames over 50 ms at 1500 m/s were 6 (on) and 11 (off), slow time 0.63 and 0.93 s; one pair, and publications vary run to run. The snapshot change has no toggle; the snapshot measured 44 ms per publication in the previous flight (`Vulkan-303cc2f5…`) and 33–35 ms here.
+
+`GpuOpaqueStockRaster` fails "GPU-selected OLD 0 stock color/UV/normal matches original pixels slot 3" after 22 checks with this change, with the fills unbatched, and on the committed native code (38f2ff2), so it predates this round; not investigated. The native opaque reference (137,187 checks, zero validation errors, device-local on and off), the registry tests (53), and the voxel, world-pass, environment and live GPU-scene (183) suites pass.
+
+**Next, not done:** record the zero-fills into the next frame instead of an immediate submission, and drop the publication's full GPU waits where the old topology's slots are already idle; reclaim source rows; place new families in place.
+
 **Still open** (after foliage batching, the dependency buckets, stage-B registration and deferred mesh batches above). At 1500 m/s, frames over 50 ms add up to about 0.7 s, mostly GPU-scene republications, (DX11: 6.5 s), and the median frame is 6.5 ms. DX11 holds the planet at a 1.1 ms median.

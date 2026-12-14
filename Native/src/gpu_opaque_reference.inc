@@ -49,10 +49,17 @@ void validate_opaque_reference_capacity(const std::vector<SevkOpaqueActor>& acto
     s.reference_colour_bound=colour;s.reference_depth_bound=depth;s.reference_forward_bound=forward;
 
 }
+// Publication (init_opaque_reference) zero-fills its GPU-only buffers in one submission: one immediate submit and
+// wait per buffer was about 23 waits per publication. SE_VULKAN_GPU_OPAQUE_BATCH_FILLS=0 keeps one submission each.
+bool opaque_fills_batched{};std::vector<std::pair<VkBuffer,VkDeviceSize>> opaque_pending_fills;
+void flush_opaque_fills(){
+    if(opaque_pending_fills.empty())return;GpuSceneCostScope cost(gpu_scene_costs,GpuSceneCosts::InitFills);auto fills=std::move(opaque_pending_fills);opaque_pending_fills.clear();
+    immediate([&](VkCommandBuffer cmd){for(auto [handle,bytes]:fills)vkCmdFillBuffer(cmd,handle,0,bytes,0);VkMemoryBarrier2 m{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};m.srcStageMask=VK_PIPELINE_STAGE_2_TRANSFER_BIT;m.srcAccessMask=VK_ACCESS_2_TRANSFER_WRITE_BIT;m.dstStageMask=VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;m.dstAccessMask=VK_ACCESS_2_SHADER_STORAGE_READ_BIT|VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT|VK_ACCESS_2_UNIFORM_READ_BIT|VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};d.memoryBarrierCount=1;d.pMemoryBarriers=&m;vkCmdPipelineBarrier2(cmd,&d);});
+}
 Buffer opaque_reference_buffer(uint64_t bytes,VkBufferUsageFlags usage,const void* data=nullptr,bool gpu_working=false){
     if(bytes>gpu_opaque::storage_range)throw std::runtime_error("opaque buffer limit");
     bool local=std::getenv("SE_VULKAN_GPU_OPAQUE_DEVICE_LOCAL")&&std::string(std::getenv("SE_VULKAN_GPU_OPAQUE_DEVICE_LOCAL"))=="1";auto b=make_buffer(std::max(bytes,uint64_t(4)),usage|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT,!(local&&gpu_working),true,local);
-    try{if(b.mapped){if(data)std::memcpy(b.mapped,data,size_t(bytes));else std::memset(b.mapped,0,size_t(b.bytes));check(vmaFlushAllocation(allocator,b.memory,0,b.bytes),"flush opaque immutable input");}else{if(data)throw std::runtime_error("GPU working buffer initialization must be explicit");immediate([&](VkCommandBuffer cmd){vkCmdFillBuffer(cmd,b.handle,0,b.bytes,0);VkMemoryBarrier2 m{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};m.srcStageMask=VK_PIPELINE_STAGE_2_TRANSFER_BIT;m.srcAccessMask=VK_ACCESS_2_TRANSFER_WRITE_BIT;m.dstStageMask=VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;m.dstAccessMask=VK_ACCESS_2_SHADER_STORAGE_READ_BIT|VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT|VK_ACCESS_2_UNIFORM_READ_BIT|VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};d.memoryBarrierCount=1;d.pMemoryBarriers=&m;vkCmdPipelineBarrier2(cmd,&d);});}}catch(...){destroy_buffer(b);throw;}return b;
+    try{if(b.mapped){if(data)std::memcpy(b.mapped,data,size_t(bytes));else std::memset(b.mapped,0,size_t(b.bytes));check(vmaFlushAllocation(allocator,b.memory,0,b.bytes),"flush opaque immutable input");}else{if(data)throw std::runtime_error("GPU working buffer initialization must be explicit");if(opaque_fills_batched){opaque_pending_fills.push_back({b.handle,b.bytes});return b;}immediate([&](VkCommandBuffer cmd){vkCmdFillBuffer(cmd,b.handle,0,b.bytes,0);VkMemoryBarrier2 m{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};m.srcStageMask=VK_PIPELINE_STAGE_2_TRANSFER_BIT;m.srcAccessMask=VK_ACCESS_2_TRANSFER_WRITE_BIT;m.dstStageMask=VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;m.dstAccessMask=VK_ACCESS_2_SHADER_STORAGE_READ_BIT|VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT|VK_ACCESS_2_UNIFORM_READ_BIT|VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};d.memoryBarrierCount=1;d.pMemoryBarriers=&m;vkCmdPipelineBarrier2(cmd,&d);});}}catch(...){destroy_buffer(b);throw;}return b;
 }
 void opaque_reference_read(Buffer& buffer,void* output,uint64_t bytes){
     if(bytes>buffer.bytes)throw std::runtime_error("opaque verification range");if(buffer.mapped){check(vmaInvalidateAllocation(allocator,buffer.memory,0,bytes),"invalidate opaque verification");std::memcpy(output,buffer.mapped,bytes);return;}
@@ -112,6 +119,8 @@ void init_opaque_reference(const SevkOpaqueReferenceConfig& c,bool shared_geomet
         for(uint32_t i=0;i<c.index_count;i++)if(c.indices[i]>=c.vertex_count)throw std::runtime_error("opaque index outside geometry");
         for(uint64_t i=0;i<c.vertex_count*3ull;i++)if(!std::isfinite(c.vertices[i]))throw std::runtime_error("opaque vertex nonfinite");
         {GpuSceneCostScope buffers_cost(gpu_scene_costs,GpuSceneCosts::InitBuffers);
+        static const bool batch_fills=[]{const char* v=std::getenv("SE_VULKAN_GPU_OPAQUE_BATCH_FILLS");return !(v&&std::strcmp(v,"0")==0);}();
+        opaque_fills_batched=batch_fills;struct Unbatch{Renderer* r;~Unbatch(){r->opaque_fills_batched=false;r->opaque_pending_fills.clear();}} unbatch{this};
         s.versions.assign(c.actor_count,1);s.revision=1;constexpr auto storage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         s.depths.resize(c.view_count);
         s.families=opaque_reference_buffer(c.family_count*sizeof(SevkOpaqueFamily),storage,c.families);
@@ -152,6 +161,7 @@ void init_opaque_reference(const SevkOpaqueReferenceConfig& c,bool shared_geomet
             slot.runs=opaque_reference_buffer(s.run_region?(2+s.batch_count*6ull)*4:8,storage);
             uint32_t blocks=(c.part_count*c.view_count*2+63)/64;slot.scan=opaque_reference_buffer((blocks+(blocks+63)/64)*4ull,storage,nullptr,true);
         }
+        flush_opaque_fills();
         }
         {GpuSceneCostScope pipeline_cost(gpu_scene_costs,GpuSceneCosts::InitPipeline);
         std::array<VkDescriptorSetLayoutBinding,23> bindings{};for(uint32_t b=0;b<12;b++)bindings[b]={b,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT|VK_SHADER_STAGE_VERTEX_BIT,nullptr};

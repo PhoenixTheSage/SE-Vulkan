@@ -20,11 +20,11 @@ gpu_scene::Actor gpu_scene_actor_input(const SevkGpuSceneActor& input,const Sevk
     actor.replace_appearance=replace;for(uint32_t i=0;replace&&i<input.appearance_count;i++){auto& p=appearances[input.appearance_first+i];gpu_scene::Appearance a;a.material=p.material;a.visible=p.visible;for(uint32_t c=0;c<4;c++)a.colour[c]=uint16_t(p.colour[c/2]>>(16*(c%2)));std::copy_n(p.old_colour,4,a.old_colour.begin());actor.appearances.push_back(a);}return actor;
 }
 void publish_gpu_scene(uint32_t views,uint32_t references,uint32_t draws){
-    critical_profile::Scope profile(critical_profile::PassPublish,true);
+    critical_profile::Scope profile(critical_profile::PassPublish,true);GpuSceneCostScope total_cost(gpu_scene_costs,GpuSceneCosts::PublishTotal);
     // QueueWorld has latched the previous submission before BeginFrame opens it.
     // Waiting only for a recording misses that interval and destroys its queued
     // GPU inputs. Keep the old topology until the launch consumes the frame.
-    wait_scene_idle();
+    {GpuSceneCostScope idle_cost(gpu_scene_costs,GpuSceneCosts::PublishIdle);wait_scene_idle();}
     // Two build stages: stage A's lazily opened upload batch is submitted here, before the topology binds its meshes.
     if(build_stages&&batching_uploads&&!frame_open())end_uploads();
     if(frame_open()||batching_uploads||!opaque_caps.enabled)throw std::runtime_error("resident publication outside owner epoch");auto& resident=gpu_resident;

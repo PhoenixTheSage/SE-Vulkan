@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cstring>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 
 // Committed source data only. This registry never selects a view/LOD, generates
 // an instance plane, or expands a WorldDraw packet. GPU publication consumes its
@@ -207,7 +209,7 @@ public:
     void retire_family(uint64_t handle){auto family=families.get(handle);if(retained_set_.erase(family.get()))std::erase(retained_,family);families.remove(handle);}
     void retire_source(uint64_t handle){sources.remove(handle);}
     Snapshot snapshot(bool with_retained=true){
-        Snapshot output;output.topology=topology_;output.revision=revision_;std::set<std::shared_ptr<const Family>> fs;std::set<std::shared_ptr<const Source>> ss;std::set<BatchKey> batches;
+        Snapshot output;output.topology=topology_;output.revision=revision_;std::unordered_set<std::shared_ptr<const Family>> fs;output.actors.reserve(actors.slots());std::set<std::shared_ptr<const Source>> ss;std::set<BatchKey> batches;
         actors.each([&](uint64_t,ResidentActor& actor){output.actors.push_back(actor);if(fs.insert(actor.family).second)output.families.push_back(actor.family);if(actor.source)ss.insert(actor.source);});
         if(with_retained)for(auto& family:retained_)if(fs.insert(family).second)output.families.push_back(family);
         for(uint32_t f=0;f<output.families.size();++f){uint32_t ordinal=0;for(auto& model:output.families[f]->levels)for(auto& p:model->parts)batches.insert(batch_key(p,model->old,f,ordinal++));}
@@ -215,8 +217,11 @@ public:
     }
     Upload upload(bool with_retained=true){
         Upload output;output.source=snapshot(with_retained);output.textures.push_back(0);
-        std::map<uint64_t,uint32_t> textures{{0,0}};std::map<std::shared_ptr<const Family>,uint32_t> family_indices;
-        std::map<std::shared_ptr<const Source>,uint32_t> source_indices;std::map<BatchKey,uint32_t> batch_indices;
+        // Hashed: these only map identities to indices (output order comes from the snapshot).
+        std::unordered_map<uint64_t,uint32_t> textures{{0,0}};std::unordered_map<std::shared_ptr<const Family>,uint32_t> family_indices;
+        std::unordered_map<std::shared_ptr<const Source>,uint32_t> source_indices;
+        {size_t n=output.source.actors.size(),appearances=0;for(auto& a:output.source.actors)appearances+=a.input.appearances.size();
+            output.actors.reserve(n);output.handles.reserve(n);output.selectors.reserve(n);output.objects.reserve(n*128);output.appearance_updates.reserve(n);output.appearances.reserve(appearances);}std::map<BatchKey,uint32_t> batch_indices;
         for(uint32_t i=0;i<output.source.batches.size();i++){auto& b=output.source.batches[i];batch_indices[b]=i;output.batches.push_back({0,b.old?1u:0u,b.colour,b.depth,b.forward,b.flags,0});}
         auto texture=[&](uint64_t id){auto [it,added]=textures.emplace(id,uint32_t(output.textures.size()));if(added)output.textures.push_back(id);return it->second;};
         auto append=[&](const Part& part,uint32_t family,uint32_t lod,bool old,uint32_t flags,std::span<const DepthPiece> coverage,uint32_t ordinal){

@@ -140,10 +140,15 @@ public sealed partial class NativeBackend {
     GpuTopologyFn gpuTopology;
     GpuTopologyFn gpuComputeTimes;
     GpuTopologyFn gpuCpuCosts;bool gpuCpuCostsMissing;
+    int gpuCpuCostsCount;
     public ulong[] GetGpuCpuCosts(){
         if(gpuCpuCostsMissing)return null;
         if(gpuCpuCosts==null){try{gpuCpuCosts=PassFunction<GpuTopologyFn>("sevk_gpu_scene_cpu_costs");}catch(EntryPointNotFoundException){gpuCpuCostsMissing=true;return null;}}
-        var values=new ulong[40];Check(gpuCpuCosts(context,values,40),context);return values;
+        // 46: with the publication total, idle wait and fill timers; older native libraries take 40.
+        if(gpuCpuCostsCount==0)gpuCpuCostsCount=46;var values=new ulong[gpuCpuCostsCount];
+        int result=gpuCpuCosts(context,values,(uint)values.Length);
+        if(result!=0&&gpuCpuCostsCount==46){gpuCpuCostsCount=40;values=new ulong[40];result=gpuCpuCosts(context,values,40);}
+        Check(result,context);return values;
     }
     public ulong[] GetGpuComputeTimes(){gpuComputeTimes??=PassFunction<GpuTopologyFn>("sevk_gpu_scene_compute_times");var values=new ulong[11];Check(gpuComputeTimes(context,values,11),context);return values;}
     public ulong[] GetGpuTopologyCounts(){gpuTopology??=PassFunction<GpuTopologyFn>("sevk_gpu_scene_topology_counts");var counts=new ulong[7];Check(gpuTopology(context,counts,7),context);return counts;}
