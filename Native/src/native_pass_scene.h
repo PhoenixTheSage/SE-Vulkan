@@ -93,6 +93,11 @@ public:
 };
 class Scene {
     Handles<Model> models;Handles<Family> families;Handles<Actor> actors;
+    // Meshes any registered model draws from, counted per model. Voxel and other world meshes that no pass model
+    // uses come and go by the thousand when flying fast; their removal must not scan every model.
+    std::unordered_map<uint64_t,uint32_t> model_meshes;
+    void count_model_meshes(const Model& model,int delta){std::vector<uint64_t> seen;for(auto& part:model.parts)if(std::find(seen.begin(),seen.end(),part.mesh)==seen.end()){seen.push_back(part.mesh);
+        if(delta>0)++model_meshes[part.mesh];else{auto it=model_meshes.find(part.mesh);if(it!=model_meshes.end()&&--it->second==0)model_meshes.erase(it);}}}
     struct Selection {uint64_t handle{},views{};LodState next;Vec3 camera;bool main_candidate{};};
     std::vector<Selection> selected;Frame frame;bool pending{};
     std::vector<QueryOwner> queries;std::vector<Missing> missing;std::vector<Fallback> fallbacks;std::vector<Group> groups;std::vector<std::shared_ptr<InstanceStream>> streams;std::vector<uint32_t> visible_owners;
@@ -153,7 +158,7 @@ public:
             merge=!part.masked;
         }
         // Lazy resolution may register a model while a frame is prepared.
-        ++structure_serial;return models.add(std::move(model));
+        ++structure_serial;count_model_meshes(model,1);return models.add(std::move(model));
     }
     uint64_t register_family(std::vector<float> distances){idle();++structure_serial;if(distances.size()>1024||!std::is_sorted(distances.begin(),distances.end()))throw std::runtime_error("invalid pass family");for(auto distance:distances)if(!std::isfinite(distance)||distance<0)throw std::runtime_error("invalid authored LOD distance");Family family{std::move(distances),{}};family.levels.resize(family.distances.size()+1);return families.add(std::move(family));}
     void bind_level(uint64_t family,uint32_t lod,uint64_t model){settle();++structure_serial;models.get(model);auto& f=families.get(family);if(lod>=f.levels.size())throw std::runtime_error("invalid pass model LOD");f.levels[lod]=model;}
@@ -162,9 +167,9 @@ public:
     void update_actors(std::vector<std::pair<uint64_t,Actor>> updates){idle();std::map<uint64_t,bool> unique;for(auto& [handle,actor]:updates){actors.get(handle);families.get(actor.family);if(!actor.replace_appearance&&!actor.appearance.empty())throw std::runtime_error("preserved appearance commit contains replacement data");if(!unique.emplace(handle,true).second)throw std::runtime_error("duplicate resident actor commit");}for(auto& [handle,actor]:updates)update_actor(handle,std::move(actor));}
     void remove_actor(uint64_t handle){idle();actors.remove(handle);}
     void remove_family(uint64_t handle){idle();++structure_serial;families.remove(handle);}
-    void remove_model(uint64_t handle){idle();++structure_serial;models.remove(handle);}
+    void remove_model(uint64_t handle){idle();++structure_serial;count_model_meshes(models.get(handle),-1);models.remove(handle);}
     Actor& actor_state(uint64_t handle){idle();return actors.get(handle);}
-    void invalidate_dependency(uint32_t kind,uint64_t id){settle();if(kind!=0&&kind!=3)return;++structure_serial;models.each([&](uint64_t,Model& model){for(auto& part:model.parts)if(kind==3?part.mesh==id:part.colour==id||part.normal==id||part.extensions==id||part.alpha==id){model.valid=false;break;}});}
+    void invalidate_dependency(uint32_t kind,uint64_t id){settle();if((kind!=0&&kind!=3)||(kind==3&&!model_meshes.contains(id)))return;++structure_serial;models.each([&](uint64_t,Model& model){for(auto& part:model.parts)if(kind==3?part.mesh==id:part.colour==id||part.normal==id||part.extensions==id||part.alpha==id){model.valid=false;break;}});}
     void clear_frame(){idle();selected.clear();queries.clear();missing.clear();fallbacks.clear();groups.clear();streams.clear();visible_owners.clear();transparent.clear();spot_updates=0;}
     uint64_t static_spot_updates()const{return spot_updates;}
     const auto& main_visible_owners()const{return visible_owners;}

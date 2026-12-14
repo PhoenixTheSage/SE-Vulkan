@@ -1234,10 +1234,11 @@ struct Renderer {uint32_t recipe_generation=1;
         for(uint32_t i=0;i<2;++i)if(slots[i].completion<=complete){sample_timing(i);sample_occlusion(i);sample_shadow_usage(i);if(world.slots[i].material_stale)release_cached_materials(world.slots[i]);else release_dirty_materials(world.slots[i]);}
         for(auto it=retired_views.begin();it!=retired_views.end();){if(it->first<=complete){vkDestroyImageView(device,it->second,nullptr);it=retired_views.erase(it);}else ++it;}
         for(auto it=world.atlas_transients.begin();it!=world.atlas_transients.end();){if(it->completion<=complete){for(auto v:it->views)vkDestroyImageView(device,v,nullptr);for(auto set:it->sets)check(vkFreeDescriptorSets(device,descriptors,1,&set),"free completed atlas descriptors");it=world.atlas_transients.erase(it);}else ++it;}
-        for (auto it = retired.begin(); it != retired.end();) {
-            if (it->completion <= complete) { destroy_texture(it->texture); destroy_mesh(it->mesh); it = retired.erase(it); }
-            else ++it;
-        }
+        // One compacting pass: fast flight retires tens of thousands of voxel meshes, and erasing them one at a
+        // time moved the rest of the vector each time (a single collect took about 0.5 s).
+        {auto keep=retired.begin();for(auto it=retired.begin();it!=retired.end();++it){
+            if(it->completion<=complete){destroy_texture(it->texture);destroy_mesh(it->mesh);}else{if(keep!=it)*keep=std::move(*it);++keep;}}
+        retired.erase(keep,retired.end());}
     }
     Buffer make_buffer(VkDeviceSize bytes, VkBufferUsageFlags usage, bool host, bool cpu_read=false,bool device_local=false) {
         if(lazy_batch_open())batching_uploads=true;

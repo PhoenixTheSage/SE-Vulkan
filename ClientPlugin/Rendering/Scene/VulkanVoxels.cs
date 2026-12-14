@@ -53,6 +53,9 @@ public sealed partial class VulkanVoxels : IDisposable
     // native call after the clipmap update and after message replay. A part uploaded and deleted
     // before the flush never reaches native code. Ids are fresh per upload and never reused.
     public static bool BatchEnabled=Environment.GetEnvironmentVariable("SE_VULKAN_VOXEL_BATCH")!="0";
+    // A clipmap batch commits up to several hundred cells at once when flying fast. Repacking each
+    // multi-material part is pure per cell, so Commit runs it in parallel; uploads stay serial and in order.
+    public static bool ParallelRepackEnabled=Environment.GetEnvironmentVariable("SE_VULKAN_VOXEL_PARALLEL_REPACK")!="0";
     private readonly List<(ulong Id,MyVertexFormatVoxelSingleData[] Vertices,uint[] Indices)> pendingUploads=new();
     private readonly Dictionary<ulong,int> pendingUploadAt=new();private readonly List<ulong> pendingRemoves=new();
     public long BatchedFlushes {get;private set;}public long CancelledUploads {get;private set;}
@@ -316,8 +319,49 @@ public sealed partial class VulkanVoxels : IDisposable
     }
     private sealed class Batch : IMyVoxelUpdateBatch
     {
-        public readonly List<Action> Updates=new List<Action>();private bool committed;
-        public void Commit(bool allowEmpty=false){if(committed)throw new InvalidOperationException("Voxel upload batch already committed.");committed=true;foreach(var update in Updates)update();Updates.Clear();}
+        public readonly List<Action> Updates=new List<Action>();public readonly List<CellMesh> Meshes=new List<CellMesh>();private bool committed;
+        public void Commit(bool allowEmpty=false)
+        {
+            if(committed)throw new InvalidOperationException("Voxel upload batch already committed.");committed=true;
+            if(ParallelRepackEnabled&&Meshes.Count>1){var meshes=Meshes;RenderJobs.For(meshes.Count,i=>meshes[i].Prepare());}
+            Meshes.Clear();foreach(var update in Updates)update();Updates.Clear();
+        }
+    }
+    // One cell's copied mesh and its per-part geometry. Prepare is pure (it reads only this cell's arrays and
+    // per-thread scratch), runs once, and keeps the first-occurrence vertex order the owner-thread path used.
+    private sealed class CellMesh
+    {
+        public MyVertexFormatVoxelSingleData[] Vertices;public uint[] Indices;public MyVoxelMeshPartIndex[] Parts;public BoundingBox Bounds;
+        public MyVertexFormatVoxelSingleData[][] PartVertices;public uint[][] PartIndices;Exception error;bool prepared;
+        [ThreadStatic]static int[] stamp,mapped;[ThreadStatic]static int generation;[ThreadStatic]static MyVertexFormatVoxelSingleData[] packed;
+        public void Prepare()
+        {
+            if(prepared)return;
+            try
+            {
+                PartVertices=new MyVertexFormatVoxelSingleData[Parts.Length][];PartIndices=new uint[Parts.Length][];
+                for(int p=0;p<Parts.Length;p++)
+                {
+                    var part=Parts[p];
+                    if(part.StartIndex<0||part.IndexCount<0||part.IndexCount%3!=0||part.StartIndex>Indices.Length-part.IndexCount)throw new InvalidOperationException("Invalid voxel material index range.");if(part.IndexCount==0)continue;
+                    // The worker already produces cell-local indices. A single full-range part can use its owned buffers directly.
+                    if(Parts.Length==1&&part.StartIndex==0&&part.IndexCount==Indices.Length){PartVertices[p]=Vertices;PartIndices[p]=Indices;continue;}
+                    if(stamp==null||stamp.Length<Vertices.Length){int size=Math.Max(Vertices.Length,stamp==null?4096:stamp.Length*2);stamp=new int[size];mapped=new int[size];generation=0;}
+                    if(packed==null||packed.Length<Math.Min(Vertices.Length,part.IndexCount))packed=new MyVertexFormatVoxelSingleData[Math.Max(Vertices.Length,4096)];
+                    if(++generation==int.MaxValue){Array.Clear(stamp,0,stamp.Length);generation=1;}
+                    int gen=generation,count=0;var own=new uint[part.IndexCount];
+                    for(int i=0;i<own.Length;++i)
+                    {
+                        uint original=Indices[part.StartIndex+i];if(original>=(uint)Vertices.Length)throw new InvalidOperationException("Voxel index out of bounds.");
+                        if(stamp[original]!=gen){stamp[original]=gen;mapped[original]=count;packed[count++]=Vertices[original];}own[i]=(uint)mapped[original];
+                    }
+                    var vertices=new MyVertexFormatVoxelSingleData[count];Array.Copy(packed,vertices,count);PartVertices[p]=vertices;PartIndices[p]=own;
+                }
+            }
+            catch(Exception e){error=e;}
+            prepared=true;
+        }
+        public void ThrowIfInvalid(){if(error!=null)System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();}
     }
     private sealed class Cell : IMyVoxelActorCell,IDisposable
     {
@@ -340,26 +384,20 @@ public sealed partial class VulkanVoxels : IDisposable
             }
             finally{data.Dispose();}
             if(updateBatch==null)updateBatch=new Batch();if(!(updateBatch is Batch batch))throw new InvalidOperationException("Foreign voxel upload batch.");
-            batch.Updates.Add(()=>Actor.Change(()=>Apply(vertices,indices,parts,bounds)));
+            var mesh=new CellMesh{Vertices=vertices,Indices=indices,Parts=parts,Bounds=bounds};batch.Meshes.Add(mesh);
+            batch.Updates.Add(()=>Actor.Change(()=>Apply(mesh)));
         }
-        private void Apply(MyVertexFormatVoxelSingleData[] vertices,uint[] indices,MyVoxelMeshPartIndex[] parts,BoundingBox bounds)
+        private void Apply(CellMesh mesh)
         {
-            if(dead||Actor.Dead)return;var uploaded=new List<Part>();
+            if(dead||Actor.Dead)return;var uploaded=new List<Part>();var parts=mesh.Parts;var bounds=mesh.Bounds;
+            mesh.Prepare();mesh.ThrowIfInvalid();
             if(!BatchEnabled&&(Parts.Count!=0||Array.Exists(parts,part=>part.IndexCount!=0)))Actor.Scene.BeforeResourceChange();
             try
             {
-                foreach(var part in parts)
+                for(int p=0;p<parts.Length;p++)
                 {
-                    if(part.StartIndex<0||part.IndexCount<0||part.IndexCount%3!=0||part.StartIndex>indices.Length-part.IndexCount)throw new InvalidOperationException("Invalid voxel material index range.");if(part.IndexCount==0)continue;
-                    var native=new Part{Mesh=Actor.Scene.nextMesh++,Material=part.Materials,Vertices=vertices,Indices=indices};
-                    // The worker already produces cell-local indices. A single
-                    // full-range part can use its owned buffers directly.
-                    if(parts.Length!=1||part.StartIndex!=0||part.IndexCount!=indices.Length)
-                    {
-                        var map=new Dictionary<uint,uint>();var packed=new List<MyVertexFormatVoxelSingleData>();var own=new uint[part.IndexCount];
-                        for(int i=0;i<own.Length;++i){uint original=indices[part.StartIndex+i];if(original>=vertices.Length)throw new InvalidOperationException("Voxel index out of bounds.");if(!map.TryGetValue(original,out uint mapped)){mapped=(uint)packed.Count;map.Add(original,mapped);packed.Add(vertices[original]);}own[i]=mapped;}
-                        native.Vertices=packed.ToArray();native.Indices=own;
-                    }
+                    if(mesh.PartIndices[p]==null)continue;
+                    var native=new Part{Mesh=Actor.Scene.nextMesh++,Material=parts[p].Materials,Vertices=mesh.PartVertices[p],Indices=mesh.PartIndices[p]};
                     Actor.Scene.UploadMesh(native.Mesh,native.Vertices,native.Indices);uploaded.Add(native);
                 }
                 foreach(var old in Parts){Actor.Scene.Foliage.Retire(old.Foliage);Actor.Scene.RemoveMesh(old.Mesh);}Parts.Clear();Parts.AddRange(uploaded);Bounds=bounds;Actor.Scene.MeshUpdates++;

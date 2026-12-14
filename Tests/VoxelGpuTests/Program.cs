@@ -116,6 +116,32 @@ class Program
             IMyVoxelUpdateBatch briefBatch=null;brief.UpdateMesh(ref briefData,ref briefBatch);briefBatch.Commit();fake.Actor.EndBatch(true);fake.Actor.BeginBatch();fake.Actor.DeleteCell(brief);fake.Actor.EndBatch(false);scene.FlushMessages();
             Check(scene.CancelledUploads==cancelled+1&&scene.BatchedFlushes==flushes&&meshCountsAtHandoff.Count==0&&backend.GetVoxelStats().Meshes==1,"a part uploaded and deleted before the flush never reaches native code");
         }
+        {
+            // Multi-material cells: each part gets its own vertices in first-use order, with the parallel repack
+            // (several cells in one batch) or without it (SE_VULKAN_VOXEL_PARALLEL_REPACK=0).
+            var sourceA=new MyList<MyVertexFormatVoxelSingleData>();for(int k=0;k<6;k++)sourceA.Add(V(k*.1f,-1,k%3));var sourceB=new MyList<MyVertexFormatVoxelSingleData>();for(int k=0;k<5;k++)sourceB.Add(V(-k*.1f,1,k%3));
+            ushort[] partA={4,1,1,4,5,2},partB={0,3,3};var expected=new List<(MyVertexFormatVoxelSingleData[] V,uint[] I)[]>();var multiCells=new List<object>();
+            fake.Actor.BeginBatch();IMyVoxelUpdateBatch multiBatch=null;
+            for(int c=0;c<4;c++)
+            {
+                var multiCell=fake.Actor.CreateCell(new Vector3D(c*10,0,0),0);var mp=fake.VoxelRenderDataProcessorProvider.GetRenderDataProcessor(11,9,2);
+                fixed(ushort* pa=partA)mp.AddPart(sourceA,pa,6,new MyVoxelMaterialTriple(0,-1,-1));fixed(ushort* pb=partB)mp.AddPart(sourceB,pb,3,new MyVoxelMaterialTriple(1,-1,-1));
+                var md=new MyVoxelRenderCellData();mp.GetDataAndDispose(ref md);
+                var allV=new MyVertexFormatVoxelSingleData[md.VertexCount];var allI=new uint[md.IndexCount];fixed(MyVertexFormatVoxelSingleData* pv=allV)Buffer.MemoryCopy((void*)md.Vertices.Ptr,pv,allV.Length*24L,allV.Length*24L);fixed(uint* pi=allI)Buffer.MemoryCopy((void*)md.Indices.Ptr,pi,allI.Length*4L,allI.Length*4L);
+                var parts=md.Parts.Select(part=>{var map=new Dictionary<uint,uint>();var packedV=new List<MyVertexFormatVoxelSingleData>();var own=new uint[part.IndexCount];
+                    for(int i=0;i<own.Length;i++){uint o=allI[part.StartIndex+i];if(!map.TryGetValue(o,out uint m)){m=(uint)packedV.Count;map.Add(o,m);packedV.Add(allV[o]);}own[i]=m;}return (packedV.ToArray(),own);}).ToArray();
+                expected.Add(parts);multiCells.Add(multiCell);multiCell.UpdateMesh(ref md,ref multiBatch);
+            }
+            multiBatch.Commit();fake.Actor.EndBatch(true);scene.FlushMessages();
+            bool same=true;for(int c=0;c<multiCells.Count;c++)
+            {
+                var uploaded=(System.Collections.IList)multiCells[c].GetType().GetField("Parts")!.GetValue(multiCells[c])!;same&=uploaded.Count==2;
+                for(int k=0;k<uploaded.Count&&same;k++){var part=uploaded[k]!;var pv=(MyVertexFormatVoxelSingleData[])part.GetType().GetField("Vertices")!.GetValue(part)!;var pi=(uint[])part.GetType().GetField("Indices")!.GetValue(part)!;
+                    same&=pi.SequenceEqual(expected[c][k].I)&&pv.Length==expected[c][k].V.Length&&pv.Select(v=>v.Position).SequenceEqual(expected[c][k].V.Select(v=>v.Position));}
+            }
+            Check(same,"multi-material cells repack each part to its own vertices in first-use order ("+(VulkanVoxels.ParallelRepackEnabled?"parallel":"owner thread")+")");
+            fake.Actor.BeginBatch();foreach(IMyVoxelActorCell mc in multiCells)fake.Actor.DeleteCell(mc);fake.Actor.EndBatch(false);scene.FlushMessages();
+        }
         scene.Update(MatrixD.Identity,null,100,false);Check(fake.Updates==1,"owner thread pumps API-neutral LOD controller");scene.Process(new MyRenderMessageRemoveRenderObject{ID=5});scene.FlushMessages();Check(fake.Unloaded&&scene.ActorCount==0,"voxel actor removal unloads clipmap");
         backend.BeginPacketCollection();backend.RemoveResource(3,104);backend.RemoveResource(6,103);foreach(ulong id in new ulong[]{100,101,102})backend.RemoveResource(5,id);foreach(ulong id in new ulong[]{110,111,112})backend.RemoveResource(0,id);backend.BeginFrame(projection,Vector3.Forward,Vector3.One,Vector3.Zero,Color.Black);backend.EndFrame();
         var stats=backend.GetStats();Check(stats.ValidationEnabled!=0,"Khronos validation is enabled");Check(stats.ValidationErrors==0,"zero core/synchronization validation errors");Check(stats.Meshes==0&&stats.Textures==1,"unload returns resources to native fallback baseline");

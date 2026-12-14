@@ -1207,3 +1207,34 @@ Record laps and the GPU-scene CPU cost buckets on Pertam:
 | planet-1500 | 98 / 407 | 148 / 14.3 | 670 / 466 | 87 / 51 | 74 / 15 |
 
 The remaining planet-1500 republishes are new models and capacity fallbacks. Clipmap and voxel work dominate that leg's tail now.
+
+## Voxel clipmap stall at 1500 m/s, 2026-12-14
+
+**Measured.** In the 1500 m/s planet leg, `Clipmaps` (voxel message flush plus clipmap update) averaged 6.9 ms per frame, with single frames up to about 470 ms. Each batched native call carried 1,000–2,000 cells. Temporary timers in `apply_voxel_meshes` (run `Vulkan-3f822c52…`) split its 2.9 s:
+- removals 1.1 s;
+- post-upload bookkeeping 0.7 s;
+- `collect()` 0.5 s, almost all in one 485 ms call;
+- staging copies, arena allocation and command recording about 0.55 s combined.
+
+The GPU copies were never the problem.
+
+**Causes and fixes.**
+- **Model scan.** `NativePassScene::invalidate_dependency(3, mesh)` walked every pass model and part for each voxel mesh removed or uploaded, and bumped `structure_serial` even when nothing matched. Models now keep a per-mesh reference count, so a mesh no model uses returns at once.
+- **Retired list.** `collect()` erased completed entries from the `retired` vector one at a time, which is quadratic for tens of thousands of retired voxel meshes. It now compacts in one pass.
+- **Part repack.** Cell Apply split each multi-material cell into per-part geometry through a `Dictionary` remap on the build thread. `Batch.Commit` now prepares all the batch's cells in parallel with per-thread array remaps, keeping first-use vertex order. Uploads stay serial and in order (`SE_VULKAN_VOXEL_PARALLEL_REPACK=0` restores the owner-thread path). Apply time per leg fell from 759 to 60 ms. The total gain is small because the native side dominated.
+
+**Result** (timer runs, before `Vulkan-3f822c52…` and after `Vulkan-e6a85e89…`, both with the parallel repack):
+
+| 1500 m/s planet leg | Before | After |
+|---|---|---|
+| Native voxel time | 2,886 ms, 222,543 cells | 1,252 ms, 279,362 cells |
+| Removals / post / collect | 1,113 / 715 / 496 ms | 465 / 67 / 13 ms |
+| `Clipmaps` per frame | 6.94 ms | 3.02 ms |
+| Frames in 20 s | 549 | 1,108 |
+| p99 / max frame | 403 / 961 ms | 153 / 277 ms |
+
+The asteroid and hold legs are unchanged. The slow frames left in this leg are mostly the render thread waiting on a build thread that did little work, with gen-1 collections in the same frames: allocation churn from per-cell vertex and index arrays.
+
+**Tests.**
+- `VoxelGpuTests` adds a multi-material check: four two-material cells in one batch, compared with a dictionary-repack reference. It passes with the parallel repack on and off.
+- `WorldPassGpuTests` (551), `GpuSceneLiveTests` (183), `GpuOpaqueStockRaster --resident-delta-only` (158) and the stock geometry replace/remove lanes pass.
