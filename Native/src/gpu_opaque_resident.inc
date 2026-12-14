@@ -119,11 +119,11 @@ bool gpu_scene_place_members(const std::vector<gpu_scene::ResidentActor>& change
     ++resident.placement_fallbacks; // undone on success
     std::vector<std::pair<uint64_t,uint32_t>> removed;for(auto& [h,i]:resident.actor_indices)if(h&&!resident.registry.contains(h))removed.emplace_back(h,i);
     std::vector<const gpu_scene::ResidentActor*> added;for(auto& a:changed)if(!resident.actor_indices.contains(a.handle))added.push_back(&a);
-    if(added.size()>resident.free_slots.size()+removed.size())return false;
+    if(added.size()>resident.free_slots.size()+removed.size()){gpu_scene_count(gpu_scene_costs,GpuSceneCosts::PlaceNoSlots);return false;}
     std::vector<std::shared_ptr<const gpu_scene::Source>> sources;std::unordered_map<const gpu_scene::Source*,uint32_t> pending;uint64_t rows=resident.source_used;
-    for(auto* a:added){if(!resident.family_indices.contains(a->family))return false;
+    for(auto* a:added){if(!resident.family_indices.contains(a->family)){gpu_scene_count(gpu_scene_costs,GpuSceneCosts::PlaceNewFamily);return false;}
         if(a->source&&!resident.source_offsets.contains(a->source)&&!pending.contains(a->source.get())){pending.emplace(a->source.get(),uint32_t(rows));rows+=a->source->bytes.size()/64;sources.push_back(a->source);}}
-    if(rows>r.source_count||(!sources.empty()&&!r.sources.mapped))return false;
+    if(rows>r.source_count||(!sources.empty()&&!r.sources.mapped)){gpu_scene_count(gpu_scene_costs,GpuSceneCosts::PlaceNoSourceRows);return false;}
     // Slots: a free slot that held the same family first, then any.
     std::unordered_map<uint32_t,std::vector<uint32_t>> pool;for(uint32_t i:resident.free_slots)pool[r.actors[i].family].push_back(i);for(auto& [h,i]:removed)pool[r.actors[i].family].push_back(i);
     std::vector<uint32_t> slots(added.size(),UINT32_MAX);
@@ -133,7 +133,7 @@ bool gpu_scene_place_members(const std::vector<gpu_scene::ResidentActor>& change
     auto prospective=r.actors;for(auto& [h,i]:removed)prospective[i]=tombstone(r.actors[i]);
     for(size_t k=0;k<added.size();k++){auto& a=*added[k];auto input=a.input.input;input.family=resident.family_indices.at(a.family);
         input.source_first=a.source?(resident.source_offsets.contains(a.source)?resident.source_offsets.at(a.source):pending.at(a.source.get()))+a.input.source_first:0;input.source_count=a.input.source_count;prospective[slots[k]]=input;}
-    try{validate_opaque_reference_capacity(prospective);}catch(const std::runtime_error&){return false;}
+    try{validate_opaque_reference_capacity(prospective);}catch(const std::runtime_error& e){gpu_scene_count(gpu_scene_costs,std::strstr(e.what(),"batch capacity")?GpuSceneCosts::PlaceRanges:GpuSceneCosts::PlaceCapacity);return false;}
     --resident.placement_fallbacks;
     // Commit. New source rows lie beyond every published actor's range, so frames in flight never read them.
     if(!sources.empty()){for(auto& source:sources){uint32_t at=pending.at(source.get());std::memcpy(static_cast<uint8_t*>(r.sources.mapped)+uint64_t(at)*64,source->bytes.data(),source->bytes.size());

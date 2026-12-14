@@ -10,10 +10,13 @@
 struct GpuSceneCosts {
     enum Kind {Snapshot,Capacity,Initialize,InitRanges,InitBuffers,InitPipeline,
         StockPublication,DeltaIndices,DeltaInputs,DeltaAppearance,
-        FrameValidation,StockGeometry,RecordingMembership,OwnedBindings,Count};
+        FrameValidation,StockGeometry,RecordingMembership,OwnedBindings,
+        // Counts only (no time): why an in-place membership change fell back to a full publication.
+        PlaceNoSlots,PlaceNewFamily,PlaceNoSourceRows,PlaceCapacity,PlaceRanges,Count};
     bool enabled=[](){auto value=std::getenv("SE_VULKAN_CPU_DETAIL");return value&&std::strcmp(value,"1")==0;}();
     std::array<uint64_t,Count*2> values{};
 };
+inline void gpu_scene_count(GpuSceneCosts& c,GpuSceneCosts::Kind k){if(c.enabled)++c.values[k*2];}
 struct GpuSceneCostScope {
     GpuSceneCosts* costs;GpuSceneCosts::Kind kind;
     std::chrono::steady_clock::time_point start{};

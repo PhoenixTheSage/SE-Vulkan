@@ -238,6 +238,7 @@ public sealed partial class VulkanVoxels : IDisposable
         foreach(var p in retiredParts){Foliage.Retire(p.Foliage);p.Foliage=null;}
         using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.VoxelMaterials,false))Materials.Prepare(frameMaterials);
         using var emitProfile=RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.VoxelEmit,false);
+        PrepareFoliage();
         Actor seenActor=null;bool seen=false;
         foreach(var item in cellScratch)
         {
@@ -249,13 +250,48 @@ public sealed partial class VulkanVoxels : IDisposable
                 uint pipeline=part.Material.SingleMaterial?20u:21u;ulong material=Materials.Get(part.Material);
                 if(backend.WorldRecipesEnabled)backend.EnsureWorldRecipe(ref part.Recipe,pipeline,part.Mesh,material,0,0,0,objectConstants.Length);
                 backend.AddWorldPacket(pipeline,part.Mesh,material,0,0,0,objectConstants,null,1,(item.Casts?0u:512u)|(outside?4096u:0u)|(outsideProbe?16384u:0u),item.Cascades,item.Origin,item.Radius,recipe:part.Recipe);Draws++;
-                if(!outside && distance<Foliage.Distance*Foliage.Distance && Foliage.Density>0){if(part.Foliage==null || part.FoliageVersion!=Materials.Version || part.Density!=Foliage.Density){Foliage.Retire(part.Foliage);part.Foliage=Foliage.Generate(part.Geometry,part.Material,cell.Lod,actor.Matrix);part.FoliageVersion=Materials.Version;part.Density=Foliage.Density;}Foliage.Draw(part.Foliage,MatrixD.CreateScale(1.0/(1<<cell.Lod))*matrix,actor.Dither);}
+                if(!outside && distance<Foliage.Distance*Foliage.Distance && Foliage.Density>0){if((part.Foliage==null || part.FoliageVersion!=Materials.Version || part.Density!=Foliage.Density)&&FoliageTurn(part)){long at=System.Diagnostics.Stopwatch.GetTimestamp();Foliage.Retire(part.Foliage);part.Foliage=Foliage.Generate(part.Geometry,part.Material,cell.Lod,actor.Matrix,part.PreparedFoliage);part.PreparedFoliage=null;part.FoliageVersion=Materials.Version;part.Density=Foliage.Density;foliageTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-at;foliageCount++;}
+                    if(part.Foliage!=null)Foliage.Draw(part.Foliage,MatrixD.CreateScale(1.0/(1<<cell.Lod))*matrix,actor.Dither);}
             }
             seen|=!outside;
         }
         if(seen)MarkVisible(visible,seenActor.Id);
-        cellScratch.Clear();partConstants.Clear();
+        cellScratch.Clear();partConstants.Clear();FinishFoliage();
         Foliage.EndFrame();
+    }
+    public static bool FoliageParallelEnabled=Environment.GetEnvironmentVariable("SE_VULKAN_FOLIAGE_PARALLEL")!="0";
+    // Milliseconds of foliage generation and upload per emitted frame; 0 removes the limit. Fast flight brings
+    // hundreds of parts into foliage range in one frame (about 0.13 ms each); the nearest are generated first and
+    // the rest over the next frames, so grass fills in over a few frames instead of stalling one.
+    public static double FoliageBudgetMs=double.TryParse(Environment.GetEnvironmentVariable("SE_VULKAN_FOLIAGE_BUDGET_MS"),System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out var budget)?budget:2;
+    public long FoliageDeferred {get;private set;}
+    readonly List<(Part Part,int Lod,MatrixD Matrix,double Distance)> foliageJobs=new();
+    bool foliageSelected;long foliageStart,foliageTicks;int foliageCount;double foliageMsPerPart=.15;
+    // Stale parts in range are ranked nearest first; within the budget their points are generated in parallel
+    // here and uploaded in emission order below. A worker emit (OffOwner) cannot upload anyway.
+    void PrepareFoliage()
+    {
+        foreach(var job in foliageJobs)job.Part.PreparedFoliage=null;foliageSelected=false;foliageJobs.Clear();foliageTicks=0;foliageCount=0;foliageStart=System.Diagnostics.Stopwatch.GetTimestamp();
+        if(Foliage.OffOwner||!(Foliage.Density>0))return;
+        double range=Foliage.Distance*Foliage.Distance;
+        foreach(var item in cellScratch){if(item.Outside||item.Distance>=range)continue;
+            for(int i=0;i<item.PartCount;i++){var part=item.Cell.Parts[i];if(part.Foliage==null||part.FoliageVersion!=Materials.Version||part.Density!=Foliage.Density)foliageJobs.Add((part,item.Cell.Lod,item.Actor.Matrix,item.Distance));}}
+        if(foliageJobs.Count==0)return;
+        if(FoliageBudgetMs>0){int take=Math.Max(4,(int)(FoliageBudgetMs/Math.Max(.01,foliageMsPerPart)));if(foliageJobs.Count>take){foliageJobs.Sort((a,b)=>a.Distance.CompareTo(b.Distance));FoliageDeferred+=foliageJobs.Count-take;foliageJobs.RemoveRange(take,foliageJobs.Count-take);}}
+        if(!FoliageParallelEnabled||foliageJobs.Count<2){foreach(var job in foliageJobs)job.Part.PreparedFoliage=Foliage.Points(job.Part.Geometry,job.Part.Material,job.Lod,job.Matrix);}
+        else{var jobs=foliageJobs;RenderJobs.For(jobs.Count,i=>{var job=jobs[i];job.Part.PreparedFoliage=Foliage.Points(job.Part.Geometry,job.Part.Material,job.Lod,job.Matrix);});}
+        foliageSelected=true;
+    }
+    // When a selection ran only its (prepared) parts generate this frame; otherwise the time budget alone decides.
+    bool FoliageTurn(Part part)
+    {
+        if(part.PreparedFoliage!=null)return true;if(foliageSelected)return false;if(FoliageBudgetMs<=0)return true;
+        return (System.Diagnostics.Stopwatch.GetTimestamp()-foliageStart)*1000.0/System.Diagnostics.Stopwatch.Frequency<FoliageBudgetMs;
+    }
+    void FinishFoliage()
+    {
+        foreach(var job in foliageJobs)job.Part.PreparedFoliage=null;foliageJobs.Clear();foliageSelected=false;
+        if(foliageCount>0){double each=foliageTicks*1000.0/System.Diagnostics.Stopwatch.Frequency/foliageCount;foliageMsPerPart=foliageMsPerPart*.8+each*.2;}
     }
     void DrawTwoPass(Vector3D camera,BoundingFrustumD frustum,HashSet<uint> visible)
     {
@@ -292,7 +328,7 @@ public sealed partial class VulkanVoxels : IDisposable
     readonly List<CellDraw> cellScratch=new();readonly List<MyVoxelMaterialTriple> frameMaterials=new();readonly List<Part> retiredParts=new();readonly List<byte[]> partConstants=new();
     public void Clear(){RequireOwner();DropPlan();ops.Clear();latchedOps.Clear();applyActors.Clear();foreach(var actor in actors.Values.ToArray())actor.Dispose();actors.Clear();FlushMeshes();Foliage.Clear();Materials.ClearResident();}
     public void Dispose(){Clear();Foliage.Dispose();Materials.Dispose();}
-    private sealed class Part {public NativeBackend.WorldRecipe Recipe;public ulong Mesh;public MyVoxelMaterialTriple Material;public VoxelGeometry Geometry;public List<VulkanFoliage.Stream> Foliage;public int FoliageVersion;public float Density;}
+    private sealed class Part {public NativeBackend.WorldRecipe Recipe;public ulong Mesh;public MyVoxelMaterialTriple Material;public VoxelGeometry Geometry;public List<VulkanFoliage.Stream> Foliage;public NativeFoliagePoint[][] PreparedFoliage;public int FoliageVersion;public float Density;}
     private sealed class Actor : IMyVoxelActor,IDisposable
     {
         internal readonly VulkanVoxels Scene;internal readonly IMyLodController Clipmap;

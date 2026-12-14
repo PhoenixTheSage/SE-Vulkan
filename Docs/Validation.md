@@ -1268,3 +1268,32 @@ The asteroid and hold legs are unchanged. The slow frames left in this leg are m
 | planet-1500, native geometry | 284 / 84 / 0 | 1,175 ms | 150 / 250 ms |
 
 Rock legs, with no planet streaming, run about 200 gen-0 collections and 450 ms of pause per 20 s leg in both runs, so the voxel share of the planet-1500 pause fell from about 1.45 s to about 0.7 s. Frame-time tails moved little: the planet-1500 leg's 99th percentile and its count of frames over 50 ms (53 vs 60) stayed within noise. Its remaining slow frames are not mainly GC.
+
+## Remaining 1500 m/s stalls compared with DX11, 2026-12-14
+
+**DX11 baseline.** The same spectator flight on DX11 (`Dx11-346f27b1…` and `Dx11-e6ff2d97…`) also stutters at 1500 m/s: about 70 frames over 50 ms, 13–19 over 100 ms, and a worst frame of 157–180 ms in the planet leg. Its median frame there is 2.8 ms (about 190 fps). The harness backend name is `Dx11`; `DX11` passes PowerShell's case-insensitive check, but the plugin then refuses it with "Explicit backend required" and the game idles at the menu.
+
+**Vulkan slow frames before this work** (`Vulkan-8871adac…`, planet-1500): 60 frames over 50 ms, 47 over 100 ms. GC pause explained under 300 ms of their 7.5 s. Three causes:
+- **Foliage bursts.** 500–740 parts entered foliage range in one frame, at about 0.13 ms each for generation and upload, 60–90 ms in total.
+- **GPU-scene publications.** 18–20 per leg, about 135 ms each: Snapshot 41 ms, Initialize 55 ms (InitBuffers 37), stock publication 6 ms, plus the idle wait. The new fallback counters attribute them to range overflow (`PlaceRanges`, 8–13) and new families (`PlaceNewFamily`, 5–7). Environment families (trees, bushes) gain hundreds of actors between publications, beyond the `n/4+1` per-family range reserve.
+- **Clipmap update with mesh upload.** 30–60 ms of `VulkanVoxels.Update`, including 15–33 ms of native upload. DX11 runs the same clipmap update.
+
+**Change.** Foliage generation is budgeted per frame (2 ms, nearest first, points in parallel).
+
+**Tried and reverted.** Two larger range reserves left the publication count unchanged within noise (13 → 8 → 11 range fallbacks): a growth-sized one (`n+max(n/2,32,2×peak growth)`) and a 64-actor floor for families published after load. The likely cause is that the larger derived argument arena exceeds the storage limit, so publication falls back to the modest reserve. This is unconfirmed.
+
+**Paired result** (`Vulkan-3295cadc…`, then `Dx11-e6ff2d97…`), planet-1500:
+
+| | Vulkan before | Vulkan now | DX11 |
+|---|---|---|---|
+| frames >50 ms | 60 | 54 | 68 |
+| frames >100 ms | 47 | 19 | 13 |
+| time in frames >50 ms | 7.5 s | 5.3 s | 5.7 s |
+| worst frame | 250 ms | 190 ms | 180 ms |
+| median frame | 10.5 ms | 12.1 ms | 2.8 ms |
+| GPU-scene publications | 20 | 16 | n/a |
+
+Stall time now matches DX11. About 2 s of it is still publications, which DX11 has no counterpart for. Throughput does not match: the median frame is about four times DX11's, and planet-hold is 5.7 ms against 1.1 ms with no streaming at all. Open work:
+- Repartition batch ranges inside the existing argument arena instead of republishing (InitRanges costs 0.7 ms).
+- Publish off the frame path, keeping the old topology until the new one is ready.
+- Profile the steady near-planet frame cost.
