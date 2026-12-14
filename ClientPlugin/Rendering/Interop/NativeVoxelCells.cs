@@ -16,7 +16,7 @@ namespace ClientPlugin.Rendering.Interop;
     public float CenterX,CenterY,CenterZ,OriginX,OriginY,OriginZ,Radius;
     public uint Flags,Cascades,Reserved;
 }
-[StructLayout(LayoutKind.Sequential,Pack=8)] public struct NativeVoxelCellStats {public uint Size,Cells,Parts,Records,Draws,Stale,Frames,Reserved;public ulong ObjectBytes,DrawsTotal,StaleTotal,MeshBatches,MeshUploads,MeshRemoves,MeshSettleNs,MeshUploadNs,MeshRemoveNs,RecipeBatches,RecipeCount,RecipeNs,RecipeValidateNs,RemoveInvalidateNs,RemoveCollectNs,RecipesReused;}
+[StructLayout(LayoutKind.Sequential,Pack=8)] public struct NativeVoxelCellStats {public uint Size,Cells,Parts,Records,Draws,Stale,Frames,Reserved;public ulong ObjectBytes,DrawsTotal,StaleTotal,MeshBatches,MeshUploads,MeshRemoves,MeshSettleNs,MeshUploadNs,MeshRemoveNs,RecipeBatches,RecipeCount,RecipeNs,RecipeValidateNs,RemoveInvalidateNs,RemoveCollectNs,RecipesReused,MeshWaits,MeshWaitNs;}
 
 // Resident voxel cells (se_voxel_cells.h). Stage A commits changed cells and adds one record per drawn cell to the
 // frame's emission; stage B queues both right after the world queue, before the cell emission that appends the
@@ -42,13 +42,17 @@ public sealed partial class NativeBackend
         }
     }
     public void SetVoxelLayout(uint layout,NativeVoxelLayout value){value.Bytes=value.Size;Check(voxelLayout(context,layout,ref value),context);}
-    // Native libraries before recipes_reused take the 152-byte form.
-    uint voxelStatsSize=160;
+    // Older native libraries take a shorter form: 160 bytes (before the mesh waits), 152 (before recipes_reused).
+    static readonly uint[] voxelStatsSizes={176,160,152};int voxelStatsForm;
     public NativeVoxelCellStats GetVoxelCellStats()
     {
-        var stats=new NativeVoxelCellStats{Size=voxelStatsSize};if(!VoxelCellsAvailable)return stats;
-        if(voxelStats(context,ref stats)!=0&&voxelStatsSize==160){voxelStatsSize=152;stats=new NativeVoxelCellStats{Size=152};}else return stats;
-        Check(voxelStats(context,ref stats),context);return stats;
+        var stats=new NativeVoxelCellStats{Size=voxelStatsSizes[voxelStatsForm]};if(!VoxelCellsAvailable)return stats;
+        while(voxelStats(context,ref stats)!=0)
+        {
+            if(voxelStatsForm+1>=voxelStatsSizes.Length){Check(-1,context);break;}
+            stats=new NativeVoxelCellStats{Size=voxelStatsSizes[++voxelStatsForm]};
+        }
+        return stats;
     }
     // Defined commits (sevk_voxel_cells_queue_defined): stage B registers the recipes the cells lack, so stage A makes
     // no registration call (a plain call, which waits for the in-flight recording). SE_VULKAN_VOXEL_DEFINED_COMMITS=0

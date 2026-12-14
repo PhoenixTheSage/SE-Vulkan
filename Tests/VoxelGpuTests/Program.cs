@@ -150,6 +150,7 @@ class Program
         Check(data.VertexCount==3&&data.IndexCount==3,"worker processor returns owned packed cell data");IMyVoxelUpdateBatch batch=null;cell.UpdateMesh(ref data,ref batch);Check(data.Vertices==null&&data.Indices==null,"cell takes ownership and disposes native mesher buffers");batch.Commit();Check(scene.MeshUpdates==0,"cell mesh replacement waits for actor batch");fake.Actor.EndBatch(true);scene.FlushMessages();Check(cell.Visible&&notified==1&&scene.MeshUpdates==1,"atomic batch applies mesh and visibility notifications");
         fake.Actor.BeginBatch();fake.Actor.DeleteCell(cell,true);Check(cell.Visible,"old LOD cell remains visible until replacement commit");fake.Actor.EndBatch(false);scene.FlushMessages();Check(!cell.Visible&&notified==2&&scene.CellCount==0,"cell deletion retires GPU geometry and reports hidden state");
         Check(meshCountsAtHandoff.SequenceEqual(new ulong[]{1,2}),"voxel upload and deletion both cross the launch boundary before mutating native meshes");
+        Check(backend.VoxelDeferredMeshesAvailable&&scene.DeferredFlushes>0&&scene.HeldGeometry==0&&backend.VoxelMeshesApplied(false)>0,"deferred mesh batches apply at once with no recording in flight and release their geometry");
         if(VulkanVoxels.BatchEnabled){
             // A cell meshed and deleted before the flush never reaches native code.
             meshCountsAtHandoff.Clear();long cancelled=scene.CancelledUploads,flushes=scene.BatchedFlushes;fake.Actor.BeginBatch();var brief=fake.Actor.CreateCell(Vector3D.Zero,0);

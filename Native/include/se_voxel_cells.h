@@ -28,7 +28,10 @@ typedef struct SevkVoxelRecord {
 typedef struct SevkVoxelCellStats {uint32_t size,cells,parts,records,draws,stale,frames,reserved;uint64_t object_bytes,draws_total,stale_total;
     /* Since creation, inside the native calls (the wait to enter a call is not included): voxel mesh batches
        (sevk_apply_voxel_meshes) by step, and batched recipe registrations. */
-    uint64_t mesh_batches,mesh_uploads,mesh_removes,mesh_settle_ns,mesh_upload_ns,mesh_remove_ns,recipe_batches,recipe_count,recipe_ns,recipe_validate_ns,remove_invalidate_ns,remove_collect_ns,recipes_reused;} SevkVoxelCellStats;
+    uint64_t mesh_batches,mesh_uploads,mesh_removes,mesh_settle_ns,mesh_upload_ns,mesh_remove_ns,recipe_batches,recipe_count,recipe_ns,recipe_validate_ns,remove_invalidate_ns,remove_collect_ns,recipes_reused,
+    /* Defined commits that found a mesh missing (a deferred mesh batch still queued behind the recording) and waited
+       for the recording to end, and that wait. */
+    mesh_waits,mesh_wait_ns;} SevkVoxelCellStats;
 SEVK_API int32_t SEVK_CALL sevk_voxel_layout(void* ctx,uint32_t layout,const SevkVoxelLayout* value);
 /* After the frame's world queue and before sevk_cells_emit: applies the commits, then holds the records for the
  * frame's cell emission. */

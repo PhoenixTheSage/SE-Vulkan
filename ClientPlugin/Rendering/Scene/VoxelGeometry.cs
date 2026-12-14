@@ -20,6 +20,8 @@ public sealed unsafe class VoxelGeometry : IDisposable
     public MyVertexFormatVoxelSingleData* Vertices=>(MyVertexFormatVoxelSingleData*)vertices;
     public uint* Indices=>(uint*)indices;
     public bool Disposed=>vertices==IntPtr.Zero;
+    // The deferred mesh batch that uploaded it (0: none); native reads the memory until that batch applies.
+    internal ulong BatchSequence;
     long Bytes=>VertexCount*24L+IndexCount*4L;
     /// <summary>Native bytes and instances currently held by undisposed geometry (diagnostics and tests).</summary>
     public static long LiveBytes=>Interlocked.Read(ref liveBytes);

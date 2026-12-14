@@ -47,9 +47,15 @@ public sealed partial class NativeBackend
     {if(geometry==null||geometry.Disposed)throw new ObjectDisposedException(nameof(geometry));Check(VoxelApi.MeshPointer(context,id,(IntPtr)geometry.Vertices,(uint)geometry.VertexCount,(IntPtr)geometry.Indices,(uint)geometry.IndexCount),context);}
     // Native-heap geometry needs no pinning; the packing buffers are reused across flushes.
     VoxelMeshUpload[] voxelPacked=new VoxelMeshUpload[64];ulong[] voxelRemoves=new ulong[64];
-    public unsafe void ApplyVoxelMeshes(List<(ulong Id,ClientPlugin.Rendering.Scene.VoxelGeometry Geometry)> uploads,List<ulong> removes)
+    public void ApplyVoxelMeshes(List<(ulong Id,ClientPlugin.Rendering.Scene.VoxelGeometry Geometry)> uploads,List<ulong> removes)
     {
         if(uploads.Count==0&&removes.Count==0)return;
+        PackVoxelMeshes(uploads,removes);
+        Check(VoxelApi.Apply(context,voxelPacked,(uint)uploads.Count,voxelRemoves,(uint)removes.Count),context);
+        foreach(ulong id in removes)DropWorldRecipes(3,id);
+    }
+    unsafe void PackVoxelMeshes(List<(ulong Id,ClientPlugin.Rendering.Scene.VoxelGeometry Geometry)> uploads,List<ulong> removes)
+    {
         if(voxelPacked.Length<uploads.Count)voxelPacked=new VoxelMeshUpload[Math.Max(uploads.Count,voxelPacked.Length*2)];
         if(voxelRemoves.Length<removes.Count)voxelRemoves=new ulong[Math.Max(removes.Count,voxelRemoves.Length*2)];
         for(int i=0;i<uploads.Count;i++)
@@ -58,9 +64,34 @@ public sealed partial class NativeBackend
             voxelPacked[i]=new VoxelMeshUpload{Id=id,Vertices=(IntPtr)g.Vertices,Indices=(IntPtr)g.Indices,VertexCount=(uint)g.VertexCount,IndexCount=(uint)g.IndexCount};
         }
         removes.CopyTo(voxelRemoves);
-        Check(VoxelApi.Apply(context,voxelPacked,(uint)uploads.Count,voxelRemoves,(uint)removes.Count),context);
+    }
+    // Deferred batches (sevk_apply_voxel_meshes_deferred): queued behind an in-flight recording instead of waiting for
+    // it. Native copies the lists, not the vertex and index memory, which the caller keeps until VoxelMeshesApplied
+    // reports the batch's sequence. SE_VULKAN_VOXEL_DEFERRED_MESHES=0 keeps the plain call.
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int ApplyDeferredFn(IntPtr context,[In] VoxelMeshUpload[] uploads,uint count,[In] ulong[] removes,uint removeCount,ulong sequence);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int MeshesAppliedFn(IntPtr context,uint wait,out ulong sequence);
+    ApplyDeferredFn applyDeferred;MeshesAppliedFn meshesApplied;int deferredMeshProbe;
+    public static bool VoxelDeferredMeshesEnabled=Environment.GetEnvironmentVariable("SE_VULKAN_VOXEL_DEFERRED_MESHES")!="0";
+    public bool VoxelDeferredMeshesAvailable
+    {
+        get
+        {
+            if(!VoxelDeferredMeshesEnabled)return false;
+            if(deferredMeshProbe==0){try{applyDeferred=(ApplyDeferredFn)Marshal.GetDelegateForFunctionPointer(GetSymbol("sevk_apply_voxel_meshes_deferred"),typeof(ApplyDeferredFn));
+                    meshesApplied=(MeshesAppliedFn)Marshal.GetDelegateForFunctionPointer(GetSymbol("sevk_voxel_meshes_applied"),typeof(MeshesAppliedFn));deferredMeshProbe=1;}
+                catch(EntryPointNotFoundException){deferredMeshProbe=-1;}}
+            return deferredMeshProbe>0;
+        }
+    }
+    public void ApplyVoxelMeshesDeferred(List<(ulong Id,ClientPlugin.Rendering.Scene.VoxelGeometry Geometry)> uploads,List<ulong> removes,ulong sequence)
+    {
+        if(uploads.Count==0&&removes.Count==0)return;
+        PackVoxelMeshes(uploads,removes);
+        Check(applyDeferred(context,voxelPacked,(uint)uploads.Count,voxelRemoves,(uint)removes.Count,sequence),context);
         foreach(ulong id in removes)DropWorldRecipes(3,id);
     }
+    // wait: let the in-flight recording end and every queued call apply first.
+    public ulong VoxelMeshesApplied(bool wait){Check(meshesApplied(context,wait?1u:0u,out ulong sequence),context);return sequence;}
     // One clipmap update's cell geometry: all uploads, then all removals, in one native call.
     public void UploadVoxelArray(ulong id,int width,int height,int format,bool srgb,int layers,int mips,byte[] bytes)
     {Check(VoxelApi.Array(context,id,(uint)width,(uint)height,TextureFormat(format),srgb?1u:0u,(uint)layers,(uint)mips,bytes,(ulong)bytes.Length),context);}

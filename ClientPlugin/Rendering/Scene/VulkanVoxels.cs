@@ -75,8 +75,36 @@ public sealed partial class VulkanVoxels : IDisposable
         if(pendingUploadAt.Count==0&&pendingRemoves.Count==0){pendingUploads.Clear();return;}
         RequireOwner();BeforeResourceChange();
         if(pendingUploadAt.Count!=pendingUploads.Count)pendingUploads.RemoveAll(u=>u.Geometry==null);
-        try{backend.ApplyVoxelMeshes(pendingUploads,pendingRemoves);BatchedFlushes++;}
+        try
+        {
+            if(backend.VoxelDeferredMeshesAvailable)
+            {
+                ulong sequence=++meshSequence;foreach(var (_,geometry) in pendingUploads)geometry.BatchSequence=sequence;
+                backend.ApplyVoxelMeshesDeferred(pendingUploads,pendingRemoves,sequence);DeferredFlushes++;
+            }
+            else backend.ApplyVoxelMeshes(pendingUploads,pendingRemoves);
+            BatchedFlushes++;
+        }
         finally{pendingUploads.Clear();pendingUploadAt.Clear();pendingRemoves.Clear();}
+        ReleaseHeld(false);
+    }
+    // Geometry a deferred batch still reads waits here until native reports that batch applied.
+    ulong meshSequence,meshApplied;readonly List<VoxelGeometry> heldGeometry=new();
+    public long DeferredFlushes {get;private set;}public int HeldGeometry=>heldGeometry.Count;
+    private void ReleaseGeometry(VoxelGeometry geometry)
+    {
+        if(geometry==null)return;
+        if(geometry.BatchSequence>meshApplied){meshApplied=backend.VoxelMeshesApplied(false);if(geometry.BatchSequence>meshApplied){heldGeometry.Add(geometry);return;}}
+        geometry.Dispose();
+    }
+    private void ReleaseHeld(bool wait)
+    {
+        if(heldGeometry.Count==0)return;
+        try{meshApplied=backend.VoxelMeshesApplied(wait);}
+        catch when(wait){meshApplied=ulong.MaxValue;} // No context left to read the memory.
+        int kept=0;
+        foreach(var geometry in heldGeometry){if(geometry.BatchSequence<=meshApplied)geometry.Dispose();else heldGeometry[kept++]=geometry;}
+        heldGeometry.RemoveRange(kept,heldGeometry.Count-kept);
     }
     private void RequireOwner(){int current=Thread.CurrentThread.ManagedThreadId;if(thread==0)thread=current;if(thread!=current)throw new InvalidOperationException("Voxel scene callback must run on the render owner thread.");}
     // Frame split (milestone 4, slice 3): voxels are Build state. Their messages run in Apply: Process validates against
@@ -474,7 +502,7 @@ public sealed partial class VulkanVoxels : IDisposable
     }
     struct CellDraw {public Actor Actor;public Cell Cell;public MatrixD Matrix;public double Distance;public bool Outside,OutsideProbe,Casts;public Vector3 Origin;public float Radius;public uint Cascades;public int PartStart,PartCount;}
     readonly List<CellDraw> cellScratch=new();readonly List<MyVoxelMaterialTriple> frameMaterials=new();readonly List<Part> retiredParts=new();readonly List<byte[]> partConstants=new();
-    public void Clear(){RequireOwner();DropPlan();ops.Clear();latchedOps.Clear();applyActors.Clear();foreach(var actor in actors.Values.ToArray())actor.Dispose();actors.Clear();FlushMeshes();Foliage.Clear();Materials.ClearResident();}
+    public void Clear(){RequireOwner();DropPlan();ops.Clear();latchedOps.Clear();applyActors.Clear();foreach(var actor in actors.Values.ToArray())actor.Dispose();actors.Clear();FlushMeshes();ReleaseHeld(true);Foliage.Clear();Materials.ClearResident();}
     public void Dispose(){Clear();Foliage.Dispose();Materials.Dispose();}
     private sealed class Part {public NativeBackend.WorldRecipe Recipe;public ulong Mesh;public MyVoxelMaterialTriple Material;public VoxelGeometry Geometry;public List<VulkanFoliage.Stream> Foliage;public NativeFoliagePoint[][] PreparedFoliage;public int FoliageVersion;public float Density;}
     private sealed class Actor : IMyVoxelActor,IDisposable
@@ -595,10 +623,10 @@ public sealed partial class VulkanVoxels : IDisposable
                     var native=new Part{Mesh=Actor.Scene.nextMesh++,Material=parts[p].Materials,Geometry=mesh.PartGeometry[p]};mesh.PartGeometry[p]=null;uploaded.Add(native);
                     Actor.Scene.UploadMesh(native.Mesh,native.Geometry);
                 }
-                foreach(var old in Parts){Actor.Scene.Foliage.Retire(old.Foliage);Actor.Scene.RemoveMesh(old.Mesh);old.Geometry?.Dispose();old.Geometry=null;}Parts.Clear();Parts.AddRange(uploaded);Bounds=bounds;Dirty=true;Actor.Scene.MeshUpdates++;
+                foreach(var old in Parts){Actor.Scene.Foliage.Retire(old.Foliage);Actor.Scene.RemoveMesh(old.Mesh);Actor.Scene.ReleaseGeometry(old.Geometry);old.Geometry=null;}Parts.Clear();Parts.AddRange(uploaded);Bounds=bounds;Dirty=true;Actor.Scene.MeshUpdates++;
             }
-            catch{foreach(var part in uploaded){Actor.Scene.RemoveMesh(part.Mesh);part.Geometry?.Dispose();part.Geometry=null;}mesh.Release();throw;}
+            catch{foreach(var part in uploaded){Actor.Scene.RemoveMesh(part.Mesh);Actor.Scene.ReleaseGeometry(part.Geometry);part.Geometry=null;}mesh.Release();throw;}
         }
-        public void Dispose(){if(dead)return;if(Parts.Count!=0&&!BatchEnabled)Actor.Scene.BeforeResourceChange();dead=true;if(Committed){Actor.Scene.backend.RemoveVoxelCell(Handle);Committed=false;}foreach(var part in Parts){Actor.Scene.Foliage.Retire(part.Foliage);Actor.Scene.RemoveMesh(part.Mesh);part.Geometry?.Dispose();part.Geometry=null;}Parts.Clear();Visible=false;}
+        public void Dispose(){if(dead)return;if(Parts.Count!=0&&!BatchEnabled)Actor.Scene.BeforeResourceChange();dead=true;if(Committed){Actor.Scene.backend.RemoveVoxelCell(Handle);Committed=false;}foreach(var part in Parts){Actor.Scene.Foliage.Retire(part.Foliage);Actor.Scene.RemoveMesh(part.Mesh);Actor.Scene.ReleaseGeometry(part.Geometry);part.Geometry=null;}Parts.Clear();Visible=false;}
     }
 }

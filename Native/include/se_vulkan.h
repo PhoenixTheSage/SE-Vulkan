@@ -354,6 +354,13 @@ SEVK_API int32_t SEVK_CALL sevk_upload_voxel_mesh(void* ctx,uint64_t id,const vo
 /* One frame's voxel cell geometry changes in a single call: every upload, then every removal
  * (kind 3). Ids are fresh per upload. Inputs are validated before anything changes. */
 typedef struct SevkVoxelMeshUpload { uint64_t id; const void* vertices; const uint32_t* indices; uint32_t vertex_count,index_count; } SevkVoxelMeshUpload;
+/* sevk_apply_voxel_meshes as a deferrable call: while a recording is in flight it is queued (the upload and removal
+ * lists are copied, the vertex and index memory is not) and applied in issue order once the recording ends. The
+ * producer keeps that memory until sevk_voxel_meshes_applied reports a sequence at or past this batch's. A defined
+ * cell commit that needs a mesh still queued waits for the recording to end. */
+SEVK_API int32_t SEVK_CALL sevk_apply_voxel_meshes_deferred(void* ctx,const SevkVoxelMeshUpload* uploads,uint32_t count,const uint64_t* removes,uint32_t remove_count,uint64_t sequence);
+/* The last applied deferred batch's sequence. wait 1: first lets the recording end and applies every queued call. */
+SEVK_API int32_t SEVK_CALL sevk_voxel_meshes_applied(void* ctx,uint32_t wait,uint64_t* sequence);
 SEVK_API int32_t SEVK_CALL sevk_apply_voxel_meshes(void* ctx,const SevkVoxelMeshUpload* uploads,uint32_t upload_count,const uint64_t* removes,uint32_t remove_count);
 SEVK_API int32_t SEVK_CALL sevk_upload_voxel_array(void* ctx,uint64_t id,uint32_t width,uint32_t height,uint32_t format,uint32_t srgb,uint32_t layers,uint32_t mips,const void* data,uint64_t bytes);
 SEVK_API int32_t SEVK_CALL sevk_set_voxel_material(void* ctx,uint64_t id,const void* constants,uint32_t bytes,const uint64_t* arrays,uint64_t random_texture);

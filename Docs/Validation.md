@@ -1441,7 +1441,26 @@ Paired flight, same build, toggle only (`SE_VULKAN_VOXEL_DEFINED_COMMITS`):
 The off run matches the earlier bucket run (`Vulkan-940baf8a…`, 23 frames, 1.72 s). One pair only. Making the mesh batch deferrable as well was dropped: its uploads would land after the stage-B commit that registers recipes on those meshes.
 
 **Next, not done:**
-- **Mesh batch.** Its plain call still waits for the recording (about 0.5 s of uploads per leg plus the wait). It cannot simply be deferred: the stage-B commit registers recipes on those meshes.
+- **Mesh batch.** Done below (deferred mesh batches).
 - **GPU-scene republication.** Place new families in place, and reclaim source rows: rows are appended but never freed, and `PlaceNoSourceRows` follows.
 
-**Still open** (after foliage batching, the dependency buckets and stage-B registration above). At 1500 m/s, frames over 50 ms add up to about 0.8 s (DX11: 6.5 s), and the median frame is 6.5 ms. DX11 holds the planet at a 1.1 ms median.
+### Deferred voxel mesh batches, 2026-12-14
+
+`sevk_apply_voxel_meshes_deferred` queues a frame's mesh batch behind an in-flight recording (`call_deferrable`, lists copied, vertex and index memory not). Managed geometry carries its batch sequence; disposal holds it until `sevk_voxel_meshes_applied` reports that sequence. A defined cell commit that finds a mesh missing calls `wait_for_recording_end()`, which applies the queued calls, then registers. `VoxelGpuTests` adds a check that a batch with no recording in flight applies at once and releases its geometry; the voxel (96), world-pass, environment and live GPU-scene (183) suites pass under validation.
+
+Paired flight, toggle only (`SE_VULKAN_VOXEL_DEFERRED_MESHES`):
+
+| planet-1500 | off (`Vulkan-1bcf9cef…`) | on (`Vulkan-303cc2f5…`) |
+|---|---|---|
+| voxel update (build thread) | 2.73 s | 1.86 s |
+| managed native-upload time | 1.17 s | 0 |
+| frames over 50 ms | 10 | 6 |
+| time in them | 0.97 s | 0.67 s |
+| GPU-scene republications | 4 | 3 |
+| fps / p50 / p99 | 113.2 / 6.54 / 37.5 ms | 116.2 / 6.51 / 36.5 ms |
+| commit waits for a queued mesh | — | 10 (15 ms) |
+| stale parts, held geometry at the end | 0, 0 | 0, 0 |
+
+Most of the remaining slow time is GPU-scene republication (about 150 ms each; the run-to-run count differs, 3 against 4, so the slow-ms row is partly that). The off run's 10 frames over 50 ms match the stage-B registration run (8). One pair only.
+
+**Still open** (after foliage batching, the dependency buckets, stage-B registration and deferred mesh batches above). At 1500 m/s, frames over 50 ms add up to about 0.7 s, mostly GPU-scene republications, (DX11: 6.5 s), and the median frame is 6.5 ms. DX11 holds the planet at a 1.1 ms median.

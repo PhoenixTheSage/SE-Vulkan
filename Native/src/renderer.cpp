@@ -990,7 +990,7 @@ struct Renderer {uint32_t recipe_generation=1;
     struct CellState {old_cells::Scene scene;std::unique_ptr<native_pass::ViewJobs> jobs;SevkCellStats stats{sizeof(SevkCellStats)};} cells;
     // Resident voxel cells (voxel_cells.inc): the committed parts per cell and the frame's records.
     struct VoxelState {std::array<SevkVoxelLayout,2> layouts{};std::array<bool,2> layout_ready{};std::unordered_map<uint64_t,std::vector<SevkVoxelPart>> cells;uint32_t parts{};
-        std::vector<SevkVoxelRecord> records;bool pending{};struct Item{const SevkVoxelRecord* record;uint32_t layout,object_at;};std::vector<Item> items;SevkVoxelCellStats stats{sizeof(SevkVoxelCellStats)};std::vector<SevkVoxelPart> resolved;} voxels;
+        std::vector<SevkVoxelRecord> records;bool pending{};struct Item{const SevkVoxelRecord* record;uint32_t layout,object_at;};std::vector<Item> items;SevkVoxelCellStats stats{sizeof(SevkVoxelCellStats)};std::vector<SevkVoxelPart> resolved;std::shared_ptr<std::atomic<uint64_t>> mesh_applied=std::make_shared<std::atomic<uint64_t>>(0);} voxels;
     // Recipe registration from a scene call (resident voxel commits) may run while a released recording records; the
     // recorder's only recipe write, revalidating a recipe invalidated after its frame was queued, takes this too.
     std::mutex recipe_mutex;bool count_revalidations=true;
@@ -3296,6 +3296,14 @@ int32_t SEVK_CALL sevk_init_world_lighting(void* ctx,uint32_t kind,const void* s
 int32_t SEVK_CALL sevk_upload_world_mesh(void* ctx,uint64_t id,const SevkWorldVertex* v,uint32_t vc,const uint32_t* i,uint32_t ic){return call(ctx,[&](Renderer& r){r.upload_world_mesh(id,v,vc,i,ic);return 0;});}
 int32_t SEVK_CALL sevk_register_world_mesh_range(void* ctx,uint64_t id,uint64_t source,uint32_t first,uint32_t count){return call(ctx,[&](Renderer& r){r.register_world_mesh_range(id,source,first,count);return 0;});}
 int32_t SEVK_CALL sevk_upload_voxel_mesh(void* ctx,uint64_t id,const void* vertices,uint32_t vc,const uint32_t* indices,uint32_t ic){return call(ctx,[&](Renderer& r){r.upload_world_mesh(id,vertices,vc,indices,ic,24);return 0;});}
+int32_t SEVK_CALL sevk_apply_voxel_meshes_deferred(void* ctx,const SevkVoxelMeshUpload* uploads,uint32_t count,const uint64_t* removes,uint32_t remove_count,uint64_t sequence){
+    if((count&&!uploads)||(remove_count&&!removes)||!sequence){global_error="invalid deferred voxel mesh batch";return -1;}
+    return call_deferrable(ctx,[uploads_copy=copy_in(uploads,count),count,removes_copy=copy_in(removes,remove_count),remove_count,sequence](Renderer& r){
+        r.apply_voxel_meshes(uploads_copy.get(),count,removes_copy.get(),remove_count);r.voxels.mesh_applied->store(sequence,std::memory_order_release);return 0;});}
+int32_t SEVK_CALL sevk_voxel_meshes_applied(void* ctx,uint32_t wait,uint64_t* sequence){
+    if(!sequence||wait>1){global_error="invalid voxel mesh sequence query";return -1;}
+    if(wait)return call(ctx,[&](Renderer& r){*sequence=r.voxels.mesh_applied->load(std::memory_order_acquire);return 0;});
+    return call_unlocked(ctx,[&](Renderer& r){*sequence=r.voxels.mesh_applied->load(std::memory_order_acquire);return 0;});}
 int32_t SEVK_CALL sevk_apply_voxel_meshes(void* ctx,const SevkVoxelMeshUpload* uploads,uint32_t count,const uint64_t* removes,uint32_t remove_count){return call(ctx,[&](Renderer& r){r.apply_voxel_meshes(uploads,count,removes,remove_count);return 0;});}
 int32_t SEVK_CALL sevk_upload_voxel_array(void* ctx,uint64_t id,uint32_t w,uint32_t h,uint32_t fmt,uint32_t srgb,uint32_t layers,uint32_t mips,const void* data,uint64_t bytes){return call(ctx,[&](Renderer& r){r.upload_voxel_array(id,w,h,fmt,srgb!=0,layers,mips,data,bytes);return 0;});}
 int32_t SEVK_CALL sevk_set_voxel_material(void* ctx,uint64_t id,const void* constants,uint32_t bytes,const uint64_t* arrays,uint64_t random){return call(ctx,[&](Renderer& r){r.set_voxel_material(id,constants,bytes,arrays,random);return 0;});}

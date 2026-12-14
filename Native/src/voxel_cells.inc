@@ -32,6 +32,11 @@ void voxel_cells_queue_defined(const SevkVoxelCommit* commits,uint32_t commit_co
         for(uint32_t p=0;p<c.part_count;p++){const auto& d=defined[c.part_offset+p];if(d.layout>1||d.reserved||!voxels.layout_ready[d.layout])throw std::runtime_error("invalid voxel cell part");}}
     settle_cells();
     using clock=std::chrono::steady_clock;auto ns=[](clock::time_point a,clock::time_point b){return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(b-a).count());};
+    // A deferred mesh batch (sevk_apply_voxel_meshes_deferred) may still wait behind the released recording: let the
+    // recording end, which applies the queued calls in order, before registering recipes on its meshes.
+    for(uint32_t i=0;i<commit_count;i++){const auto& c=commits[i];bool missing=false;
+        for(uint32_t p=0;p<c.part_count&&!missing;p++)missing=!world.meshes.count(defined[c.part_offset+p].mesh);
+        if(missing){auto at=clock::now();wait_for_recording_end();++voxels.stats.mesh_waits;voxels.stats.mesh_wait_ns+=ns(at,clock::now());break;}}
     auto& out=voxels.resolved;out.assign(part_count,SevkVoxelPart{});
     auto source=[](const SevkVoxelDefinedPart& d){SevkWorldRecipe s{};s.size=sizeof(s);s.pipeline=d.pipeline;s.object_bytes=d.object_bytes;s.mesh=d.mesh;s.color=d.color;s.normal=d.normal;s.extensions=d.extensions;s.alpha=d.alpha;return s;};
     std::unique_lock<std::mutex> guard(recipe_mutex,std::defer_lock);if(overlap_from_caller())guard.lock();
