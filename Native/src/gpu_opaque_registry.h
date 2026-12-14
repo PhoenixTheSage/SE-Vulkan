@@ -196,16 +196,25 @@ public:
     uint32_t reserve_generation(){if(selector_generation==UINT32_MAX)throw std::runtime_error("resident selector generation exhausted");return ++selector_generation;}
     size_t root_bindings()const{size_t n=0;for(auto& [owner,children]:root_children)n+=children.size();return n;}
     void retire_model(uint64_t handle){models.remove(handle);}
-    void retire_family(uint64_t handle){families.remove(handle);}
+    // Families of earlier publications stay in later ones while registered, even with no actors at that moment:
+    // a streamed model (a tree type whose sector just left) returns without counting as a new family, so each
+    // model costs at most one new-family publication. The publisher drops them if they would not fit.
+    std::vector<std::shared_ptr<const Family>> retained_;std::set<const Family*> retained_set_;
+    void retain(const std::vector<std::shared_ptr<const Family>>& published){for(auto& f:published)if(retained_set_.insert(f.get()).second)retained_.push_back(f);}
+    void drop_retained(){retained_.clear();retained_set_.clear();}
+    template<class Keep>void prune_retained(Keep&& keep){std::erase_if(retained_,[&](const std::shared_ptr<const Family>& f){if(keep(*f))return false;retained_set_.erase(f.get());return true;});}
+    size_t retained()const{return retained_.size();}
+    void retire_family(uint64_t handle){auto family=families.get(handle);if(retained_set_.erase(family.get()))std::erase(retained_,family);families.remove(handle);}
     void retire_source(uint64_t handle){sources.remove(handle);}
-    Snapshot snapshot(){
+    Snapshot snapshot(bool with_retained=true){
         Snapshot output;output.topology=topology_;output.revision=revision_;std::set<std::shared_ptr<const Family>> fs;std::set<std::shared_ptr<const Source>> ss;std::set<BatchKey> batches;
         actors.each([&](uint64_t,ResidentActor& actor){output.actors.push_back(actor);if(fs.insert(actor.family).second)output.families.push_back(actor.family);if(actor.source)ss.insert(actor.source);});
+        if(with_retained)for(auto& family:retained_)if(fs.insert(family).second)output.families.push_back(family);
         for(uint32_t f=0;f<output.families.size();++f){uint32_t ordinal=0;for(auto& model:output.families[f]->levels)for(auto& p:model->parts)batches.insert(batch_key(p,model->old,f,ordinal++));}
         output.sources.assign(ss.begin(),ss.end());output.batches.assign(batches.begin(),batches.end());return output;
     }
-    Upload upload(){
-        Upload output;output.source=snapshot();output.textures.push_back(0);
+    Upload upload(bool with_retained=true){
+        Upload output;output.source=snapshot(with_retained);output.textures.push_back(0);
         std::map<uint64_t,uint32_t> textures{{0,0}};std::map<std::shared_ptr<const Family>,uint32_t> family_indices;
         std::map<std::shared_ptr<const Source>,uint32_t> source_indices;std::map<BatchKey,uint32_t> batch_indices;
         for(uint32_t i=0;i<output.source.batches.size();i++){auto& b=output.source.batches[i];batch_indices[b]=i;output.batches.push_back({0,b.old?1u:0u,b.colour,b.depth,b.forward,b.flags,0});}

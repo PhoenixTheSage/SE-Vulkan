@@ -272,7 +272,7 @@ struct GpuResidentState {uint64_t publications{},frames{};gpu_scene::Registry re
     std::array<uint64_t,5> topology_counts{};
     // In-place membership (gpu_scene_place_members): published slots no registered actor occupies, source rows
     // in use (the rest of the published source table is spare), and counters.
-    std::vector<uint32_t> free_slots;uint32_t source_used{};uint64_t placed{},tombstoned{},placement_fallbacks{};
+    std::vector<uint32_t> free_slots;uint32_t source_used{};uint64_t placed{},tombstoned{},placement_fallbacks{},repartitions{};
     std::unordered_map<uint64_t,uint32_t> actor_indices;
     std::map<std::shared_ptr<const gpu_scene::Family>,uint32_t> family_indices;
     std::map<std::shared_ptr<const gpu_scene::Source>,uint32_t> source_offsets;
@@ -965,6 +965,10 @@ struct Renderer {uint32_t recipe_generation=1;
     // SE_VULKAN_GPU_OPAQUE_IN_PLACE=0: every resident membership change republishes the whole topology.
     // Set by publish_gpu_scene around init when spare slots exist: OLD families get room for in-place additions.
     bool gpu_range_headroom{};
+    // SE_VULKAN_GPU_OPAQUE_RETAIN_FAMILIES=0 publishes only families that have actors at that moment.
+    bool gpu_retain_families=[]{auto v=std::getenv("SE_VULKAN_GPU_OPAQUE_RETAIN_FAMILIES");return !(v&&std::strcmp(v,"0")==0);}();
+    // SE_VULKAN_GPU_OPAQUE_RANGE_REPARTITION=0 republishes on a batch range overflow instead of re-cutting the arena.
+    bool gpu_range_repartition=[]{auto v=std::getenv("SE_VULKAN_GPU_OPAQUE_RANGE_REPARTITION");return !(v&&std::strcmp(v,"0")==0);}();
     static uint64_t old_range_slots(uint32_t n,bool headroom){return headroom&&n?uint64_t(n)+n/4+1:n;}
     bool gpu_in_place=[](){auto value=std::getenv("SE_VULKAN_GPU_OPAQUE_IN_PLACE");return !(value&&std::strcmp(value,"0")==0);}();
     bool gpu_owned_inputs=[](){auto value=std::getenv("SE_VULKAN_GPU_OPAQUE_OWNED_INPUTS");return value&&std::strcmp(value,"1")==0;}();

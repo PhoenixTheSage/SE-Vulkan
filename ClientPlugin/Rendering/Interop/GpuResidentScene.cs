@@ -143,7 +143,7 @@ public sealed partial class NativeBackend {
     public ulong[] GetGpuCpuCosts(){
         if(gpuCpuCostsMissing)return null;
         if(gpuCpuCosts==null){try{gpuCpuCosts=PassFunction<GpuTopologyFn>("sevk_gpu_scene_cpu_costs");}catch(EntryPointNotFoundException){gpuCpuCostsMissing=true;return null;}}
-        var values=new ulong[38];Check(gpuCpuCosts(context,values,38),context);return values;
+        var values=new ulong[40];Check(gpuCpuCosts(context,values,40),context);return values;
     }
     public ulong[] GetGpuComputeTimes(){gpuComputeTimes??=PassFunction<GpuTopologyFn>("sevk_gpu_scene_compute_times");var values=new ulong[11];Check(gpuComputeTimes(context,values,11),context);return values;}
     public ulong[] GetGpuTopologyCounts(){gpuTopology??=PassFunction<GpuTopologyFn>("sevk_gpu_scene_topology_counts");var counts=new ulong[7];Check(gpuTopology(context,counts,7),context);return counts;}

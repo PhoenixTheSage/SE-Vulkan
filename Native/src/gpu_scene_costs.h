@@ -12,7 +12,8 @@ struct GpuSceneCosts {
         StockPublication,DeltaIndices,DeltaInputs,DeltaAppearance,
         FrameValidation,StockGeometry,RecordingMembership,OwnedBindings,
         // Counts only (no time): why an in-place membership change fell back to a full publication.
-        PlaceNoSlots,PlaceNewFamily,PlaceNoSourceRows,PlaceCapacity,PlaceRanges,Count};
+        PlaceNoSlots,PlaceNewFamily,PlaceNoSourceRows,PlaceCapacity,PlaceRanges,
+        RangeRepartition,Count};
     bool enabled=[](){auto value=std::getenv("SE_VULKAN_CPU_DETAIL");return value&&std::strcmp(value,"1")==0;}();
     std::array<uint64_t,Count*2> values{};
 };

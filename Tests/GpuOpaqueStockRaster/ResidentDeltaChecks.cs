@@ -87,8 +87,37 @@ static unsafe void ResidentDeltaChecks(NativeBackend backend,Func<byte[]> draw,A
         // A family that is not published yet falls back to one full publication.
         var freshModel=backend.RegisterGpuModel(new[]{oldPart},true);var freshFamily=backend.RegisterGpuFamily(Array.Empty<float>(),new[]{freshModel});
         backend.RemoveGpuResource(2,added.Handle);var fresh=actor;fresh.Handle=0;fresh.Input.Owner=12100;fresh.Family=freshFamily;fresh.Source=sourceB;fresh.Handle=backend.RegisterGpuActor(ref fresh,Array.Empty<NativeGpuOpaqueAppearance>());
+        // Hidden ballast of the old family, published with the fresh one, so nearly every spare slot copies the old
+        // family and the fresh family's batch range holds about one actor.
+        // The crowd family draws with another OLD pipeline, so it owns its own batch range.
+        var crowdPart=oldPart;crowdPart.Shader=0;var crowdFamily=backend.RegisterGpuFamily(Array.Empty<float>(),new[]{backend.RegisterGpuModel(new[]{crowdPart},true)});
+        var seed=actor;seed.Handle=0;seed.Input.Owner=12299;seed.Input.Flags&=~1u;seed.Family=crowdFamily;seed.Source=sourceA;seed.Handle=backend.RegisterGpuActor(ref seed,Array.Empty<NativeGpuOpaqueAppearance>());
+        var ballast=new ulong[200];for(int h=0;h<ballast.Length;h++){var extra=actor;extra.Handle=0;extra.Input.Owner=(uint)(12300+h);extra.Input.Flags&=~1u;extra.Source=sourceA;ballast[h]=backend.RegisterGpuActor(ref extra,Array.Empty<NativeGpuOpaqueAppearance>());}
         check(Frame().SequenceEqual(oldSecond)&&Frame().SequenceEqual(oldSecond),"unpublished family republishes and matches OLD colour");
         check(backend.GetGpuTopologyCounts()[5]==publications+1,"unpublished family costs exactly one publication");
+        // A family that outgrows its batch range by taking spare slots copied from another family re-cuts the
+        // argument arena in place instead of republishing (default spare count only: one spare cannot hold them).
+        if(Environment.GetEnvironmentVariable("SE_VULKAN_GPU_OPAQUE_SPARE_SLOTS")==null&&Environment.GetEnvironmentVariable("SE_VULKAN_GPU_OPAQUE_RANGE_REPARTITION")!="0"){
+            publications=backend.GetGpuTopologyCounts()[5];var crowd=new ulong[50];bool detail=Environment.GetEnvironmentVariable("SE_VULKAN_CPU_DETAIL")=="1";ulong recuts=detail?backend.GetGpuCpuCosts()[38]:0;
+            for(int h=0;h<crowd.Length;h++){var extra=seed;extra.Handle=0;extra.Input.Owner=(uint)(12200+h);extra.Input.Flags&=~1u;crowd[h]=backend.RegisterGpuActor(ref extra,Array.Empty<NativeGpuOpaqueAppearance>());}
+            check(Frame().SequenceEqual(oldSecond)&&Frame().SequenceEqual(oldSecond),"a family outgrowing its batch range keeps the OLD image");
+            check(backend.GetGpuTopologyCounts()[5]==publications,"a batch range overflow re-cuts the arena without a publication ("+(backend.GetGpuTopologyCounts()[5]-publications)+" publications)");
+            if(detail)check(backend.GetGpuCpuCosts()[38]>recuts,"the crowd overflowed its batch range and re-cut the arena");
+            foreach(var h in crowd)backend.RemoveGpuResource(2,h);check(Frame().SequenceEqual(oldSecond),"removing the crowd keeps the OLD image");
+        }
+        foreach(var h in ballast)backend.RemoveGpuResource(2,h);backend.RemoveGpuResource(2,seed.Handle);
+        // A published family with no actors at the next publication stays published, so its returning actors
+        // place in place instead of counting as a new family again.
+        if(Environment.GetEnvironmentVariable("SE_VULKAN_GPU_OPAQUE_RETAIN_FAMILIES")!="0"){
+            backend.RemoveGpuResource(2,fresh.Handle);check(Frame().SequenceEqual(none),"the fresh family's last actor leaves");
+            publications=backend.GetGpuTopologyCounts()[5];
+            var laterFamily=backend.RegisterGpuFamily(Array.Empty<float>(),new[]{backend.RegisterGpuModel(new[]{oldPart},true)});
+            var later=actor;later.Handle=0;later.Input.Owner=12400;later.Family=laterFamily;later.Source=sourceB;later.Handle=backend.RegisterGpuActor(ref later,Array.Empty<NativeGpuOpaqueAppearance>());
+            check(Frame().SequenceEqual(oldSecond)&&backend.GetGpuTopologyCounts()[5]==publications+1,"another new family publishes once while the fresh family has no actors");
+            backend.RemoveGpuResource(2,later.Handle);fresh.Handle=0;fresh.Input.Owner=12401;fresh.Handle=backend.RegisterGpuActor(ref fresh,Array.Empty<NativeGpuOpaqueAppearance>());
+            check(Frame().SequenceEqual(oldSecond)&&Frame().SequenceEqual(oldSecond),"a returning actor of a retained family matches OLD colour");
+            check(backend.GetGpuTopologyCounts()[5]==publications+1,"a retained family's returning actor places without a publication ("+(backend.GetGpuTopologyCounts()[5]-publications)+" publications)");
+        }
     }
     backend.ClearGpuScene();
 }

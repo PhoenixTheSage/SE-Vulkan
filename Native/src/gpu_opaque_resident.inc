@@ -30,7 +30,12 @@ void publish_gpu_scene(uint32_t views,uint32_t references,uint32_t draws){
     if(frame_open()||batching_uploads||!opaque_caps.enabled)throw std::runtime_error("resident publication outside owner epoch");auto& resident=gpu_resident;
     lazy_batch_suppressed=true;struct Unsuppress{bool& flag;~Unsuppress(){flag=false;}} unsuppress{lazy_batch_suppressed};
     if(resident.published&&opaque_reference.initialized){wait(next_completion);check(vmaInvalidateAllocation(allocator,opaque_reference.selectors.memory,0,opaque_reference.selectors.bytes),"capture completed selectors for topology replacement");auto states=static_cast<const SevkOpaqueSelector*>(opaque_reference.selectors.mapped);for(uint32_t i=0;i<resident.upload.handles.size();i++)if(resident.registry.contains(resident.upload.handles[i]))resident.registry.selector_handoff(resident.upload.handles[i],states[i]);}
-    gpu_scene::Upload upload;{GpuSceneCostScope cost(gpu_scene_costs,GpuSceneCosts::Snapshot);upload=resident.registry.upload();}if(upload.actors.empty())throw std::runtime_error("empty resident GPU publication");
+    gpu_scene::Upload upload;{GpuSceneCostScope cost(gpu_scene_costs,GpuSceneCosts::Snapshot);// A retained family whose geometry was replaced since cannot be published without actors to re-register it.
+        if(gpu_retain_families)resident.registry.prune_retained([&](const gpu_scene::Family& family){for(auto& model:family.levels)for(auto& part:model->parts){auto it=world.meshes.find(part.geometry.mesh);
+            if(it==world.meshes.end()||it->second.ray_stamp!=part.geometry.generation||(uint64_t)it->second.vertices.handle!=part.geometry.vertex_page||(uint64_t)it->second.indices.handle!=part.geometry.index_page)return false;}return true;});
+        upload=resident.registry.upload(gpu_retain_families);
+        // Retained families never cost the publication its texture or part budget.
+        if(resident.registry.retained()&&(upload.textures.size()>gpu_opaque::texture_capacity||upload.parts.size()>UINT32_MAX/4)){resident.registry.drop_retained();upload=resident.registry.upload(false);}}if(upload.actors.empty())throw std::runtime_error("empty resident GPU publication");
     // Preflight retained source identity before allocating a new topology. These
     // are shared world allocations, never copied geometry for another consumer.
     for(auto& family:upload.source.families)for(auto& model:family->levels)for(auto& part:model->parts){auto it=world.meshes.find(part.geometry.mesh);if(it==world.meshes.end()||it->second.ray_stamp!=part.geometry.generation||(uint64_t)it->second.vertices.handle!=part.geometry.vertex_page||(uint64_t)it->second.indices.handle!=part.geometry.index_page)throw std::runtime_error("resident model geometry generation changed");}
@@ -63,6 +68,7 @@ void publish_gpu_scene(uint32_t views,uint32_t references,uint32_t draws){
     for(uint32_t i=0;i<upload.source.families.size();i++)resident.family_indices.emplace(upload.source.families[i],i);
     uint32_t source_offset=0;for(auto& source:upload.source.sources){resident.source_offsets.emplace(source,source_offset);source_offset+=uint32_t(source->bytes.size()/64);}
     resident.topology_counts=resident.registry.topology_counts();
+    if(gpu_retain_families)resident.registry.retain(upload.source.families);
     resident.topology=upload.source.topology;resident.revision=upload.source.revision;resident.upload=std::move(upload);resident.registry.acknowledge(resident.revision);resident.published=true;++resident.publications;
 }
 // Rebinding an actor to already published immutable tables does not replace
@@ -104,8 +110,34 @@ bool gpu_scene_patch_bindings(const std::vector<gpu_scene::ResidentActor>& chang
     for(auto& slot:r.slots)slot.pending_parts.reserve(slot.pending_parts.size()+patches.size());
     resident.family_indices=std::move(next_indices);r.material_ids=std::move(next_materials);r.materials_dirty={true,true};opaque_stock.materials_dirty={true,true};
     for(auto& binding:bindings)for(uint32_t n=0;n<4;n++){r.part_inputs[binding.part].textures[n]=binding.indices[n];r.gpu_part_inputs[binding.part].textures[n]=binding.indices[n];resident.upload.parts[binding.part].textures[n]=binding.indices[n];}
-    for(auto& patch:patches){resident.upload.source.families[patch.family]=patch.replacement;for(auto& slot:r.slots)slot.pending_parts.emplace_back(patch.first,patch.count);}
+    std::set<const gpu_scene::Family*> superseded;
+    for(auto& patch:patches){superseded.insert(resident.upload.source.families[patch.family].get());resident.upload.source.families[patch.family]=patch.replacement;for(auto& slot:r.slots)slot.pending_parts.emplace_back(patch.first,patch.count);}
+    resident.registry.prune_retained([&](const gpu_scene::Family& family){return !superseded.contains(&family);});
     return true;
+}
+// A batch range overflow re-cuts the existing per-view argument arena instead of republishing the topology.
+// Every part of a batch shares its batch range, so only the range table and each part's draw_first/draw_capacity
+// change. Owned inputs give each frame slot its own parts table: frames in flight keep the old cut with their old
+// table, and each slot takes the new table (pending_parts) when its next frame latches, after the idle wait that
+// also guards binding patches. Returns false, changing nothing, when even an exact cut does not fit the arena.
+bool gpu_scene_repartition_ranges(const std::vector<SevkOpaqueActor>& actors){
+    auto& r=opaque_reference;if(!gpu_owned_inputs||!gpu_resident_deltas||r.ranges.empty())return false;
+    GpuSceneCostScope cost(gpu_scene_costs,GpuSceneCosts::RangeRepartition);
+    std::vector<uint32_t> old_counts(r.family_inputs.size());for(auto& a:actors)if(a.flags&2)++old_counts.at(a.family);
+    // Room for further in-place growth first, then the modest reserve, then exactly what the actors need.
+    for(int level=2;level>=0;--level){
+        std::vector<uint64_t> capacity(r.batch_count);
+        for(auto& part:r.part_inputs){uint64_t n=old_counts[part.family];uint64_t slots=level==2&&n?n+std::max<uint64_t>(n/2,32):level==1?old_range_slots(uint32_t(n),true):n;capacity[part.reserved]+=2+2*slots;}
+        uint64_t total=0;bool fits=true;for(auto c:capacity){if(c>opaque_caps.max_draw_count){fits=false;break;}total+=c;}
+        if(!fits||total>r.draw_capacity)continue;
+        wait_scene_idle();
+        uint64_t first=0;for(uint32_t b=0;b<r.batch_count;b++){r.ranges[b].first=uint32_t(first);r.ranges[b].capacity=uint32_t(capacity[b]);first+=capacity[b];}
+        for(uint32_t p=0;p<r.part_inputs.size();p++){auto& range=r.ranges[r.part_inputs[p].reserved];r.part_inputs[p].draw_first=range.first;r.part_inputs[p].draw_capacity=range.capacity;
+            if(p<r.gpu_part_inputs.size()){r.gpu_part_inputs[p].draw_first=range.first;r.gpu_part_inputs[p].draw_capacity=range.capacity;}}
+        for(auto& slot:r.slots)slot.pending_parts.emplace_back(0,uint32_t(r.part_inputs.size()));
+        ++gpu_resident.repartitions;return true;
+    }
+    return false;
 }
 // In-place membership. Removed actors become invisible tombstone slots, added actors take free slots (a slot
 // that held the same family first, so reserved capacity is unchanged), and new instance sources append into the
@@ -133,7 +165,10 @@ bool gpu_scene_place_members(const std::vector<gpu_scene::ResidentActor>& change
     auto prospective=r.actors;for(auto& [h,i]:removed)prospective[i]=tombstone(r.actors[i]);
     for(size_t k=0;k<added.size();k++){auto& a=*added[k];auto input=a.input.input;input.family=resident.family_indices.at(a.family);
         input.source_first=a.source?(resident.source_offsets.contains(a.source)?resident.source_offsets.at(a.source):pending.at(a.source.get()))+a.input.source_first:0;input.source_count=a.input.source_count;prospective[slots[k]]=input;}
-    try{validate_opaque_reference_capacity(prospective);}catch(const std::runtime_error& e){gpu_scene_count(gpu_scene_costs,std::strstr(e.what(),"batch capacity")?GpuSceneCosts::PlaceRanges:GpuSceneCosts::PlaceCapacity);return false;}
+    try{validate_opaque_reference_capacity(prospective);}catch(const std::runtime_error& e){
+        bool ranges=std::strstr(e.what(),"batch capacity")!=nullptr;bool recut=false;
+        if(ranges&&gpu_range_repartition&&gpu_scene_repartition_ranges(prospective)){try{validate_opaque_reference_capacity(prospective);recut=true;}catch(const std::runtime_error&){}}
+        if(!recut){gpu_scene_count(gpu_scene_costs,ranges?GpuSceneCosts::PlaceRanges:GpuSceneCosts::PlaceCapacity);return false;}}
     --resident.placement_fallbacks;
     // Commit. New source rows lie beyond every published actor's range, so frames in flight never read them.
     if(!sources.empty()){for(auto& source:sources){uint32_t at=pending.at(source.get());std::memcpy(static_cast<uint8_t*>(r.sources.mapped)+uint64_t(at)*64,source->bytes.data(),source->bytes.size());

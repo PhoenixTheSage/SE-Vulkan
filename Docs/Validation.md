@@ -1297,3 +1297,33 @@ Stall time now matches DX11. About 2 s of it is still publications, which DX11 h
 - Repartition batch ranges inside the existing argument arena instead of republishing (InitRanges costs 0.7 ms).
 - Publish off the frame path, keeping the old topology until the new one is ready.
 - Profile the steady near-planet frame cost.
+
+## GPU-scene republish stalls at 1500 m/s, 2026-12-14
+
+**Cause.** The fallback counters attributed the remaining planet-1500 publications to range overflow (`PlaceRanges`, 8–13) and new families (`PlaceNewFamily`, 5–7). Each publication costs about 135 ms: Snapshot 41 ms, Initialize 55 ms, stock publication 6 ms, plus the idle wait.
+- **Range overflow.** Every part of a pipeline/page batch shares one batch range, sized at publication from the batch's OLD actor count plus `n/4+1`. Spare slots copy live actors round-robin, so they count toward their copied families' batches. An environment family that takes spares copied from grid families grows its own batch past its reserve.
+- **New families.** The registry snapshot published only families that had actors at that moment. Managed code keeps family handles for the session, so a streamed model whose actors had all left before a publication was dropped, and counted as new again when its actors returned.
+
+**Changes.**
+- `gpu_scene_repartition_ranges`: on a batch-capacity failure in `gpu_scene_place_members`, the existing per-view argument arena is re-cut from the prospective counts. It tries `n+max(n/2,32)`, then `n+n/4+1`, then the exact count, and gives up (full publication) only if even the exact cut exceeds the arena or the device's indirect-count limit. It waits for the scene to go idle, rewrites `ranges` and each part's `draw_first`/`draw_capacity`, and queues the whole parts table to every slot (`pending_parts`). Frames in flight keep the old cut with their own slot's table. It requires owned inputs (per-slot parts tables). Timed as `RangeRepartition`.
+- `Registry::retain`: families of every publication stay in later snapshots while registered. They are pruned when their meshes no longer pass the publication preflight, when a binding patch supersedes them, or when a publication would exceed the texture capacity with them.
+
+**Tests.** `GpuOpaqueStockRaster --resident-delta-only` gains:
+- A crowd of 50 actors in its own pipeline batch, with 200 old-family ballast actors at publication so the spares copy another batch. The crowd re-cuts the arena with no publication, keeps the OLD image, and under `SE_VULKAN_CPU_DETAIL=1` the `RangeRepartition` count rises.
+- A retained family whose actors all left before another family's publication. Its returning actor places with no publication.
+
+The lane passes with 173 checks (165 with retention off, 158 with repartition off). VoxelGpuTests, WorldPassGpuTests, EnvironmentGpuTests and GpuSceneLiveTests (183) pass.
+
+**Paired flight** (`Vulkan-9440048a…`, then `Dx11-e2c68750…`), planet-1500:
+
+| | Vulkan, foliage budget only | Vulkan now | DX11 |
+|---|---|---|---|
+| publications | 16 | 3 (2 new family, 1 source rows) | n/a |
+| range re-cuts | – | 8 (about 1 ms each) | n/a |
+| frames >50 ms | 54 | 37 | 77 |
+| frames >100 ms | 19 | 4 | 16 |
+| time in frames >50 ms | 5.3 s | 2.9 s | 6.5 s |
+| p99 / worst frame | 142 / 190 ms | 75 / 233 ms | 81 / 214 ms |
+| median frame | 12.1 ms | 11.7 ms | 2.8 ms |
+
+Stalls at 1500 m/s are now below DX11's. The steady frame cost near a planet is still about four times DX11's (planet-hold 5.5 ms against 1.1 ms).
