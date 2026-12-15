@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Collections.Concurrent;
 using VRage.Render.Scene;
 using VRageMath;
@@ -44,9 +45,21 @@ public sealed partial class VulkanScene
         // the owner drains this queue before its spatial/visibility snapshot.
         if(actor!=null)transformNotifications.Enqueue(actor);
     }
+    // SE_VULKAN_DEBUG_MOVERS=1 (diagnostic): every 2,000 frames, log which actors reached the transform path and how
+    // many of them kept the same world matrix as the last time they did.
+    static readonly bool DebugMovers=System.Environment.GetEnvironmentVariable("SE_VULKAN_DEBUG_MOVERS")=="1";
+    readonly Dictionary<uint,MatrixD> moverLast=new();readonly Dictionary<string,int[]> moverNames=new();long moverFrame=-1;int moverFrames;
+    void MoverCensus(MyActor actor){
+        if(moverFrame!=FrameCounter){moverFrame=FrameCounter;if(++moverFrames%2000==0){var text=new System.Text.StringBuilder("Mover census (2000 frames: name changed/unchanged):");
+            foreach(var e in moverNames.OrderByDescending(e=>e.Value[0]+e.Value[1]).Take(25))text.Append(' ').Append(e.Key).Append('=').Append(e.Value[0]).Append('/').Append(e.Value[1]);
+            VRage.Utils.MyLog.Default?.WriteLine(text.ToString());moverNames.Clear();}}
+        var world=actor.WorldMatrix;bool same=moverLast.TryGetValue(actor.ID,out var last)&&last.Equals(world);moverLast[actor.ID]=world;
+        string name=actor.DebugName??"?";if(name.Length>40)name=name.Substring(0,40);if(!moverNames.TryGetValue(name,out var c))moverNames[name]=c=new int[2];c[same?1:0]++;
+    }
     private void AcceptTransformNotification(IMyActor actor)
     {
         if(actor==null || actor.IsDestroyed || !dirtyTransforms.Add(actor))return;
+        if(DebugMovers&&actor is MyActor census)MoverCensus(census);
         InvalidateOcclusion("Transforms");
         if(actor is MyActor owned)
         {

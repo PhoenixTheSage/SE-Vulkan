@@ -254,6 +254,13 @@ public sealed partial class VulkanVoxels : IDisposable
         }
         return true;
     }
+    long maskTicks;
+    static readonly bool FrontToBack=System.Environment.GetEnvironmentVariable("SE_VULKAN_VOXEL_FRONT_TO_BACK")!="0";
+    static readonly System.Comparison<CellDraw> NearFirst=(a,b)=>a.Outside!=b.Outside?(a.Outside?1:-1):a.Distance.CompareTo(b.Distance);
+    // Set each frame before Draw: the frame being built has a shadowed spot.
+    internal bool SpotShadows;
+    public static bool CascadeCullEnabled=System.Environment.GetEnvironmentVariable("SE_VULKAN_VOXEL_CASCADE_CULL")!="0";
+    uint MaskTimed(BoundingBoxD bounds,Vector3D camera){if(!RendererCpuProfiler.Enabled)return CascadeMaskFor?.Invoke(bounds,camera)??0xFFu;long t=System.Diagnostics.Stopwatch.GetTimestamp();uint m=CascadeMaskFor?.Invoke(bounds,camera)??0xFFu;maskTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-t;return m;}
     void DrawResident(Vector3D camera,BoundingFrustumD frustum,HashSet<uint> visible)
     {
         frameMaterials.Clear();cellScratch.Clear();retiredParts.Clear();
@@ -266,22 +273,35 @@ public sealed partial class VulkanVoxels : IDisposable
             foreach(var cell in actor.Cells)
             {
                 if(!cell.Visible)continue;
-                MatrixD matrix=MatrixD.CreateScale(1<<cell.Lod)*MatrixD.CreateTranslation(cell.Offset)*actor.Matrix;
-                var bounds=new BoundingBoxD(cell.Bounds.Min,cell.Bounds.Max).TransformFast(matrix);
+                // The cell's world matrix and bounds change only with its actor's matrix or its mesh bounds; at a
+                // planet about 750 cells rebuilt both every frame.
+                MatrixD matrix;BoundingBoxD bounds;
+                if(cell.WorldStamp==actor.MatrixStamp&&cell.WorldOf==cell.Bounds){matrix=cell.WorldMatrix;bounds=cell.WorldBounds;}
+                else{matrix=MatrixD.CreateScale(1<<cell.Lod)*MatrixD.CreateTranslation(cell.Offset)*actor.Matrix;bounds=new BoundingBoxD(cell.Bounds.Min,cell.Bounds.Max).TransformFast(matrix);
+                    cell.WorldMatrix=matrix;cell.WorldBounds=bounds;cell.WorldOf=cell.Bounds;cell.WorldStamp=actor.MatrixStamp;}
                 double distance=bounds.DistanceSquared(ref camera);
                 bool outside=frustum!=null&&frustum.Contains(bounds)==ContainmentType.Disjoint;bool outsideProbe=distance>probe;
                 bool culled=outside && outsideProbe && ((actor.Flags&RenderFlags.CastShadows)==0 || distance>shadow);
+                // A shadow-only cell (outside the view and the probes) that no cascade updating this frame contains
+                // draws nowhere, unless a shadowed spot is active (spot maps take any casting draw): at a planet such
+                // cells were about 80% of the 8,000 voxel draws each frame, emitted, prepared, sorted and skipped.
+                // SE_VULKAN_VOXEL_CASCADE_CULL=0 keeps them.
+                uint cascades=casts&&!culled?MaskTimed(bounds,camera):0u;
+                if(!culled&&outside&&outsideProbe&&cascades==0&&!SpotShadows&&CascadeCullEnabled)culled=true;
                 if(!culled)foreach(var part in cell.Parts)frameMaterials.Add(part.Material);
                 if(cell.Parts.Count==0)continue;
                 if(distance>retire)foreach(var p in cell.Parts)if(p.Foliage!=null)retiredParts.Add(p);
                 if(culled)continue;
                 MatrixD relative=matrix;relative.Translation-=camera;
                 cellScratch.Add(new CellDraw{Actor=actor,Cell=cell,Matrix=relative,Distance=distance,Outside=outside,OutsideProbe=outsideProbe,Casts=casts,
-                    Origin=(Vector3)(bounds.Center-camera),Radius=(float)bounds.HalfExtents.Length(),Cascades=casts?(CascadeMaskFor?.Invoke(bounds,camera)??0xFFu):0u,PartCount=cell.Parts.Count});
+                    Origin=(Vector3)(bounds.Center-camera),Radius=(float)bounds.HalfExtents.Length(),Cascades=cascades,PartCount=cell.Parts.Count});
                 seen|=!outside;
             }
             if(seen)visible.Add(actor.Id);
         }
+        if(maskTicks!=0){RendererCpuProfiler.Add(RendererCpuProfiler.Phase.VoxelCascadeMasks,maskTicks);maskTicks=0;}
+        // Near to far: native keeps voxel submission order within a pipeline (SE_VULKAN_VOXEL_FRONT_TO_BACK).
+        if(FrontToBack)cellScratch.Sort(NearFirst);
         foreach(var p in retiredParts){Foliage.Retire(p.Foliage);p.Foliage=null;}
         using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.VoxelMaterials,false))Materials.Prepare(frameMaterials);
         using var emitProfile=RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.VoxelEmit,false);
@@ -509,7 +529,7 @@ public sealed partial class VulkanVoxels : IDisposable
     {
         internal readonly VulkanVoxels Scene;internal readonly IMyLodController Clipmap;
         internal readonly HashSet<Cell> Cells=new HashSet<Cell>();private readonly List<Action> pending=new List<Action>();
-        internal MatrixD Matrix;internal readonly RenderFlags Flags;internal float Dither;internal bool Dead;
+        internal MatrixD Matrix;internal long MatrixStamp=1;internal readonly RenderFlags Flags;internal float Dither;internal bool Dead;
         internal float? SpherizeRadius;internal Vector3D SpherizeCenter;
         public uint Id {get;}
         public Vector3I Size {get;set;}
@@ -519,7 +539,7 @@ public sealed partial class VulkanVoxels : IDisposable
         public event VisibilityChange CellChange;
         public event ActionRef<MatrixD> Move;
         public Actor(VulkanVoxels scene,uint id,Vector3I size,MatrixD matrix,RenderFlags flags,float dither,IMyLodController clipmap){Scene=scene;Id=id;Size=size;Matrix=matrix;Flags=flags;Dither=dither;Clipmap=clipmap??throw new ArgumentNullException(nameof(clipmap));}
-        public void SetMatrix(MatrixD matrix){if(Matrix.M11!=matrix.M11 || Matrix.M12!=matrix.M12 || Matrix.M13!=matrix.M13 || Matrix.M21!=matrix.M21 || Matrix.M22!=matrix.M22 || Matrix.M23!=matrix.M23 || Matrix.M31!=matrix.M31 || Matrix.M32!=matrix.M32 || Matrix.M33!=matrix.M33)foreach(var cell in Cells)foreach(var part in cell.Parts){Scene.Foliage.Retire(part.Foliage);part.Foliage=null;}Matrix=matrix;Move?.Invoke(ref Matrix);}
+        public void SetMatrix(MatrixD matrix){if(Matrix.M11!=matrix.M11 || Matrix.M12!=matrix.M12 || Matrix.M13!=matrix.M13 || Matrix.M21!=matrix.M21 || Matrix.M22!=matrix.M22 || Matrix.M23!=matrix.M23 || Matrix.M31!=matrix.M31 || Matrix.M32!=matrix.M32 || Matrix.M33!=matrix.M33)foreach(var cell in Cells)foreach(var part in cell.Parts){Scene.Foliage.Retire(part.Foliage);part.Foliage=null;}Matrix=matrix;MatrixStamp++;Move?.Invoke(ref Matrix);}
         internal void Change(Action action){Scene.RequireOwner();if(Dead)return;if(IsBatching)pending.Add(action);else action();}
         internal void Notify(Cell cell,bool visible){CellChange?.Invoke(cell.Offset,cell.Lod,visible);Scene.LodChanges++;}
         public IMyVoxelActorCell CreateCell(Vector3D offset,int lod,bool notify=false)
@@ -592,6 +612,8 @@ public sealed partial class VulkanVoxels : IDisposable
         private bool dead;
         // Resident cells: the native handle, whether native holds it, and what its committed parts were resolved against.
         internal ulong Handle;internal bool Committed,Dirty=true;internal int ResolvedVersion=-1;internal uint DefinedRevision;
+        // DrawResident's cached world matrix and bounds, valid for WorldStamp (the actor's matrix) and WorldOf (Bounds).
+        internal MatrixD WorldMatrix;internal BoundingBoxD WorldBounds;internal BoundingBox WorldOf;internal long WorldStamp;
         public Cell(Actor actor,Vector3D offset,int lod){Actor=actor;Offset=offset;Lod=lod;}
         public void SetVisible(bool visible,bool notify=true){Actor.Change(()=>{if(dead)return;bool changed=Visible!=visible;Visible=visible;if(notify&&changed)Actor.Notify(this,visible);});}
         public unsafe void UpdateMesh(ref MyVoxelRenderCellData data,ref IMyVoxelUpdateBatch updateBatch)

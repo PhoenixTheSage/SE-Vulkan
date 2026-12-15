@@ -144,7 +144,7 @@ uint32_t world_distance_fade_bits(){
 void world_destroy_pipeline(WorldPipeline& p){
     if(p.handle)vkDestroyPipeline(device,p.handle,nullptr);
     if(p.stock_cascade)vkDestroyPipeline(device,p.stock_cascade,nullptr);
-    if(p.stock_spot)vkDestroyPipeline(device,p.stock_spot,nullptr);p={};
+    if(p.stock_spot)vkDestroyPipeline(device,p.stock_spot,nullptr);if(p.early)vkDestroyPipeline(device,p.early,nullptr);p={};
 }
 WorldPipeline build_world_pipeline(uint32_t id,const void* vertex,uint64_t vb,const void* pixel,uint64_t pb,uint32_t& distance_fade_at){
     const uint32_t source_id=world_unfade(id);bool decal=world_blended_decal(id);
@@ -210,6 +210,19 @@ WorldPipeline build_world_pipeline(uint32_t id,const void* vertex,uint64_t vb,co
         spvReflectDestroyShaderModule(&vr);spvReflectDestroyShaderModule(&pr);vkDestroyShaderModule(device,ps,nullptr);vkDestroyShaderModule(device,vs,nullptr);return candidate;
     }catch(...){world_destroy_pipeline(candidate);if(vr._internal)spvReflectDestroyShaderModule(&vr);if(pr._internal)spvReflectDestroyShaderModule(&pr);if(ps)vkDestroyShaderModule(device,ps,nullptr);if(vs)vkDestroyShaderModule(device,vs,nullptr);throw;}
 }
+bool voxel_early_depth=env_flag("SE_VULKAN_VOXEL_EARLY_DEPTH",true);
+// Adds OpExecutionMode EarlyFragmentTests to a fragment module's entry point (false if it has none, writes depth, or
+// already has the mode).
+static bool spirv_with_early_tests(const void* code,uint64_t bytes,std::vector<uint32_t>& out){
+    if(!code||bytes<20||bytes%4)return false;const uint32_t* w=static_cast<const uint32_t*>(code);size_t n=size_t(bytes/4);if(w[0]!=0x07230203u)return false;
+    uint32_t entry=0;size_t insert=0;
+    for(size_t i=5;i<n;){uint32_t op=w[i]&0xFFFFu,count=w[i]>>16;if(!count||i+count>n)return false;
+        if(op==15&&count>=3&&w[i+1]==4u)entry=w[i+2];                       // OpEntryPoint Fragment
+        if(op==16&&count>=3){if(w[i+2]==9u)return false;insert=i+count;}   // OpExecutionMode; 9 = EarlyFragmentTests
+        if(op==71&&count>=4&&w[i+2]==11u&&w[i+3]==22u)return false;          // BuiltIn FragDepth
+        i+=count;}
+    if(!entry||!insert)return false;
+    out.assign(w,w+insert);out.push_back((3u<<16)|16u);out.push_back(entry);out.push_back(9u);out.insert(out.end(),w+insert,w+n);return true;}
 void init_world_pipeline(uint32_t id,const void* vertex,uint64_t vb,const void* pixel,uint64_t pb){
     const uint32_t source_id=world_unfade(id);bool decal=world_blended_decal(id);
     if(recording || id>=world.pipelines.size() || (!decal && (source_id>=116 || (source_id>=32 && (source_id%32)>=22) || (source_id>=86 && source_id<96) || (source_id>=96 && source_id%32>=20))))throw std::runtime_error("invalid world pipeline id/state");
@@ -218,6 +231,13 @@ void init_world_pipeline(uint32_t id,const void* vertex,uint64_t vb,const void* 
     wait(next_completion);init_world_layouts();bool probe=source_id>=64 && source_id<86;if(probe)require_probe_format();bool highlight=source_id>=96 && source_id<116;if(highlight && !highlights.layout){highlights.layout=world_layout(true,false,false,true);highlights.pipeline_layout=world_pipeline_layout(highlights.layout);}if(probe && !probes.material_layout){probes.material_layout=world_layout(true,false,true);probes.material_pipeline_layout=world_pipeline_layout(probes.material_layout);}
     uint32_t distance_fade_at=world.distance_fade_at;
     auto candidate=build_world_pipeline(id,vertex,vb,pixel,pb,distance_fade_at);
+    if(voxel_early_depth&&(id==20||id==21)){
+        // SE's voxel pixel shaders call Dither(), whose clip() only runs for a fading cell (custom_alpha = dither, 0).
+        // The discard keeps the whole draw on late depth, so every overlapping terrain fragment (1.66 per covered pixel
+        // on a planet) runs the 9,600-instruction triplanar shader. Undithered cells take this twin with early
+        // fragment tests: their clip() never executes, so the pixels are the same. SE_VULKAN_VOXEL_EARLY_DEPTH=0 off.
+        std::vector<uint32_t> patched;if(spirv_with_early_tests(pixel,pb,patched)){uint32_t fade=distance_fade_at;
+            auto twin=build_world_pipeline(id,vertex,vb,patched.data(),patched.size()*4,fade);candidate.early=twin.handle;twin.handle=VK_NULL_HANDLE;world_destroy_pipeline(twin);}}
     world_destroy_pipeline(world.pipelines[id]);world.pipelines[id]=candidate;
     world.distance_fade_at=distance_fade_at;invalidate_world_recipes(8,id);
     if(source_id>=32&&source_id<64)geometry_invalidate_shadows();
@@ -306,7 +326,7 @@ void cleanup_world() noexcept {
     csm_job.join();csm_copy_pending=false;for(uint32_t s=0;s<2;++s){if(csm_pools[s])vkDestroyCommandPool(device,csm_pools[s],nullptr);csm_pools[s]=VK_NULL_HANDLE;csm_commands[s]=VK_NULL_HANDLE;}
     for(uint32_t s=0;s<2;++s)for(uint32_t k=0;k<4;++k){if(world.main_pools[s][k])vkDestroyCommandPool(device,world.main_pools[s][k],nullptr);world.main_pools[s][k]=VK_NULL_HANDLE;world.main_commands[s][k].clear();}
     for(uint32_t s=0;s<2;++s)for(uint32_t k=0;k<8;++k){if(world.spot_pools[s][k])vkDestroyCommandPool(device,world.spot_pools[s][k],nullptr);world.spot_pools[s][k]=VK_NULL_HANDLE;world.spot_commands[s][k].clear();world.spot_used[s][k]=0;}
-    for(auto& p:world.pipelines){if(p.handle)vkDestroyPipeline(device,p.handle,nullptr);if(p.stock_cascade)vkDestroyPipeline(device,p.stock_cascade,nullptr);if(p.stock_spot)vkDestroyPipeline(device,p.stock_spot,nullptr);}
+    for(auto& p:world.pipelines){if(p.handle)vkDestroyPipeline(device,p.handle,nullptr);if(p.stock_cascade)vkDestroyPipeline(device,p.stock_cascade,nullptr);if(p.stock_spot)vkDestroyPipeline(device,p.stock_spot,nullptr);if(p.early)vkDestroyPipeline(device,p.early,nullptr);}
     for(auto p:world.other_hdr_lights)if(p)vkDestroyPipeline(device,p,nullptr);for(auto p:world.lights)if(p)vkDestroyPipeline(device,p,nullptr);if(world.compose)vkDestroyPipeline(device,world.compose,nullptr);if(world.resolve)vkDestroyPipeline(device,world.resolve,nullptr);if(world.fullscreen)vkDestroyShaderModule(device,world.fullscreen,nullptr);
     for(auto& b:world.indirect_buffers)destroy_buffer(b);
     for(auto& transient:world.atlas_transients){for(auto v:transient.views)vkDestroyImageView(device,v,nullptr);for(auto set:transient.sets)vkFreeDescriptorSets(device,descriptors,1,&set);}

@@ -156,6 +156,7 @@ public sealed partial class VulkanScene {
         if(!backend.SharedModelGeometryEnabled||ShadowSystem==null||!ShadowSystem.StockSchedulingEnabled||!ShadowSystem.StockFittingEnabled||!GroupOcclusionEnabled)throw new InvalidOperationException("GPU opaque scene requires stock shared geometry, shadow policies and root occlusion");
         foreach(uint id in gpuPreviousExclusions)if(!buildLights.Excluded.Contains(id)&&buildActors.TryGetValue(id,out var d))gpuDirty.Add(d);foreach(uint id in buildLights.Excluded)if(!gpuPreviousExclusions.Contains(id)&&buildActors.TryGetValue(id,out var d))gpuDirty.Add(d);gpuPreviousExclusions.Clear();gpuPreviousExclusions.UnionWith(buildLights.Excluded);
         bool registerNow=!GpuInPlaceMembership||GpuRegisterInterval<=1||++gpuRegisterFrames>=GpuRegisterInterval;if(registerNow){gpuRegisterFrames=0;if(gpuDeferred.Count!=0){gpuDirty.UnionWith(gpuDeferred);gpuDeferred.Clear();}}
+        ClientPlugin.Diagnostics.RendererCpuProfiler.Add(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.GpuDirtyActors,0,gpuDirty.Count);
         var updates=gpuUpdateList;var appearances=gpuAppearanceList;updates.Clear();appearances.Clear();foreach(var data in gpuDirty){if(BuildFrameOf(data).Destroyed||!buildActors.ContainsKey(data.Id))continue;if(!GpuActorSupported(data)){RemoveGpuActor(data);continue;}
             bool old=KnownStockOldPipeline(data)||data.StaticInstances!=null||data.InstanceBuffer!=uint.MaxValue;uint type=0,count=1;byte[] bytes=null;bool dither=false;if(old){var previous=data.RenderModel;data.RenderModel=data.Model;PrepareInstances(data,out type,out count,out bytes,out dither);data.RenderModel=previous;if(type==1||dither||count==0){RemoveGpuActor(data);continue;}}
             if(data.GpuOwned&&data.GpuOld!=old)RemoveGpuActor(data);
@@ -168,7 +169,7 @@ public sealed partial class VulkanScene {
                 if(backend.StableMainOrderEnabled)backend.SetResidentMainOwner(data.Id,(data.Flags&RenderFlags.SkipInMainView)==0?MainGroupKey(data,true):null);data.GpuFamily=family;data.GpuSource=source;data.GpuType=type;data.GpuPoseCount=count;data.GpuPoseFlags=input.Input.Flags;data.GpuPoseGroup=input.Group;data.GpuBindingDirty=false;data.GpuAppearanceDirty=false;data.GpuFallbackReason=null;
             }catch(InvalidOperationException error){data.GpuFallbackReason=error.Message;RemoveGpuActor(data);}
         }gpuDirty.Clear();if(updates.Count!=0){if(gpuUpdateArray.Length<updates.Count)gpuUpdateArray=new NativeGpuSceneActor[updates.Count*2];updates.CopyTo(gpuUpdateArray);backend.UpdateGpuActors(gpuUpdateArray,updates.Count,GpuAppearanceArray(),appearances.Count);}
-        if(GpuRootPosesActive)SendGpuRootPoses();
+        if(GpuRootPosesActive)using(ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.GpuRootPoses))SendGpuRootPoses();
     }
     // Every GPU-owned actor is tracked in gpuOwnedActors (registration and RemoveGpuActor), so this replaces a LINQ
     // count over every build actor each frame.

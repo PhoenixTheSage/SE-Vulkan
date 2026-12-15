@@ -469,6 +469,9 @@ if($ProductRenderingDefaults -or $env:SE_VULKAN_ADVANCED_AUDIT -eq '1'){
     foreach($match in $advancedNames){$changes[('SE_VULKAN_'+$match.Groups[1].Value)]=$null}
 }
 if ($BenchmarkAsyncSubmit) { $changes.SE_VULKAN_ASYNC_SUBMIT = '1' }
+# SE_VULKAN_RUN_OVERRIDES='FRAME_SPLIT=0;BUILD_STAGES=1': set these SE_VULKAN_* values last, over the lane's own
+# choices (product defaults included), for structural experiments without a new switch.
+if($env:SE_VULKAN_RUN_OVERRIDES){foreach($pair in $env:SE_VULKAN_RUN_OVERRIDES.Split(';',[StringSplitOptions]::RemoveEmptyEntries)){$kv=$pair.Split('=',2);if($kv.Count -ne 2){throw "Bad SE_VULKAN_RUN_OVERRIDES entry: $pair"};$changes[('SE_VULKAN_'+$kv[0].Trim())]=$kv[1].Trim()}}
 $session='SeVulkan'+[Guid]::NewGuid().ToString('N')
 if($Nsight){$changes.SE_VULKAN_PROFILE_MARKERS=if(!$NsightCpuSampling -and $NsightGpuWorkload -eq 'individual'){'1'}else{'0'}}
 foreach($key in $changes.Keys){$previous[$key]=[Environment]::GetEnvironmentVariable($key,'Process');[Environment]::SetEnvironmentVariable($key,$changes[$key],'Process')}

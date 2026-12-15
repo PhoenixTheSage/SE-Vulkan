@@ -23,8 +23,61 @@ void init_voxel_copy(){
     VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};info.bindingCount=2;info.pBindings=bindings;check(vkCreateDescriptorSetLayout(device,&info,nullptr,&world.copy_layout),"create voxel normalization layout");world.copy_pipeline_layout=world_pipeline_layout(world.copy_layout);
     auto pixel=world_file_shader("voxel_copy_ps");try{for(uint32_t i=0;i<2;++i){VkFormat format=i?VK_FORMAT_R8G8B8A8_SRGB:VK_FORMAT_R8G8B8A8_UNORM;world.copy_pipelines[i]=world_graphics(world.fullscreen,"__vertex_shader",pixel,"main",world.copy_pipeline_layout,{{0,24,VK_VERTEX_INPUT_RATE_VERTEX}},world.fullscreen_attributes,&format,1,false);}vkDestroyShaderModule(device,pixel,nullptr);}catch(...){vkDestroyShaderModule(device,pixel,nullptr);throw;}
 }
+// Compressed voxel arrays (SE_VULKAN_VOXEL_COMPRESSED_ARRAYS=0 normalizes every layer into RGBA8): when every source
+// is BC7 in the array's color space, square and of one size, the array keeps BC7 and takes each source's own mips by
+// copy, from the mip that matches the requested size; 4x4 one-block pattern textures (missing channels) repeat their
+// block over every mip, as DX11's MyFileArrayTexture does with CopySubresourceRegion and byte patterns. RGBA8 arrays
+// are four times the texture traffic for the voxel pixel shader, which samples color, normal and extension maps
+// triplanar for up to three materials (planet terrain was 0.70 ms of a 1.79 ms GPU frame against DX11's 1.01 ms).
+// Any other source mix keeps the normalizing path.
+bool voxel_compressed_arrays=env_flag("SE_VULKAN_VOXEL_COMPRESSED_ARRAYS",true);
+uint64_t voxel_compressed_builds{},voxel_normalized_builds{};std::array<uint64_t,4> voxel_normalized_reasons{};VkFormat voxel_last_foreign_format{};uint32_t voxel_last_sizes[2]{};
+bool build_compressed_voxel_array(uint64_t id,uint32_t size,bool srgb,const uint64_t* sources,uint32_t layers){
+    // The array takes the sources' shared block format (BC7 color/extension, BC3 normal-gloss in vanilla); pattern
+    // layers are BC7 blocks, so they join only a BC7 array.
+    const VkFormat pattern_format=srgb?VK_FORMAT_BC7_SRGB_BLOCK:VK_FORMAT_BC7_UNORM_BLOCK;VkFormat format{};
+    for(uint32_t i=0;i<layers;++i){const auto& t=textures.at(sources[i]);if(!t.has_block){format=t.source_format;break;}}
+    if(!format)format=pattern_format;
+    const bool block_format=format==VK_FORMAT_BC1_RGBA_UNORM_BLOCK||format==VK_FORMAT_BC1_RGBA_SRGB_BLOCK||(format>=VK_FORMAT_BC2_UNORM_BLOCK&&format<=VK_FORMAT_BC7_SRGB_BLOCK);
+    uint32_t base=0;
+    for(uint32_t i=0;i<layers;++i){const auto& t=textures.at(sources[i]);if(!block_format||t.source_format!=format||(t.has_block&&format!=pattern_format)){voxel_last_foreign_format=t.source_format;++voxel_normalized_reasons[0];return ++voxel_normalized_builds,false;}if(t.has_block)continue;
+        if(t.source_width!=t.source_height||(base&&t.source_width!=base)){voxel_last_sizes[0]=base;voxel_last_sizes[1]=t.source_width;++voxel_normalized_reasons[1];return ++voxel_normalized_builds,false;}base=t.source_width;}
+    uint32_t target=base?std::min(size,base):size,skip=0;if(base){while((base>>skip)>target)++skip;if((base>>skip)!=target){++voxel_normalized_reasons[2];return ++voxel_normalized_builds,false;}}
+    uint32_t mips=1;for(uint32_t n=target;n>1;n>>=1)++mips;
+    for(uint32_t i=0;i<layers;++i){const auto& t=textures.at(sources[i]);if(t.has_block)continue;if(t.source_mips<=skip){++voxel_normalized_reasons[3];return ++voxel_normalized_builds,false;}mips=std::min(mips,t.source_mips-skip);}
+    if(!mips)return ++voxel_normalized_builds,false;
+    // Pattern layers: one staging run of the repeated block, large enough for mip 0.
+    uint64_t pattern_bytes=0;for(uint32_t i=0;i<layers;++i)if(textures.at(sources[i]).has_block){pattern_bytes=uint64_t((target+3)/4)*((target+3)/4)*16;break;}
+    std::vector<uint64_t> pattern_at(layers,~0ull);std::vector<uint64_t> pattern_keys;Buffer staging{};
+    for(uint32_t i=0;i<layers;++i){const auto& t=textures.at(sources[i]);if(!t.has_block)continue;uint64_t key=0;std::memcpy(&key,t.block.data(),8);uint64_t key2=0;std::memcpy(&key2,t.block.data()+8,8);
+        uint32_t k=0;for(;k<pattern_keys.size()/2;++k)if(pattern_keys[k*2]==key&&pattern_keys[k*2+1]==key2)break;if(k==pattern_keys.size()/2){pattern_keys.push_back(key);pattern_keys.push_back(key2);}pattern_at[i]=k*pattern_bytes;}
+    Image image{};
+    try{
+        if(pattern_bytes){staging=make_buffer(pattern_bytes*(pattern_keys.size()/2),VK_BUFFER_USAGE_TRANSFER_SRC_BIT,true);auto* bytes=static_cast<uint8_t*>(staging.mapped);
+            for(uint32_t i=0;i<layers;++i){if(pattern_at[i]==~0ull)continue;const auto& block=textures.at(sources[i]).block;for(uint64_t at=0;at<pattern_bytes;at+=16)std::memcpy(bytes+pattern_at[i]+at,block.data(),16);}
+            check(vmaFlushAllocation(allocator,staging.memory,0,VK_WHOLE_SIZE),"flush voxel pattern staging");}
+        image=make_image(target,target,format,VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT,VK_IMAGE_ASPECT_COLOR_BIT,mips,layers,true);
+        immediate([&](VkCommandBuffer cmd){
+            barrier(cmd,image.handle,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_ASPECT_COLOR_BIT,VK_PIPELINE_STAGE_2_NONE,0,VK_PIPELINE_STAGE_2_TRANSFER_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,mips,layers);
+            std::vector<VkImage> moved;
+            for(uint32_t i=0;i<layers;++i){const auto& t=textures.at(sources[i]);if(t.has_block||std::find(moved.begin(),moved.end(),t.image.handle)!=moved.end())continue;moved.push_back(t.image.handle);
+                barrier(cmd,t.image.handle,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_ASPECT_COLOR_BIT,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,VK_PIPELINE_STAGE_2_TRANSFER_BIT,VK_ACCESS_2_TRANSFER_READ_BIT,t.source_mips);}
+            for(uint32_t i=0;i<layers;++i){const auto& t=textures.at(sources[i]);
+                for(uint32_t m=0;m<mips;++m){uint32_t extent=std::max(1u,target>>m);
+                    if(t.has_block){VkBufferImageCopy c{};c.bufferOffset=pattern_at[i];c.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,m,i,1};c.imageExtent={extent,extent,1};vkCmdCopyBufferToImage(cmd,staging.handle,image.handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&c);}
+                    else{VkImageCopy c{};c.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,m+skip,0,1};c.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,m,i,1};c.extent={extent,extent,1};vkCmdCopyImage(cmd,t.image.handle,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,image.handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&c);}}}
+            for(VkImage handle:moved){uint32_t source_mips=1;for(uint32_t i=0;i<layers;++i){const auto& t=textures.at(sources[i]);if(t.image.handle==handle){source_mips=t.source_mips;break;}}
+                barrier(cmd,handle,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_ASPECT_COLOR_BIT,VK_PIPELINE_STAGE_2_TRANSFER_BIT,0,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,source_mips);}
+            barrier(cmd,image.handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_ASPECT_COLOR_BIT,VK_PIPELINE_STAGE_2_TRANSFER_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,mips,layers);
+        });
+        if(staging.handle)destroy_buffer(staging);
+        auto it=world.arrays.find(id);if(it!=world.arrays.end()){Texture t{};t.image=it->second;retired.push_back({next_completion,t,{}});it->second=image;recycle_cached_array(id);}else world.arrays.emplace(id,image);
+        ++voxel_compressed_builds;return true;
+    }catch(...){flush_uploads();wait(next_completion);if(staging.handle)destroy_buffer(staging);destroy_image(image);throw;}
+}
 void build_voxel_array(uint64_t id,uint32_t size,bool srgb,const uint64_t* sources,uint32_t layers){
     if(recording||!id||!sources||!layers||layers>256||size<1||size>2048||!world.fullscreen)throw std::runtime_error("invalid normalized voxel array");for(uint32_t i=0;i<layers;++i)if(!textures.count(sources[i]))throw std::runtime_error("missing voxel normalization source");
+    if(voxel_compressed_arrays&&build_compressed_voxel_array(id,size,srgb,sources,layers))return;
     init_voxel_copy();uint32_t mips=1;for(uint32_t n=size;n>1;n>>=1)++mips;
     Image image{};AtlasTransient transient{};
     try{

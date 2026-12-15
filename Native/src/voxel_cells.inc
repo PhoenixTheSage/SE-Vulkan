@@ -60,34 +60,54 @@ void voxel_cells_queue_defined(const SevkVoxelCommit* commits,uint32_t commit_co
 void emit_voxels_into(WorldSubmission& out){
     voxels.stats.cells=uint32_t(voxels.cells.size());voxels.stats.parts=voxels.parts;
     if(!voxels.pending)return;voxels.pending=false;
-    auto& items=voxels.items;items.clear();
+    auto emit_start=std::chrono::steady_clock::now();
+    auto& items=voxels.items;items.clear();auto& blocks=voxels.blocks;blocks.clear();
     uint64_t object_start=out.draw_objects.size(),cursor=object_start;uint32_t stale=0;
+    // Serial pass: the checks, recipe validation (it writes the shared recipe) and the offsets, in order, from the
+    // compact briefs. The draw records and constants are written afterwards, on the pool for large frames: building
+    // about 8,800 records serially took 0.9 ms a frame at a planet, and the next native call waits for it.
+    // A cell's parts of one layout get identical constants (they come from the cell's record alone), so they share
+    // one block: at a planet about 12 parts a cell, so a tenth of the bytes written, copied and uploaded.
     for(const auto& r:voxels.records){
         auto found=voxels.cells.find(r.handle);if(found==voxels.cells.end()){++stale;continue;}
+        std::array<uint32_t,4> block_at;block_at.fill(UINT32_MAX);
         for(const auto& part:found->second){
             uint32_t index=uint32_t(part.recipe)-1,generation=uint32_t(part.recipe>>32);
             if(index>=world.recipes.size()||index>=world.recipe_brief.size()){++stale;continue;}
             const auto* brief=&world.recipe_brief[index];if(!brief->alive||brief->generation!=generation){++stale;continue;}
-            auto& recipe=world.recipes[index];if(!brief->valid){validate_world_recipe(recipe);brief=&world.recipe_brief[index];}
-            const auto& packet=recipe.packet;const auto& layout=voxels.layouts[part.layout];
-            if(brief->instanced||packet.object_bytes!=layout.size)throw std::runtime_error("voxel cell recipe contract mismatch");
-            if(out.draws.size()>=65536)throw std::runtime_error("voxel cell draws exceed the queued frame budget");
-            WorldDraw own{};own.packet=packet;own.packet.instance_count=1;own.packet.flags=r.flags;own.packet.reserved=r.cascades;std::memcpy(own.packet.origin,r.origin,12);own.packet.radius=r.radius;
-            own.recipe=&recipe;own.recipe_generation=generation;own.geometry=recipe.geometry;
-            own.object_at=uint32_t(cursor);own.object_n=packet.object_bytes;items.push_back({&r,part.layout,uint32_t(cursor)});cursor+=world_align(packet.object_bytes);
+            if(!brief->valid){validate_world_recipe(world.recipes[index]);brief=&world.recipe_brief[index];}
+            if(brief->instanced||brief->object_bytes!=voxels.layouts[part.layout].size)throw std::runtime_error("voxel cell recipe contract mismatch");
+            uint32_t at;if(part.layout<block_at.size()&&block_at[part.layout]!=UINT32_MAX)at=block_at[part.layout];
+            else{at=uint32_t(cursor);blocks.push_back({&r,part.layout,at});if(part.layout<block_at.size())block_at[part.layout]=at;cursor+=world_align(brief->object_bytes);}
+            items.push_back({&r,part.layout,at,index,generation});
             if(cursor>256ull*1024*1024)throw std::runtime_error("voxel cell frame exceeds bounded upload budget");
-            out.draws.push_back(own);
         }
     }
+    auto emit_listed=std::chrono::steady_clock::now();
+    size_t draw_start=out.draws.size();if(draw_start+items.size()>65536)throw std::runtime_error("voxel cell draws exceed the queued frame budget");
+    out.draws.resize(draw_start+items.size());WorldDraw* draws=out.draws.data()+draw_start;
     out.draw_objects.resize(size_t(cursor));uint8_t* objects=out.draw_objects.data();
-    auto write=[&](uint32_t k){const auto& item=items[k];const auto& r=*item.record;const auto& l=voxels.layouts[item.layout];uint8_t* o=objects+item.object_at;
+    auto fill=[&](uint32_t k){const auto& item=items[k];const auto& r=*item.record;const auto& l=voxels.layouts[item.layout];
+        auto& recipe=world.recipes[item.recipe];if(recipe.packet.object_bytes!=l.size)throw std::runtime_error("voxel cell recipe contract mismatch");
+        WorldDraw& own=draws[k];own=WorldDraw{};own.packet=recipe.packet;own.packet.instance_count=1;own.packet.flags=r.flags;own.packet.reserved=r.cascades;std::memcpy(own.packet.origin,r.origin,12);own.packet.radius=r.radius;
+        own.recipe=&recipe;own.recipe_generation=item.generation;own.undithered=r.dither<=0.f;own.geometry=recipe.geometry;own.object_at=item.object_at;own.object_n=recipe.packet.object_bytes;};
+    auto write=[&](uint32_t k){const auto& block=blocks[k];const auto& r=*block.record;const auto& l=voxels.layouts[block.layout];uint8_t* o=objects+block.object_at;
         std::memset(o,0,l.size);auto put=[&](uint32_t at,std::initializer_list<float> values){std::memcpy(o+at,values.begin(),values.size()*4);};
         put(l.lod,{r.lod});put(l.offset,{r.offset[0],r.offset[1],r.offset[2]});put(l.scale,{r.scale,r.scale,r.scale});
         put(l.radius,{r.spherize_radius});put(l.start,{r.spherize_start});put(l.center,{r.spherize_center[0],r.spherize_center[1],r.spherize_center[2]});
         std::memcpy(o+l.row0,r.rows,16);std::memcpy(o+l.row1,r.rows+4,16);std::memcpy(o+l.row2,r.rows+8,16);
         put(l.color,{1,1,1});put(l.emissive,{1});put(l.alpha,{r.dither,0});};
-    uint32_t n=uint32_t(items.size());
-    if(n>=512)sevk_jobs::parallel_for(sevk_jobs::Upload,sevk_jobs::Priority::High,4,n,write);else for(uint32_t k=0;k<n;++k)write(k);
+    auto emit_sized=std::chrono::steady_clock::now();
+    uint32_t n=uint32_t(items.size()),b=uint32_t(blocks.size());
+    // Chunks of about 512 draws (and their share of the blocks): one shared index per item contended across the lanes.
+    if(n>=1024){uint32_t chunks=std::min(32u,(n+511)/512);sevk_jobs::parallel_for(sevk_jobs::Upload,sevk_jobs::Priority::High,4,chunks,[&](uint32_t c){
+        for(uint32_t k=uint32_t(uint64_t(n)*c/chunks),end=uint32_t(uint64_t(n)*(c+1)/chunks);k<end;++k)fill(k);
+        for(uint32_t k=uint32_t(uint64_t(b)*c/chunks),end=uint32_t(uint64_t(b)*(c+1)/chunks);k<end;++k)write(k);});}
+    else{for(uint32_t k=0;k<n;++k)fill(k);for(uint32_t k=0;k<b;++k)write(k);}
+    {auto us=[](auto a,auto b){return std::chrono::duration<double,std::micro>(b-a).count();};auto end=std::chrono::steady_clock::now();
+        uint32_t main=0,probe_only=0,shadow_only=0;for(const auto& item:items){uint32_t f=item.record->flags;if(!(f&4096u))++main;else if(!(f&16384u))++probe_only;else ++shadow_only;}
+        voxel_emit_main=main;voxel_emit_probe_only=probe_only;voxel_emit_shadow_only=shadow_only;
+        voxel_emit_list_us=us(emit_start,emit_listed);voxel_emit_size_us=us(emit_listed,emit_sized);voxel_emit_fill_us=us(emit_sized,end);}
     out.validation_stats.draws+=n;out.queue_work.draws+=n;out.recipe_stats.draws+=n;out.recipe_stats.geometry_reused+=n;cells_emit_uncounted+=n;
     voxels.stats.records=uint32_t(voxels.records.size());voxels.stats.draws=n;voxels.stats.stale=stale;voxels.stats.object_bytes=cursor-object_start;
     ++voxels.stats.frames;voxels.stats.draws_total+=n;voxels.stats.stale_total+=stale;

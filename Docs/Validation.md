@@ -1,5 +1,40 @@
 # Local validation evidence
 
+## Planet-hold steady frame against DX11 — 2026-12-14
+
+Spectator flight, Pertam-Orbit world, product defaults, uncapped, 1920x1080, 20 s planet holds (median frame):
+
+| change | median frame | GPU frame |
+|---|---|---|
+| baseline (9e00beb) | 3.66-3.76 ms | 1.82 ms |
+| parallel voxel emission and material lookup | 3.36 ms | |
+| shared constant block per cell and layout | 2.96 ms | |
+| shadow-only cells with no updating cascade culled | 2.27 ms | 1.79 ms |
+| voxel arrays BC7/BC3 copied from sources | 2.24 ms | 1.77 ms |
+| early fragment tests for undithered voxel draws | 2.13 ms | 1.46 ms |
+| DX11, same view (screenshots match) | 1.31 ms | 1.01 ms |
+
+How each change was checked:
+
+- **Picture:** resident on/off screenshots in one process (`SE_VULKAN_FLIGHT_RESIDENT_AB=1`) differ in 0.012% of pixels by more than 8 levels, against 0.288% for the off/off control. Early depth on/off (paired runs) differs by at most 3 levels across the planet frame. Compressed and normalized arrays differ by at most 2 levels in the planet terrain band.
+- **Where the GPU time went:** with voxel draws scissored to one pixel (`SE_VULKAN_DEBUG_VOXEL_SCISSOR=1`), the voxel interval fell from 0.70 to under 0.05 ms, so it was pixel cost. Pipeline statistics showed 1.38 M fragment invocations for about 0.83 M covered pixels, falling to 0.92 M with early depth. Robust buffer access off and draw order alone changed nothing.
+- **Tests:** VoxelGpuTests, WorldPassGpuTests and EnvironmentGpuTests exit 0 under synchronization validation, with no object leaks once the early twins were destroyed at shutdown. GpuSceneLiveTests: 183 PASS.
+
+Full flight afterwards, same build, back to back (median frame / fps / time in frames over 50 ms):
+
+| leg | Vulkan | DX11 |
+|---|---|---|
+| rock-hold | 2.78 ms / 333 / 0 | 3.02 ms / 322 / 0 |
+| rock-150 | 2.17 ms / 407 / 74 ms (one hitch) | 2.08 ms / 473 / 0 |
+| rock-600 | 2.17 ms / 396 / 0 | 2.22 ms / 425 / 0 |
+| planet-hold | 2.09 ms / 440 / 0 | 1.31 ms / 715 / 0 |
+| planet-500 | 2.60 ms / 327 / 121 ms | 4.55 ms / 183 / 125 ms |
+| planet-1500 | 3.94 ms / 183 / 627 ms | 3.04 ms / 176 / 6,271 ms |
+
+Deferring `sevk_end_uploads` behind the recording was tried and reverted. In paired runs the planet build thread stayed at 2.25 ms, because the wait moved to its next call.
+
+The remaining planet gap is CPU-side. The recorder takes 1.76 ms, and a 0.53 ms launch gap waits on stage B.
+
 ## Anomaly owned-product demand — 2026-11-05
 
 Implemented shared owner-attributed `BufferCatalog.SetConsumerDemand` /

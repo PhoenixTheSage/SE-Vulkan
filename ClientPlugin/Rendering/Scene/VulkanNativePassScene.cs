@@ -82,10 +82,19 @@ public sealed partial class VulkanScene
     private long nativePassCommits,nativePassRegistrations,nativePassFallbacks;
     public object GetNativePassSceneStats()=>new{Enabled=NativePassSceneEnabled,Active=nativePassActive,Actors=actors.Values.Count(x=>x.PassOwned),Families=nativePassFamilies.Count,Commits=nativePassCommits,Registrations=nativePassRegistrations,Fallbacks=nativePassFallbacks};
 
-    private void DirtyNativePass(ActorData actor,bool bindings=false,bool appearance=true){
+    private void DirtyNativePass(ActorData actor,bool bindings=false,bool appearance=true,[System.Runtime.CompilerServices.CallerMemberName]string caller="",[System.Runtime.CompilerServices.CallerLineNumber]int line=0){
+        if(DebugDirtyCallers)DirtyCallerCensus(caller,line);
         if(!building){applyPassDirty.Add(actor);if(bindings||appearance)applyCellDirty.Add(actor);else applyCellPoseDirty.Add(actor);applyGpuDirty.Add(actor);
             actor.ApplyDirtyBits|=(byte)((bindings?DirtyGpuBinding|DirtyPassBinding:0)|(appearance||bindings?DirtyGpuAppearance:0)|(appearance?DirtyPassAppearance:0));return;}
         nativePassDirty.Add(actor);if(bindings||appearance)cellDirty.Add(actor);else cellPoseDirty.Add(actor);gpuDirty.Add(actor);actor.GpuBindingDirty|=bindings;actor.GpuAppearanceDirty|=appearance||bindings;actor.PassBindingDirty|=bindings;actor.PassAppearanceDirty|=appearance;}
+    // SE_VULKAN_DEBUG_MOVERS=1 (diagnostic): every 2,000 frames, log which callers marked actors for native-pass
+    // and GPU-actor commits.
+    static readonly bool DebugDirtyCallers=System.Environment.GetEnvironmentVariable("SE_VULKAN_DEBUG_MOVERS")=="1";
+    readonly Dictionary<string,int> dirtyCallers=new();long dirtyCallerFrame=-1;int dirtyCallerFrames;
+    void DirtyCallerCensus(string caller,int line){
+        lock(dirtyCallers){if(dirtyCallerFrame!=FrameCounter){dirtyCallerFrame=FrameCounter;if(++dirtyCallerFrames%2000==0){var text=new System.Text.StringBuilder("Dirty caller census (2000 frames):");
+            foreach(var e in dirtyCallers)text.Append(' ').Append(e.Key).Append('=').Append(e.Value);VRage.Utils.MyLog.Default?.WriteLine(text.ToString());dirtyCallers.Clear();}}
+        string key=caller+":"+line;dirtyCallers.TryGetValue(key,out int n);dirtyCallers[key]=n+1;}}
     private uint PassMaterialId(string name){name??=string.Empty;if(!nativePassMaterials.TryGetValue(name,out uint id)){id=checked((uint)nativePassMaterials.Count+1);nativePassMaterials.Add(name,id);}return id;}
     // A plain loop: the capturing All() lambda allocated on every dirty actor commit.
     private static bool PassModelSupported(VulkanModel model,bool mixed=false){
@@ -169,7 +178,7 @@ public sealed partial class VulkanScene
     private void CommitNativePassActors()
     {
         using var profile=RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.NativePassCommits);
-        CommitGpuActors();bool enabled=NativePassSceneEnabled&&backend.NativePassReady&&(!gpuActive||GpuHybridPassEnabled);
+        using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.GpuActorCommits))CommitGpuActors();using var passProfile=RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.PassActorCommits);bool enabled=NativePassSceneEnabled&&backend.NativePassReady&&(!gpuActive||GpuHybridPassEnabled);
         bool prerequisites=NewActorViewsEnabled&&GroupOcclusionEnabled&&backend.SharedModelGeometryEnabled&&ShadowSystem!=null&&ShadowSystem.StockSchedulingEnabled&&ShadowSystem.StockFittingEnabled;
         // Default ownership yields to the managed path whenever a prerequisite
         // policy is off; only an explicitly requested native scene is strict.
@@ -180,6 +189,7 @@ public sealed partial class VulkanScene
         foreach(uint id in previousNativeExclusions)if(!buildLights.Excluded.Contains(id)&&buildActors.TryGetValue(id,out var old))DirtyNativePass(old,appearance:false);
         foreach(uint id in buildLights.Excluded)if(!previousNativeExclusions.Contains(id)&&buildActors.TryGetValue(id,out var current))DirtyNativePass(current,appearance:false);
         previousNativeExclusions.Clear();previousNativeExclusions.UnionWith(buildLights.Excluded);
+        RendererCpuProfiler.Add(RendererCpuProfiler.Phase.PassDirtyActors,0,nativePassDirty.Count);
         var updates=passUpdates;var appearance=passAppearance;updates.Clear();appearance.Clear();
         foreach(var data in nativePassDirty){
             if(BuildFrameOf(data).Destroyed||!buildActors.ContainsKey(data.Id))continue;

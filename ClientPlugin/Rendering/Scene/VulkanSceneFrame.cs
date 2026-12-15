@@ -100,6 +100,8 @@ public sealed partial class VulkanScene
         FoldApplyState();
     }
     public void EndBuild()=>building=false;
+    // Whether the frame being built has a shadowed spot (its maps take any casting draw, inside the view or not).
+    public bool SpotShadowsActive {get;private set;}
     // Frame split, milestone 6: with the build thread, runtime models replaced during Apply release their meshes at
     // the hand-off (FlushModelReleases), after the Build that may still draw them has joined.
     public bool FrameSplit{get=>models.DeferReleases;set=>models.DeferReleases=value;}
@@ -109,6 +111,7 @@ public sealed partial class VulkanScene
     void CommitLights(NativeBackend target)
     {
         target.SetLights(buildLights.Lights);
+        SpotShadowsActive=false;foreach(var spot in buildLights.SpotPackets)if((spot.Flags&1)!=0){SpotShadowsActive=true;break;}
         if(target.WorldReady){int resolution=RenderSettings.User.ShadowMemoryQuality.ShadowSpotResolution();target.SetSpots((uint)Math.Max(256,resolution),buildLights.SpotPackets);}
     }
 }

@@ -123,8 +123,12 @@ public sealed partial class Plugin
             Publications=topology!=null&&legTopology!=null?(long)(topology[5]-legTopology[5]):-1,TopologyCounts=topology,
             PublicationCostsMs=costs!=null&&legCosts!=null?costNames.Take(Math.Min(costs.Length,legCosts.Length)/2).Select((n,i)=>(n,calls:costs[i*2]-legCosts[i*2],ms:(costs[i*2+1]-legCosts[i*2+1])/1e6)).Where(x=>x.calls!=0).ToDictionary(x=>x.n,x=>new{Calls=x.calls,Ms=Math.Round(x.ms,1)}):null,
             VoxelCells=VoxelCellsLeg(),
-            VoxelCalls=totals.Rows.Where(r=>r.Phase.StartsWith("Voxel")&&r.Calls>0).ToDictionary(r=>r.Phase,r=>Math.Round(r.Calls,1)),
+            VoxelCalls=totals.Rows.Where(r=>(r.Phase.StartsWith("Voxel")||r.Phase.EndsWith("DirtyActors"))&&r.Calls>0).ToDictionary(r=>r.Phase,r=>Math.Round(r.Calls,1)),
             MeanWallMs=totals.Rows.Where(r=>r.WallMs>=.05).OrderByDescending(r=>r.WallMs).ToDictionary(r=>r.Phase,r=>Math.Round(r.WallMs,3)),
+            // Thread cycles (millions) and managed allocation (KB) per frame for the same phases: a phase far
+            // above its cycles at the box's clock is mostly waiting.
+            MeanMCycles=totals.Rows.Where(r=>r.WallMs>=.05&&r.CyclesAvailable).OrderByDescending(r=>r.WallMs).ToDictionary(r=>r.Phase,r=>Math.Round(r.CpuCycles/1e6,3)),
+            MeanAllocatedKb=totals.Rows.Where(r=>r.AllocatedBytes>=1024).OrderByDescending(r=>r.AllocatedBytes).ToDictionary(r=>r.Phase,r=>Math.Round(r.AllocatedBytes/1024,1)),
             Slowest=tails.Slowest.Select(f=>new{f.Frame.Sequence,f.Frame.FrameWallMs,f.Frame.Gen0Collections,f.Frame.Gen1Collections,f.Frame.Gen2Collections,
                 Phases=f.PhaseWallMs.Select((w,i)=>(w,i)).Where(x=>x.w>=1).OrderByDescending(x=>x.w).ToDictionary(x=>names[x.i],x=>Math.Round(x.w,2))}).ToArray()});
         flightWindowLeg=null;
@@ -162,6 +166,35 @@ public sealed partial class Plugin
         int phase=Math.Min(2,(int)(t/3));SetResident(phase==1);
         if(t-phase*3>=2.5&&residentAbShot<phase){residentAbShot=phase;string[] names={"off","on","off-return"};var dir=Path.Combine(reports,"ResidentAB");Directory.CreateDirectory(dir);
             MyRenderProxy.TakeScreenshot(Vector2.One,Path.Combine(dir,names[phase]+".png"),debug:false,ignoreSprites:false,showNotification:false);}
+    }
+    // DX11 runs: SE's own always-on "GPUFrame" timestamp block (MyRender11 FullDraw) per frame, averaged per leg in
+    // Reports/dx11-gpu.json, so a leg's DX11 GPU frame can be set beside Vulkan's GPU pass timing.
+    static readonly Dictionary<string,double[]> dx11Gpu=new();
+    bool dx11GpuHooked;string dx11GpuLeg;int dx11GpuTicks;
+    void Dx11GpuFrames(FlightLeg leg)
+    {
+        if(expected=="Vulkan")return;
+        if(!dx11GpuHooked){dx11GpuHooked=true;
+            try{var type=AppDomain.CurrentDomain.GetAssemblies().Select(a=>a.GetType("VRage.Render11.Profiler.MyGpuProfiler",false)).FirstOrDefault(x=>x!=null);
+                var ev=type?.GetEvent("OnBlockEnd",BindingFlags.Public|BindingFlags.NonPublic|BindingFlags.Static);
+                ev?.GetAddMethod(true)?.Invoke(null,new object[]{new Action<VRage.Library.Utils.MyTimeSpan,float,string,string>(Dx11GpuBlock)});}
+            catch(Exception error){File.WriteAllText(Path.Combine(reports,"dx11-gpu-error.txt"),error.ToString());}}
+        if(dx11GpuLeg!=leg.Name||++dx11GpuTicks%500==0){dx11GpuLeg=leg.Name;lock(dx11Gpu)File.WriteAllText(Path.Combine(reports,"dx11-gpu.json"),JsonSerializer.Serialize(dx11Gpu.ToDictionary(e=>e.Key,e=>new{Frames=e.Value[0],MeanMs=Math.Round(e.Value[1]/Math.Max(1,e.Value[0]),4)}),sweepJson));}
+    }
+    static void Dx11GpuBlock(VRage.Library.Utils.MyTimeSpan time,float value,string member,string file)
+    {
+        if(member!="FullDraw")return;string leg=flightPhase;
+        lock(dx11Gpu){if(!dx11Gpu.TryGetValue(leg,out var c))dx11Gpu[leg]=c=new double[2];c[0]++;c[1]+=time.Milliseconds;}
+    }
+    // SE_VULKAN_FLIGHT_SHOTS=1: one full-frame screenshot 2 s into every hold leg, on either backend, so the two
+    // backends' views of a leg can be compared (Reports/LegShots/<leg>.png).
+    static readonly bool legShots=Environment.GetEnvironmentVariable("SE_VULKAN_FLIGHT_SHOTS")=="1";
+    readonly HashSet<string> legShotsTaken=new HashSet<string>();
+    void LegShot(FlightLeg leg,double t)
+    {
+        if(!legShots||!leg.Name.EndsWith("-hold")||t<2||!legShotsTaken.Add(leg.Name))return;
+        var dir=Path.Combine(reports,"LegShots");Directory.CreateDirectory(dir);
+        MyRenderProxy.TakeScreenshot(Vector2.One,Path.Combine(dir,leg.Name+".png"),debug:false,ignoreSprites:false,showNotification:false);
     }
     // With SE_VULKAN_CPU_DETAIL=1, a slow present interval records the latest completed renderer
     // frame's largest wall phases (pipelined: may be the frame before the one being presented).
@@ -280,6 +313,15 @@ public sealed partial class Plugin
             flightEvidence.Add(new{Target="planet",planet.StorageName,Center=center,planet.AverageRadius,Altitude=altitude});
         }
         if(legs.Count==0)throw new Exception("No voxel maps in the flight world.");
+        // SE_VULKAN_FLIGHT_LEGS=planet-hold,...: fly only these legs (each keeps its target's settle leg).
+        // SE_VULKAN_FLIGHT_HOLD_SECONDS=<s>: longer holds, for steady-state measurement.
+        var only=Environment.GetEnvironmentVariable("SE_VULKAN_FLIGHT_LEGS");
+        if(!string.IsNullOrWhiteSpace(only)){var keep=new HashSet<string>(only.Split(',').Select(n=>n.Trim()));
+            var targets=new HashSet<string>(keep.Select(n=>n.Split('-')[0]));
+            legs=legs.Where(l=>keep.Contains(l.Name)||l.Name.EndsWith("-settle")&&targets.Contains(l.Name.Split('-')[0])).ToList();
+            if(legs.Count==0)throw new Exception("SE_VULKAN_FLIGHT_LEGS matched no legs: "+only);}
+        if(double.TryParse(Environment.GetEnvironmentVariable("SE_VULKAN_FLIGHT_HOLD_SECONDS"),NumberStyles.Float,CultureInfo.InvariantCulture,out double holdSeconds)&&holdSeconds>0)
+            foreach(var l in legs)if(l.Name.EndsWith("-hold"))l.Duration=holdSeconds;
         return legs;
     }
 
@@ -307,11 +349,17 @@ public sealed partial class Plugin
         if(flightWindowLeg!=(leg.Record?leg.Name:null)){CloseFlightWindow();if(leg.Record){flightWindow.Reset();flightWindowLeg=leg.Name;lock(gpuChurn)gpuChurn.Clear();
             try{voxelCellsAt=VoxelCellsSnapshot();}catch(Exception e)when(e is MissingMemberException||e is TypeLoadException){voxelCellsAt=null;}
             var backend=(flightRenderer==null?null:BackendField?.GetValue(flightRenderer)) as ClientPlugin.Rendering.Interop.NativeBackend;try{legTopology=backend?.GetGpuTopologyCounts();legCosts=backend?.GetGpuCpuCosts();}catch{legTopology=legCosts=null;}}}
-        flightPhase=leg.Name;flightRecording=leg.Record;ResidentAb(leg,t);
+        flightPhase=leg.Name;flightRecording=leg.Record;ResidentAb(leg,t);LegShot(leg,t);Dx11GpuFrames(leg);FlightTimingReports(leg);
         var (position,forward,up)=leg.At(t);
         MySpectator.Static.Position=position;MySpectator.Static.SetTarget(position+forward,up);
     }
 
+    // Native timing reports (SE_VULKAN_GPU_PASS_TIMING / SE_VULKAN_RECORD_TIMING) cover the legs named in
+    // SE_VULKAN_FLIGHT_TIMING_LEGS (default planet-hold) only; they are written at shutdown.
+    static readonly HashSet<string> timingLegs=new((Environment.GetEnvironmentVariable("SE_VULKAN_FLIGHT_TIMING_LEGS")??"planet-hold").Split(',').Select(n=>n.Trim()));
+    static bool flightTimingActive=true;
+    static void FlightTimingReports(FlightLeg leg){bool active=timingLegs.Contains(leg.Name);
+        if(!timingReports||flightRenderer is not MyVulkanRender||active==flightTimingActive)return;flightTimingActive=active;ApplyTimingReports(flightRenderer,active);}
     void FinishFlight()
     {
         flightRecording=false;

@@ -351,12 +351,12 @@ void prepare_world_indirect(){
 struct GeometryRecordCounts{uint32_t commands{},groups{},packets{};};
 GeometryRecordCounts record_world_selection(VkCommandBuffer cmd,WorldSlot& slot,std::span<const uint32_t> selection,int cascade,const WorldIndirectPlan* plan=nullptr,uint32_t base=0,bool decals=false,int main_phase=-1,uint32_t run_begin=0,uint32_t run_end=UINT32_MAX){
     critical_profile::Scope critical_geometry(cascade<0?critical_profile::MainRecord:critical_profile::CascadeOwner);
-    GeometryRecordCounts counts{};bool voxel_marker=false;
+    GeometryRecordCounts counts{};bool voxel_marker=false;static const bool debug_voxel_scissor=env_flag("SE_VULKAN_DEBUG_VOXEL_SCISSOR",false);bool debug_scissor_small=false;
     const auto& object_offsets=world.current().object_offsets;const auto& instance_offsets=world.current().instance_offsets;const auto& materials=world.current().materials;
     struct BindCache{VkPipeline pipe{};VkDescriptorSet set{};uint32_t offset0=~0u,offset1=~0u,streams{},instance{};VkBuffer vertex{},index{};VkDeviceSize vertex_at{},index_at{};WorldRasterCache raster{};} cache{};
     auto emit=[&](uint32_t i,int cascade,uint32_t indirect_count=0,uint32_t command_start=0){const auto& draw=world.current().draws[i];const auto& p=world.pipelines[cascade<0?draw.packet.pipeline:world_base_pipeline(draw.packet.pipeline)+32];if(cascade<0 && world_voxel(draw.packet.pipeline) && !voxel_marker){frame_mark("gbuffer voxels");voxel_marker=true;}auto& mesh=*draw.geometry;uint32_t offsets[]{cascade<0?0:static_cast<uint32_t>(world_align(64)*(cascade+1)),object_offsets[i]};
         if(cascade<0 && (main_phase>=0?world_main_phase(draw.packet.pipeline,draw.packet.flags)!=uint32_t(main_phase):world_mesh_decal(draw.packet.pipeline)!=decals))return;
-        VkPipeline handle=cascade>=0 && cascade<8 && shadow_pass_constants_provided?p.stock_cascade:p.handle;if(!handle)throw std::runtime_error("stock shadow rasterizer unavailable");
+        VkPipeline handle=cascade>=0 && cascade<8 && shadow_pass_constants_provided?p.stock_cascade:p.handle;if(cascade<0&&p.early&&draw.undithered)handle=p.early;if(!handle)throw std::runtime_error("stock shadow rasterizer unavailable");
         if(cache.pipe!=handle){vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,handle);cache.pipe=handle;if(world_voxel(draw.packet.pipeline))cache.raster.valid=false;}
         if(!world_voxel(draw.packet.pipeline))world_model_raster(cmd,draw.packet.pipeline,draw.packet.flags,cascade>=0,cascade>=0 && cascade<8 && shadow_pass_constants_provided?VK_CULL_MODE_BACK_BIT:VK_CULL_MODE_NONE,cascade>=0 && cascade<8 && shadow_pass_constants_provided,&cache.raster);
         if(cache.set!=materials[i]||cache.offset0!=offsets[0]||cache.offset1!=offsets[1]){vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,world.material_pipeline_layout,0,1,&materials[i],2,offsets);cache.set=materials[i];cache.offset0=offsets[0];cache.offset1=offsets[1];}
@@ -364,6 +364,9 @@ GeometryRecordCounts record_world_selection(VkCommandBuffer cmd,WorldSlot& slot,
         uint32_t streams=p.type>=2?2u:1u,instance=streams>1&&!indirect_count?instance_offsets[i]:0u;
         VkDeviceSize vertex_at=indirect_count?0:mesh.vertex_offset,index_at=indirect_count?0:mesh.index_offset;
         if(cache.vertex!=mesh.vertices.handle||cache.index!=mesh.indices.handle||cache.streams!=streams||cache.instance!=instance||cache.vertex_at!=vertex_at||cache.index_at!=index_at){VkBuffer buffers[]{mesh.vertices.handle,slot.instances.handle};VkDeviceSize positions[]{vertex_at,instance};vkCmdBindVertexBuffers(cmd,0,streams,buffers,positions);vkCmdBindIndexBuffer(cmd,mesh.indices.handle,index_at,VK_INDEX_TYPE_UINT32);cache.vertex=mesh.vertices.handle;cache.index=mesh.indices.handle;cache.streams=streams;cache.instance=instance;cache.vertex_at=vertex_at;cache.index_at=index_at;}
+        // SE_VULKAN_DEBUG_VOXEL_SCISSOR=1 (diagnostic): main voxel draws keep their vertex and per-draw work but shade
+        // one pixel, so GPU pass timing separates their pixel cost from the rest.
+        if(debug_voxel_scissor&&cascade<0){bool voxel=world_voxel(draw.packet.pipeline);if(voxel!=debug_scissor_small){VkRect2D r{{0,0},voxel?VkExtent2D{1,1}:VkExtent2D{16384,16384}};vkCmdSetScissor(cmd,0,1,&r);debug_scissor_small=voxel;}}
         if(indirect_count){vkCmdDrawIndexedIndirect(cmd,world.indirect_buffers[slot_index].handle,uint64_t(command_start)*sizeof(WorldIndirectPlan::Command),indirect_count,sizeof(WorldIndirectPlan::Command));counts.packets+=indirect_count;++counts.groups;}
         else vkCmdDrawIndexed(cmd,mesh.index_count,draw.packet.instance_count,0,0,0);
         geometry_note_execution(cascade<0?draw.packet.pipeline:world_base_pipeline(draw.packet.pipeline)+32);
@@ -371,6 +374,7 @@ GeometryRecordCounts record_world_selection(VkCommandBuffer cmd,WorldSlot& slot,
 
     if(plan){for(uint32_t r=run_begin;r<std::min(run_end,uint32_t(plan->runs.size()));++r){const auto& run=plan->runs[r];emit(selection[run.selection_start],cascade,run.indirect?run.packet_count:0,base+run.command_start);}}
     else for(uint32_t i:selection)emit(i,cascade);
+    if(debug_scissor_small){VkRect2D r{{0,0},{16384,16384}};vkCmdSetScissor(cmd,0,1,&r);}
     return counts;
 }
 void record_old_main(VkCommandBuffer cmd,WorldSlot& slot,uint32_t phase){
@@ -387,7 +391,12 @@ void record_old_main(VkCommandBuffer cmd,WorldSlot& slot,uint32_t phase){
     }}
     std::stable_sort(entries.begin(),entries.end(),[](const Entry& a,const Entry& b){if(a.order.valid!=b.order.valid)return a.order.valid<b.order.valid;return a.order.valid&&a.order.key<b.order.key;});
     VkDescriptorSet indexed_set{};StockBinding bound;
-    for(uint32_t i=0;i<entries.size();){const auto& entry=entries[i];if(entry.kind==0){bound={};uint32_t end=i+1;while(end<entries.size()&&entries[end].kind==0&&entries[end].index==entries[end-1].index+1)end++;
+    // GPU pass timing: mark switches between managed draws and GPU-resident stock batches (at most 24 a phase, so
+    // the frame's timestamp budget still reaches "frame end").
+    uint32_t last_kind=~0u,switches=0;
+    for(uint32_t i=0;i<entries.size();){const auto& entry=entries[i];
+        if(gpu_pass.pool&&entry.kind!=last_kind&&switches<24){last_kind=entry.kind;++switches;frame_mark(entry.kind?"gbuffer old stock batches":"gbuffer old managed");}
+        if(entry.kind==0){bound={};uint32_t end=i+1;while(end<entries.size()&&entries[end].kind==0&&entries[end].index==entries[end-1].index+1)end++;
             auto count=plan?record_world_selection(cmd,slot,selection,-1,plan,world.current().indirect_bases[0],false,int(phase),entry.index,entries[end-1].index+1):record_world_selection(cmd,slot,std::span(selection).subspan(entry.index,end-i),-1,nullptr,0,false,int(phase));
             performance.main_commands+=count.commands;world.indirect_stats.main_groups+=count.groups;world.indirect_stats.grouped_draws+=count.packets;i=end;
         }else{performance.main_commands+=record_opaque_stock_view(cmd,slot,0,false,nullptr,nullptr,0,nullptr,int(phase),entry.index,&indexed_set,&bound);i++;}}
@@ -689,18 +698,35 @@ void render_world(){
     struct Glue{float inverse[16],matrices[64],splits[4];uint32_t count,width,height,reserved;};static_assert(sizeof(Glue)==352);Glue glue{};std::memcpy(glue.inverse,world.current().inverse.data(),64);std::memcpy(glue.matrices,shadow_matrices,sizeof(glue.matrices));std::memcpy(glue.splits,shadow_splits,sizeof(glue.splits));glue.count=std::min(4u,shadow_count);glue.width=extent.width;glue.height=extent.height;std::memcpy(slot.glue.mapped,&glue,sizeof(glue));
     for(auto* b:{&slot.frame,&slot.projections,&slot.glue})check(vmaFlushAllocation(allocator,b->memory,0,VK_WHOLE_SIZE),"flush batched world uniforms/instances");world_light_data(slot);
     performance.upload_us=perf_prepare_take();cpu_lap("prepare materials");
-    auto& materials=world.current().materials;materials.clear();materials.reserve(world.current().draws.size());for(auto& draw:world.current().draws){draw.material=draw.recipe?world_recipe_material(slot,draw):world_material(slot,draw);materials.push_back(draw.material);}
+    auto& materials=world.current().materials;
+    {auto& draws=world.current().draws;const uint32_t n=uint32_t(draws.size());materials.resize(n);
+        // Cached sets (nearly every draw of a steady frame) are looked up on four lanes, read-only; the misses then
+        // run serially in draw order, as before, so allocation, the cache and its counters match the serial loop.
+        // About 9,000 lookups cost the recording thread 0.5 ms a frame at a planet.
+        if(parallel_prepare&&n>=1024){std::array<std::vector<uint32_t>,4> missing;std::array<uint32_t,4> recipe_hits{},cache_hits{};
+            sevk_jobs::parallel_for(sevk_jobs::Upload,sevk_jobs::Priority::High,4,4,[&](uint32_t k){
+                for(uint32_t i=uint32_t(uint64_t(n)*k/4),end=uint32_t(uint64_t(n)*(k+1)/4);i<end;++i){auto& draw=draws[i];
+                    if(draw.recipe){const auto& recipe=*draw.recipe;if(recipe.materials[slot_index]&&recipe.material_epochs[slot_index]==slot.material_epoch){draw.material=materials[i]=recipe.materials[slot_index];++recipe_hits[k];continue;}}
+                    else{auto cached=slot.material_cache.find(world_set_key(draw,0u));if(cached!=slot.material_cache.end()){draw.material=materials[i]=cached->second;++cache_hits[k];continue;}}
+                    missing[k].push_back(i);}});
+            for(uint32_t k=0;k<4;++k){performance.material_hits+=recipe_hits[k]+cache_hits[k];world.current().recipe_stats.materials_reused+=recipe_hits[k];}
+            for(auto& list:missing)for(uint32_t i:list){auto& draw=draws[i];draw.material=materials[i]=draw.recipe?world_recipe_material(slot,draw):world_material(slot,draw);}}
+        else for(uint32_t i=0;i<n;++i){auto& draw=draws[i];draw.material=materials[i]=draw.recipe?world_recipe_material(slot,draw):world_material(slot,draw);}}
     cpu_lap("prepare pass gpu");prepare_pass_gpu(slot);
     performance.descriptors_us=perf_prepare_take();cpu_lap("prepare sort");
     auto& order=world.current().order;order.resize(world.current().draws.size());for(uint32_t n=0;n<order.size();++n)order[n]=n;
     // Compact per-draw copies of every comparator input. The comparator is the
     // same function of them, so std::sort yields the same order without
     // touching the large WorldDraw records on each comparison.
-    struct SortKey{uint64_t old_key,mesh;VkDescriptorSet material;uint32_t phase,main_order,main_part,pipeline,technique,old_valid,owner;bool mesh_decal,old_flag;bool operator==(const SortKey&)const=default;};
+    struct SortKey{uint64_t old_key,mesh;VkDescriptorSet material;uint32_t phase,main_order,main_part,pipeline,technique,old_valid,owner;bool mesh_decal,old_flag,voxel;bool operator==(const SortKey&)const=default;};
     static thread_local std::vector<SortKey> keys;keys.resize(order.size());
     // Workers see neither this thread's thread_local keys nor its world.current(): take plain references here.
+    // Voxel submission order (SE_VULKAN_VOXEL_FRONT_TO_BACK=0 sorts them by mesh): every voxel cell has its own
+    // mesh, so the mesh sort saved no binds and scattered a planet's cells in handle order; the managed side submits
+    // them near to far, which lets early depth reject the far surface.
+    static const bool voxel_submission=env_flag("SE_VULKAN_VOXEL_FRONT_TO_BACK",true);
     auto& key_store=keys;const auto& key_draws=world.current().draws;
-    auto key_range=[&](uint32_t begin,uint32_t end){for(uint32_t n=begin;n<end;++n){const auto& d=key_draws[n];const auto& p=d.packet;key_store[n]={d.old_order.key,p.mesh,materials[n],world_main_phase(p.pipeline,p.flags),d.main_order?d.main_order:n+1,d.main_part,p.pipeline,world_decal_technique_order(p.pipeline),d.old_order.valid,d.owner,world_mesh_decal(p.pipeline),(p.flags&0x04000000u)!=0};}};
+    auto key_range=[&](uint32_t begin,uint32_t end){for(uint32_t n=begin;n<end;++n){const auto& d=key_draws[n];const auto& p=d.packet;key_store[n]={d.old_order.key,p.mesh,materials[n],world_main_phase(p.pipeline,p.flags),d.main_order?d.main_order:n+1,d.main_part,p.pipeline,world_decal_technique_order(p.pipeline),d.old_order.valid,d.owner,world_mesh_decal(p.pipeline),(p.flags&0x04000000u)!=0,voxel_submission&&world_voxel(p.pipeline)};}};
     {const uint32_t n=uint32_t(order.size());if(parallel_prepare&&n>=1024)sevk_jobs::parallel_for(sevk_jobs::Upload,sevk_jobs::Priority::High,4,4,[&](uint32_t k){key_range(uint32_t(uint64_t(n)*k/4),uint32_t(uint64_t(n)*(k+1)/4));});else key_range(0,n);}
     // Sort reuse (SE_VULKAN_SORT_REUSE=0 sorts every frame): identical keys give an identical order, so when every
     // key equals this slot's previous frame (materials are per slot), its order is reused.
@@ -722,7 +748,7 @@ void render_world(){
             if(A.old_flag){if(A.technique!=B.technique)return A.technique<B.technique;}
             return a<b;
         }
-        if(A.pipeline!=B.pipeline)return A.pipeline<B.pipeline;if(A.mesh!=B.mesh)return A.mesh<B.mesh;if(A.material!=B.material)return A.material<B.material;return a<b;
+        if(A.pipeline!=B.pipeline)return A.pipeline<B.pipeline;if(A.voxel&&B.voxel)return a<b;if(A.mesh!=B.mesh)return A.mesh<B.mesh;if(A.material!=B.material)return A.material<B.material;return a<b;
     });
     if(sort_reuse&&!reused){previous_keys[slot_index]=keys;previous_order[slot_index]=order;}
     cpu_lap("prepare upload join");upload_job.wait();
@@ -771,17 +797,22 @@ void render_world(){
     VkRenderingInfo r{VK_STRUCTURE_TYPE_RENDERING_INFO};r.renderArea={{0,0},extent};r.layerCount=1;r.colorAttachmentCount=color_count;r.pColorAttachments=colors.data();r.pDepthAttachment=&d;vkCmdBeginRendering(cmd,&r);world_viewport(cmd,extent.width,extent.height);
     prepare_foliage(slot);
     frame_mark("gbuffer geometry");bool voxel_frame=false;
-    auto main_packet=[&](uint32_t i,bool record,uint32_t count=0,uint32_t start=0){if(world_voxel(world.current().draws[i].packet.pipeline)){++world.voxel_draws;voxel_frame=true;}++work.world_draws;work.world_instances+=world.current().draws[i].packet.instance_count;auto type=world.pipelines[world.current().draws[i].packet.pipeline].type;if(type==1)++work.skinned_draws;if(type>=3)++work.cube_draws;++stats.mesh_draws;};
+    const bool main_stats=gpu_pass.stats!=VK_NULL_HANDLE;if(main_stats){vkCmdBeginQuery(cmd,gpu_pass.stats,slot_index,0);gpu_pass.stats_used[slot_index]=true;}
+    auto main_packet=[&](uint32_t i,bool record,uint32_t count=0,uint32_t start=0){if(world_voxel(world.current().draws[i].packet.pipeline)){++world.voxel_draws;voxel_frame=true;if(!record&&world.current().draws[i].geometry)voxel_main_indices+=world.current().draws[i].geometry->index_count;}++work.world_draws;work.world_instances+=world.current().draws[i].packet.instance_count;auto type=world.pipelines[world.current().draws[i].packet.pipeline].type;if(type==1)++work.skinned_draws;if(type>=3)++work.cube_draws;++stats.mesh_draws;};
     if(!world.indirect_stats.enabled&&!new_main_pending){world.current().main_selection.clear();for(uint32_t i:order)if(!(world.current().draws[i].packet.flags&(4096|8192)))world.current().main_selection.push_back(i);}
     // Ownership changes batching, never the stock OLD/NEW submission boundary.
     for(uint32_t phase=0;phase<(world_new_main_ordered()?4u:5u);++phase){
+        // GPU pass timing splits the main geometry by stock phase (the voxel mark falls inside one of them).
+        static const char* const phase_marks[]{"gbuffer phase 0","gbuffer phase 1","gbuffer phase 2","gbuffer phase 3","gbuffer phase 4"};
+        if(gpu_pass.pool)frame_mark(phase_marks[phase]);
         if(phase<4){record_old_main(cmd,slot,phase);continue;}
         auto count=record_world_selection(cmd,slot,world.current().main_selection,-1,world.indirect_stats.enabled?&world.current().indirect_plans[0]:nullptr,world.current().indirect_bases[0],false,int(phase));
         performance.main_commands+=count.commands;world.indirect_stats.main_groups+=count.groups;world.indirect_stats.grouped_draws+=count.packets;
         performance.main_commands+=record_pass_view(cmd,slot,0,false,nullptr,nullptr,0,nullptr,int(phase));
     }
-    cpu_lap("gbuffer new main");if(world_new_main_ordered())record_new_main(cmd,slot,&r);
+    if(gpu_pass.pool)frame_mark("gbuffer new main");else cpu_lap("gbuffer new main");if(world_new_main_ordered())record_new_main(cmd,slot,&r);
     cpu_lap("gbuffer counters");for(uint32_t i:world.current().main_selection)main_packet(i,false);
+    if(main_stats)vkCmdEndQuery(cmd,gpu_pass.stats,slot_index);
     if(voxel_frame)++world.voxel_frames;frame_mark("foliage");render_foliage(cmd,slot);gbuffer_velocity_end();vkCmdEndRendering(cmd);frame_mark("object motion");if(object_motion_wanted()){prepare_world_history(slot);render_object_motion(cmd,slot);}else skip_object_motion(cmd,slot);frame_mark("gbuffer attachment");render_gbuffer_attachments(cmd,slot);work.main_us=profile_take();
     for(uint32_t i=0;i<4;++i){bool depth=i==3;barrier(cmd,world.gbuffer[i].handle,depth?VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,depth?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT,depth?VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT:VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,depth?VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT:VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT),VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);}
     frame_mark("occlusion");render_occlusion(cmd,slot);frame_mark("opaque decals");prepare_decals(cmd,slot);render_opaque_decals(cmd,slot);

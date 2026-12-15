@@ -173,7 +173,10 @@ struct Buffer { VkBuffer handle{}; VmaAllocation memory{}; void* mapped{}; VkDev
 thread_local const Buffer* active_buffer_destroy{};
 thread_local std::source_location active_buffer_destroy_source;
 struct Image { VkImage handle{}; VmaAllocation memory{}; VkImageView view{}; };
-struct Texture { Image image{}; VkDescriptorSet descriptor{}, sprite_descriptor{}; VkImageView attachment{}; std::array<VkImageView,2> detail_views{}; uint32_t stream_width{},stream_height{},stream_format{}; uint32_t offscreen_width{},offscreen_height{},offscreen_levels{}; };
+struct Texture { Image image{}; VkDescriptorSet descriptor{}, sprite_descriptor{}; VkImageView attachment{}; std::array<VkImageView,2> detail_views{}; uint32_t stream_width{},stream_height{},stream_format{}; uint32_t offscreen_width{},offscreen_height{},offscreen_levels{};
+    // Set by upload_texture: the image's format, extent and mips, and for a 4x4 one-mip BC7 texture its one block
+    // (voxel arrays copy compressed layers and repeat missing-channel patterns, as DX11's file array textures do).
+    VkFormat source_format{};uint32_t source_width{},source_height{},source_mips{};bool has_block{};std::array<uint8_t,16> block{}; };
 struct Mesh { Buffer vertices{}, indices{}; uint32_t index_count{}, vertex_stride{};
     VkDeviceSize vertex_offset{},index_offset{};uint32_t vertex_page{},index_page{};
     VmaVirtualAllocation vertex_allocation{},index_allocation{};
@@ -200,7 +203,9 @@ struct StockGBuffer {
     Buffer frame{}, projection{}, objects{}; VkDeviceSize object_stride{}; uint32_t object_capacity{};
     SevkGBufferStats stats{}; bool initialized{};
 };
-struct WorldPipeline { VkPipeline handle{}; uint32_t object_bytes{},type{}; bool indirect_safe{};VkPipeline stock_cascade{},stock_spot{}; uint32_t row0=0xFFFFFFFFu,row1=0xFFFFFFFFu,row2=0xFFFFFFFFu,bones=0xFFFFFFFFu; bool velocity{}; };
+struct WorldPipeline { VkPipeline handle{}; uint32_t object_bytes{},type{}; bool indirect_safe{};VkPipeline stock_cascade{},stock_spot{}; uint32_t row0=0xFFFFFFFFu,row1=0xFFFFFFFFu,row2=0xFFFFFFFFu,bones=0xFFFFFFFFu; bool velocity{};
+    // Voxel G-buffer only: the same shaders with early fragment tests, for draws whose dither never reaches clip().
+    VkPipeline early{}; };
 struct PassGpuState {
     native_pass::Scene scene;bool ready{};
     struct Pipeline{VkPipeline back{},no_cull{};bool velocity{};};std::array<Pipeline,28> pipelines{};
@@ -279,7 +284,7 @@ struct GpuResidentState {uint64_t publications{},frames{};gpu_scene::Registry re
 };
 struct VoxelMaterial { Buffer constants; uint64_t arrays[3]{},random{}; };
 struct WorldRecipe;
-struct WorldDraw {WorldRecipe* recipe{};uint32_t recipe_generation{}; SevkWorldDraw packet{}; uint32_t object_at{}, object_n{}, instance_at{}, instance_n{}, gpu_object_at{},main_order{},main_part{},owner{};SevkOldPartOrder old_order{}; Mesh* geometry{}; VkDescriptorSet material{}; };
+struct WorldDraw {WorldRecipe* recipe{};uint32_t recipe_generation{};bool undithered{}; SevkWorldDraw packet{}; uint32_t object_at{}, object_n{}, instance_at{}, instance_n{}, gpu_object_at{},main_order{},main_part{},owner{};SevkOldPartOrder old_order{}; Mesh* geometry{}; VkDescriptorSet material{}; };
 struct WorldSetKey {
     uint64_t a,b,c,d,e,f; uint32_t bytes, kind;
     bool operator==(const WorldSetKey& other) const { return a==other.a && b==other.b && c==other.c && d==other.d && e==other.e && f==other.f && bytes==other.bytes && kind==other.kind; }
@@ -990,7 +995,7 @@ struct Renderer {uint32_t recipe_generation=1;
     struct CellState {old_cells::Scene scene;std::unique_ptr<native_pass::ViewJobs> jobs;SevkCellStats stats{sizeof(SevkCellStats)};} cells;
     // Resident voxel cells (voxel_cells.inc): the committed parts per cell and the frame's records.
     struct VoxelState {std::array<SevkVoxelLayout,2> layouts{};std::array<bool,2> layout_ready{};std::unordered_map<uint64_t,std::vector<SevkVoxelPart>> cells;uint32_t parts{};
-        std::vector<SevkVoxelRecord> records;bool pending{};struct Item{const SevkVoxelRecord* record;uint32_t layout,object_at;};std::vector<Item> items;SevkVoxelCellStats stats{sizeof(SevkVoxelCellStats)};std::vector<SevkVoxelPart> resolved;std::shared_ptr<std::atomic<uint64_t>> mesh_applied=std::make_shared<std::atomic<uint64_t>>(0);} voxels;
+        std::vector<SevkVoxelRecord> records;bool pending{};struct Item{const SevkVoxelRecord* record;uint32_t layout,object_at,recipe,generation;};std::vector<Item> items;struct Block{const SevkVoxelRecord* record;uint32_t layout,object_at;};std::vector<Block> blocks;SevkVoxelCellStats stats{sizeof(SevkVoxelCellStats)};std::vector<SevkVoxelPart> resolved;std::shared_ptr<std::atomic<uint64_t>> mesh_applied=std::make_shared<std::atomic<uint64_t>>(0);} voxels;
     // Recipe registration from a scene call (resident voxel commits) may run while a released recording records; the
     // recorder's only recipe write, revalidating a recipe invalidated after its frame was queued, takes this too.
     std::mutex recipe_mutex;bool count_revalidations=true;
@@ -1011,15 +1016,19 @@ struct Renderer {uint32_t recipe_generation=1;
     // SE_VULKAN_GPU_PASS_TIMING=<file>: a timestamp at every frame mark. A completed slot adds each
     // interval to the next mark under the earlier mark's name; overlapping GPU work makes the split
     // approximate, but the intervals always sum to the frame. Written as JSON at shutdown.
+    bool pipeline_statistics{};
     struct GpuPassTiming{static constexpr uint32_t capacity=96;VkQueryPool pool{};std::string path;
         std::array<std::array<const char*,capacity>,2> names{};std::array<uint32_t,2> used{};std::array<bool,2> armed{};std::array<uint64_t,2> target{};
-        std::vector<std::pair<std::string,std::pair<double,uint64_t>>> passes;uint64_t frames{};double frame_ms{};} gpu_pass;
+        std::vector<std::pair<std::string,std::pair<double,uint64_t>>> passes;uint64_t frames{};double frame_ms{};
+        // Pipeline statistics over the main G-buffer geometry (pass timing runs on devices with pipelineStatisticsQuery).
+        VkQueryPool stats{};std::array<bool,2> stats_used{};std::array<double,3> stat_sums{};uint64_t stat_frames{};} gpu_pass;
     // The harness resets both reports when its sampling window opens and stops them when it closes.
     bool timing_reports_active=true;
     void set_timing_reports(bool active){timing_reports_active=active;if(!active)return;
-        gpu_pass.passes.clear();gpu_pass.frames=0;gpu_pass.frame_ms=0;gpu_pass.target={};gpu_pass.armed={};record_laps.laps.clear();record_laps.lap_cycles.clear();record_laps.counters.clear();record_laps.frames=0;record_laps.open=nullptr;}
+        gpu_pass.passes.clear();gpu_pass.frames=0;gpu_pass.frame_ms=0;gpu_pass.stat_sums={};gpu_pass.stat_frames=0;gpu_pass.target={};gpu_pass.armed={};record_laps.laps.clear();record_laps.lap_cycles.clear();record_laps.counters.clear();record_laps.frames=0;record_laps.open=nullptr;}
     void gpu_pass_mark(VkCommandBuffer cmd,const char* name){if(!gpu_pass.pool)return;uint32_t s=slot_index;
-        if(std::strcmp(name,"frame begin")==0){vkCmdResetQueryPool(cmd,gpu_pass.pool,s*GpuPassTiming::capacity,GpuPassTiming::capacity);gpu_pass.used[s]=0;gpu_pass.armed[s]=false;gpu_pass.target[s]=0;}
+        if(std::strcmp(name,"frame begin")==0){vkCmdResetQueryPool(cmd,gpu_pass.pool,s*GpuPassTiming::capacity,GpuPassTiming::capacity);gpu_pass.used[s]=0;gpu_pass.armed[s]=false;gpu_pass.target[s]=0;
+            if(gpu_pass.stats){vkCmdResetQueryPool(cmd,gpu_pass.stats,s,1);gpu_pass.stats_used[s]=false;}}
         auto& used=gpu_pass.used[s];if(used>=GpuPassTiming::capacity)return;
         vkCmdWriteTimestamp2(cmd,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,gpu_pass.pool,s*GpuPassTiming::capacity+used);gpu_pass.names[s][used++]=name;
         if(std::strcmp(name,"frame end")==0)gpu_pass.armed[s]=true;}
@@ -1029,6 +1038,7 @@ struct Renderer {uint32_t recipe_generation=1;
         std::array<uint64_t,GpuPassTiming::capacity*2> values{};
         if(vkGetQueryPoolResults(device,gpu_pass.pool,s*GpuPassTiming::capacity,used,sizeof(uint64_t)*2*used,values.data(),16,VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)!=VK_SUCCESS)return;
         for(uint32_t i=0;i<used;++i)if(!values[i*2+1])return;
+        if(gpu_pass.stats&&gpu_pass.stats_used[s]){std::array<uint64_t,4> st{};if(vkGetQueryPoolResults(device,gpu_pass.stats,s,1,sizeof(st),st.data(),sizeof(st),VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)==VK_SUCCESS&&st[3]){for(int k=0;k<3;++k)gpu_pass.stat_sums[k]+=double(st[k]);++gpu_pass.stat_frames;}}
         uint64_t mask=timestamp_bits>=64?~uint64_t(0):(uint64_t(1)<<timestamp_bits)-1;auto ms=[&](uint32_t a,uint32_t b){return double((values[b*2]-values[a*2])&mask)*timestamp_period/1000000.0;};
         for(uint32_t i=0;i+1<used;++i){const char* name=gpu_pass.names[s][i];auto it=std::find_if(gpu_pass.passes.begin(),gpu_pass.passes.end(),[&](const auto& p){return p.first==name;});
             if(it==gpu_pass.passes.end()){gpu_pass.passes.push_back({name,{0.0,0}});it=gpu_pass.passes.end()-1;}it->second.first+=ms(i,i+1);++it->second.second;}
@@ -1464,6 +1474,7 @@ struct Renderer {uint32_t recipe_generation=1;
             f12.drawIndirectCount=VK_TRUE;f12.runtimeDescriptorArray=VK_TRUE;f12.shaderSampledImageArrayNonUniformIndexing=VK_TRUE;}
         float priority = 1; const float priorities[2]{1,1};
         features.features.multiDrawIndirect=world.indirect_supported;features.features.drawIndirectFirstInstance=world.indirect_supported;
+        if(optional.features.pipelineStatisticsQuery&&std::getenv("SE_VULKAN_GPU_PASS_TIMING")){features.features.pipelineStatisticsQuery=VK_TRUE;pipeline_statistics=true;}
         if(optional.features.samplerAnisotropy){features.features.samplerAnisotropy=VK_TRUE;anisotropy_limit=indirect_properties.limits.maxSamplerAnisotropy;}
         shadow_depth_bias_clamp=optional.features.depthBiasClamp;features.features.depthBiasClamp=shadow_depth_bias_clamp;
         if(!(decoupled_present_enabled&&surface&&present_family_split))present_family=UINT32_MAX;
@@ -1554,7 +1565,10 @@ struct Renderer {uint32_t recipe_generation=1;
         init_descriptors(); init_slots(); init_pipeline_cache(); init_shadows();
         if(timestamp_bits){VkPhysicalDeviceProperties properties{};vkGetPhysicalDeviceProperties(physical,&properties);timestamp_period=properties.limits.timestampPeriod;
             VkQueryPoolCreateInfo qp{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};qp.queryType=VK_QUERY_TYPE_TIMESTAMP;qp.queryCount=4;check(vkCreateQueryPool(device,&qp,nullptr,&timing_pool),"create world timing queries");resolution_stats.timing_supported=1;
-            if(const char* path=std::getenv("SE_VULKAN_GPU_PASS_TIMING");path&&*path&&std::strcmp(path,"0")!=0){gpu_pass.path=path;qp.queryCount=2*GpuPassTiming::capacity;check(vkCreateQueryPool(device,&qp,nullptr,&gpu_pass.pool),"create pass timing queries");}}
+            if(const char* path=std::getenv("SE_VULKAN_GPU_PASS_TIMING");path&&*path&&std::strcmp(path,"0")!=0){gpu_pass.path=path;qp.queryCount=2*GpuPassTiming::capacity;check(vkCreateQueryPool(device,&qp,nullptr,&gpu_pass.pool),"create pass timing queries");
+                if(pipeline_statistics){VkQueryPoolCreateInfo sp{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};sp.queryType=VK_QUERY_TYPE_PIPELINE_STATISTICS;sp.queryCount=2;
+                    sp.pipelineStatistics=VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT|VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT|VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
+                    check(vkCreateQueryPool(device,&sp,nullptr,&gpu_pass.stats),"create pass statistics queries");}}}
         resize(info.width, info.height, info.vsync != 0);
         const uint32_t white = 0xffffffff; upload_texture(0, 1, 1, 0, false, &white, sizeof(white), true);
         stats.size = sizeof(stats); stats.abi_version = SEVK_ABI_VERSION; stats.validation_enabled = validation;
@@ -2115,6 +2129,8 @@ struct Renderer {uint32_t recipe_generation=1;
                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,mip_count);
             });
             texture_descriptors(texture);
+            texture.source_format=selected;texture.source_width=width;texture.source_height=height;texture.source_mips=mip_count;
+            if(format==8&&width==4&&height==4&&mip_count==1&&bytes==16){texture.has_block=true;std::memcpy(texture.block.data(),data,16);}
             if (auto old = textures.find(id); old != textures.end()) { retired.push_back({ next_completion,old->second,{} }); old->second = texture; recycle_cached_texture(id); }
             else textures.emplace(id, texture);
             stats.uploaded_bytes += bytes; stats.textures = textures.size();
@@ -2786,7 +2802,7 @@ struct Renderer {uint32_t recipe_generation=1;
             for(auto& item:retired){destroy_texture(item.texture);destroy_mesh(item.mesh);}retired.clear();
             for(auto& item:retired_views)vkDestroyImageView(device,item.second,nullptr);retired_views.clear();
             if(timing_pool)vkDestroyQueryPool(device,timing_pool,nullptr);
-            if(gpu_pass.pool)vkDestroyQueryPool(device,gpu_pass.pool,nullptr);
+            if(gpu_pass.pool)vkDestroyQueryPool(device,gpu_pass.pool,nullptr);if(gpu_pass.stats)vkDestroyQueryPool(device,gpu_pass.stats,nullptr);
             cleanup_stock();
             cleanup_occlusion();cleanup_spot_copy();for(auto& image:spots.images)destroy_image(image);for(auto& image:spots.frozen)destroy_image(image);cleanup_highlights();cleanup_jitter();cleanup_shadow_usage();cleanup_stock_shadows();cleanup_probes();cleanup_hbao();cleanup_postprocess();cleanup_flares();cleanup_display();cleanup_decals();cleanup_particles();cleanup_transparency();cleanup_environment();
             cleanup_guest();
@@ -3171,7 +3187,8 @@ void SEVK_CALL sevk_destroy(void* context) { if (active_context == context) acti
     // SE_VULKAN_PIPELINE_REPORT=<file>: pipelined frames, cascade-mask prediction misses and waits,
     // plus native pass packing joins that blocked, split into render thread and recording worker.
     if(!r->gpu_pass.path.empty())if(FILE* f=std::fopen(r->gpu_pass.path.c_str(),"w")){const auto& g=r->gpu_pass;double frames=double(std::max<uint64_t>(1,g.frames));
-        std::fprintf(f,"{\"Frames\":%llu,\"FrameMs\":%.4f,\"Scope\":\"Primary command buffer; interval from each frame mark to the next, per sampled frame. Overlapping work is attributed to the earlier mark.\",\"Passes\":[",(unsigned long long)g.frames,g.frame_ms/frames);
+        {double sf=double(std::max<uint64_t>(1,g.stat_frames));std::fprintf(f,"{\"MainGeometryStats\":{\"Frames\":%llu,\"VertexInvocations\":%.0f,\"ClippingPrimitives\":%.0f,\"FragmentInvocations\":%.0f},",(unsigned long long)g.stat_frames,g.stat_sums[0]/sf,g.stat_sums[1]/sf,g.stat_sums[2]/sf);}
+        std::fprintf(f,"\"Frames\":%llu,\"FrameMs\":%.4f,\"Scope\":\"Primary command buffer; interval from each frame mark to the next, per sampled frame. Overlapping work is attributed to the earlier mark.\",\"Passes\":[",(unsigned long long)g.frames,g.frame_ms/frames);
         for(size_t i=0;i<g.passes.size();++i)std::fprintf(f,"%s{\"Name\":\"%s\",\"Ms\":%.4f,\"Frames\":%llu}",i?",":"",g.passes[i].first.c_str(),g.passes[i].second.first/frames,(unsigned long long)g.passes[i].second.second);
         std::fprintf(f,"]}\n");std::fclose(f);}
     if(r->record_laps.enabled)if(FILE* f=std::fopen(r->record_laps.path.c_str(),"w")){const auto& l=r->record_laps;double frames=double(std::max<uint64_t>(1,l.frames));

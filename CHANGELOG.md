@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- Cut the planet hold's steady frame. At the planet the frame was 3.7 ms against DX11's 1.3 ms; it is now 2.1 ms. Each change can be switched off on its own:
+  - Voxel cell emission and the recorder's material lookup run on worker lanes. All parts of a cell with the same layout share one constant block instead of one block per part.
+  - Shadow-only voxel cells (outside the view and the probes) that no cascade updating this frame contains, with no shadowed spot active, are no longer emitted. They were about 6,600 of the 8,100 voxel draws a frame (`SE_VULKAN_VOXEL_CASCADE_CULL=0` keeps them).
+  - Undithered voxel cells draw with a twin of SE's voxel G-buffer pipelines that has early fragment tests (`SE_VULKAN_VOXEL_EARLY_DEPTH=0` turns it off). SE's voxel pixel shaders call `Dither()`, whose `clip()` runs only for a fading cell. The discard still kept every terrain draw on late depth, so all 1.38 M overlapping fragments ran the 9,600-instruction triplanar shader; early depth leaves 0.92 M. Voxels also draw in submission order within a pipeline, and the managed side submits them near to far (`SE_VULKAN_VOXEL_FRONT_TO_BACK=0` sorts them by mesh).
+  - Voxel material arrays keep their sources' compressed format (BC7 color and extensions, BC3 normal-gloss) and copy each source's own mips, as DX11's `MyFileArrayTexture` does. They no longer render every layer into RGBA8, so array memory is a quarter of what it was (`SE_VULKAN_VOXEL_COMPRESSED_ARRAYS=0` restores RGBA8).
+
+  Planet hold (same view on both backends, checked by screenshot):
+
+  | | before | after | DX11 |
+  |---|---|---|---|
+  | median frame | 3.7 ms | 2.1 ms | 1.3 ms |
+  | GPU frame | 1.82 ms | 1.46 ms | 1.01 ms |
+  | voxel G-buffer (GPU) | 0.70 ms | 0.37 ms | |
+  | shadow-only voxel draws | 6,633 | 585 | |
+
+  Resident on/off screenshots in one process, and paired runs for early depth, show no terrain change beyond the scene's flashing light.
+- Diagnostics:
+  - `SE_VULKAN_GPU_PASS_TIMING` now splits the G-buffer by stock phase. It also reports pipeline statistics for the main geometry: vertex invocations, clipped primitives and fragment invocations.
+  - The spectator flight reports DX11's GPU frame per leg (`Reports/dx11-gpu.json`, from SE's own always-on `GPUFrame` timestamps).
+  - `SE_VULKAN_FLIGHT_SHOTS=1` takes a screenshot of each hold leg on either backend.
+  - `SE_VULKAN_FLIGHT_LEGS` and `SE_VULKAN_FLIGHT_HOLD_SECONDS` select legs and hold length.
+  - `SE_VULKAN_RUN_OVERRIDES` (keys without the `SE_VULKAN_` prefix) sets switches over a lane's own.
+  - `SE_VULKAN_DEBUG_VOXEL_SCISSOR=1` shades voxel draws into one pixel, to separate pixel cost from per-draw cost.
+  - `SE_VULKAN_DEBUG_MOVERS=1` logs which actors and callers mark GPU actors dirty.
 - GPU-scene republications cost less. A publication zero-filled each of its about 23 GPU-only buffers with its own submit-and-wait; it now fills them in one submission (`SE_VULKAN_GPU_OPAQUE_BATCH_FILLS=0` restores one each). The registry snapshot behind it uses hashed instead of ordered lookups and reserves its tables. Each publication in the spectator flight averages 124 ms, against 136 ms with the fills unbatched. The GPU-scene CPU costs (`SE_VULKAN_CPU_DETAIL=1`) also report each publication's total, its idle wait and its fill submission; older native libraries keep the 40-value form.
 - Voxel mesh batches no longer make the build thread wait for the previous frame's recording. Each frame's batch is a deferred native call: while a recording is in flight it queues and applies in order once the recording ends. Native keeps the upload and removal lists but not the vertex memory, so geometry disposed before its batch applies is held until native reports that batch done. A stage-B cell commit that needs a mesh still queued waits for the recording at that point (10 times, 15 ms in all, in the 1500 m/s leg). In that leg, voxel update time on the build thread fell from 2.73 to 1.86 s, frames over 50 ms from 10 to 6 and their time from 0.97 to 0.67 s. `SE_VULKAN_VOXEL_DEFERRED_MESHES=0` restores the plain call; native libraries without `sevk_apply_voxel_meshes_deferred` fall back to it. Vulkan only.
 - Resident voxel cells now register their recipes in stage B. A cell commit carries each part's recipe definition, and the native commit keeps the cell's recipe when the part is unchanged or registers a new one. Stage A no longer makes a registration call that waited for the previous frame's recording. Registration can overlap a released recording, so it shares a lock with the recorder's one recipe write (revalidation). In the 1500 m/s planet leg, frames over 50 ms fell from 23 to 8 (1.75 → 0.80 s) and the 99th-percentile frame from 50 to 36 ms. `SE_VULKAN_VOXEL_DEFINED_COMMITS=0` restores managed registration; native libraries without `sevk_voxel_cells_queue_defined` fall back to it. Vulkan only, like the rest of the resident voxel path.

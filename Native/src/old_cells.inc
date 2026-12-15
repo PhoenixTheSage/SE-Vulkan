@@ -92,11 +92,14 @@ void cells_emit(){
 // Joins an async emission and applies its frame counters on the thread that owns them.
 // Diagnostics (C1): queue delay and run time of the async emission, and the join's wait; the recording thread
 // reports them (record_count is single-threaded).
+std::atomic<uint64_t> voxel_main_indices{0};std::atomic<uint32_t> voxel_emit_main{0},voxel_emit_probe_only{0},voxel_emit_shadow_only{0};std::atomic<double> voxel_emit_list_us{0},voxel_emit_size_us{0},voxel_emit_fill_us{0};
 std::chrono::steady_clock::time_point cells_emit_queued{};std::atomic<double> cells_emit_delay_us{0},cells_emit_run_us{0},cells_emit_wait_sum{0},cells_emit_span_sum{0};
 void join_cells_emit(){if(!cells_emit_async)return;cells_emit_async=false;auto at=std::chrono::steady_clock::now();cells_emit_job.wait();
     cells_emit_wait_sum.fetch_add(std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-at).count());cells_emit_span_sum.fetch_add(std::chrono::duration<double,std::micro>(at-cells_emit_queued).count());}
 void report_cells_emit(){record_count("cells emit delay us",cells_emit_delay_us.exchange(0));record_count("cells emit run us",cells_emit_run_us.exchange(0));
-    record_count("cells emit join wait us",cells_emit_wait_sum.exchange(0));record_count("cells emit queued to join us",cells_emit_span_sum.exchange(0));}
+    record_count("cells emit join wait us",cells_emit_wait_sum.exchange(0));
+    record_count("voxel emit list us",voxel_emit_list_us.exchange(0));record_count("voxel emit size us",voxel_emit_size_us.exchange(0));record_count("voxel emit fill us",voxel_emit_fill_us.exchange(0));
+    record_count("voxel draws main",voxel_emit_main.exchange(0));record_count("voxel arrays compressed (total)",double(voxel_compressed_builds));record_count("voxel arrays normalized (total)",double(voxel_normalized_builds));record_count("voxel normalized: format",double(voxel_normalized_reasons[0]));record_count("voxel normalized: sizes",double(voxel_normalized_reasons[1]));record_count("voxel normalized: target",double(voxel_normalized_reasons[2]));record_count("voxel normalized: mips",double(voxel_normalized_reasons[3]));record_count("voxel last foreign format",double(voxel_last_foreign_format));record_count("voxel last size a",double(voxel_last_sizes[0]));record_count("voxel last size b",double(voxel_last_sizes[1]));record_count("voxel main indices",double(voxel_main_indices.exchange(0)));record_count("voxel draws probe only",voxel_emit_probe_only.exchange(0));record_count("voxel draws shadow only",voxel_emit_shadow_only.exchange(0));record_count("cells emit queued to join us",cells_emit_span_sum.exchange(0));}
 void apply_cells_emit_counts(){performance.logical_draws+=cells_emit_uncounted;performance.submitted_draws+=cells_emit_uncounted;cells_emit_uncounted=0;}
 // The deferred world intake settles first: cell draws append after the queued world draws.
 // Opt-in (SE_VULKAN_DEFERRED_CELL_PUBLISH=1), like the deferred world intake.
