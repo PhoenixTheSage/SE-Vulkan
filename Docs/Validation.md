@@ -2,6 +2,18 @@
 
 ## Planet-hold steady frame against DX11 — 2026-12-14
 
+Voxel G-buffer recording on workers, started ahead of the shadow passes (2026-12-15; `SE_VULKAN_OLD_MAIN_AHEAD`, two interleaved on/off pairs, default holds):
+
+| | ahead | at the G-buffer |
+|---|---|---|
+| planet-hold median | 1.91 / 1.91 ms | 2.22 / 1.95 ms |
+| rock-hold median | 2.89 / 2.88 ms | 3.03 / 2.90 ms |
+| recording thread, without the present wait | 1.43 / 1.42 ms | 1.77 / 1.57 ms |
+| voxel lap plus worker wait | 0.03 ms | about 0.15 ms |
+| waiting for the previous present | 0.23 ms | 0.10-0.16 ms |
+
+The first G-buffer-time run was noisy; the second is the fair comparison. Recording the voxel phase on workers at the G-buffer alone (2026-12-14, same switches) left the frame unchanged: the recording thread waited about 0.08 ms for its workers. Planet screenshots between modes differ by at most 2 levels (same-mode pairs: up to 6); rock differs only by the flashing light. A validated run (rock and planet holds) reported no VUIDs with four workers ahead every frame. VoxelGpuTests 96, WorldPassGpuTests 552 and EnvironmentGpuTests 60 PASS under synchronization validation. Voxel page draws: voxel lap 0.24 → 0.20 ms, planet pixels within run noise. GPU actor source reuse and fallback hold: commit step 0.35 → 0.31 ms, no exceptions, frame unchanged.
+
 Resident voxel cull plan-ahead (`SE_VULKAN_VOXEL_RESIDENT_PLAN`, two on/off pairs, 15 s holds):
 
 | | on | off |

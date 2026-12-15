@@ -390,6 +390,8 @@ struct WorldState {ModelState models;
     VkCommandPool spot_pools[2][8]{};std::vector<VkCommandBuffer> spot_commands[2][8];uint32_t spot_used[2][8]{};
     // Parallel NEW main recording (SE_VULKAN_PARALLEL_MAIN): one pool and secondary per worker per slot.
     VkCommandPool main_pools[2][4]{};std::vector<VkCommandBuffer> main_commands[2][4];uint32_t main_tasks{};
+    // OLD main phases recorded on workers: own pools (NEW main resets its pools in the same frame), one buffer per use.
+    VkCommandPool old_main_pools[2][4]{};std::vector<VkCommandBuffer> old_main_commands[2][4];uint32_t old_main_uses{};uint64_t old_main_frames{},old_main_tasks{};
     // Object/instance upload copies overlap material lookup and the draw sort.
     bool parallel_upload{};
     uint32_t active_submission{};
@@ -2788,7 +2790,7 @@ struct Renderer {uint32_t recipe_generation=1;
         critical.detach();
         try{join_present(false,false);}catch(...){}
         try{join_cells_emit();}catch(...){}
-        retire_job.join();csm_job.join();csm_copy_pending=false;try{new_main_job.wait();}catch(...){}new_main_pending=false;
+        settle_old_main_ahead();retire_job.join();csm_job.join();csm_copy_pending=false;try{new_main_job.wait();}catch(...){}new_main_pending=false;
         try{cells_join();}catch(...){}
         try{join_present(false,false);}catch(...){}
         // Do not enqueue an open batch after terminal failure or after the workers stop.
