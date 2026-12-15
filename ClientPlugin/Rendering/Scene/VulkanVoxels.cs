@@ -150,7 +150,7 @@ public sealed partial class VulkanVoxels : IDisposable
     public void FlushMessages()
     {
         WaitPlan();if(!LatchedMessages)LatchMessages();
-        if(latchedOps.Count==0){FlushMeshes();return;}RequireOwner();
+        if(latchedOps.Count==0){FlushMeshes();return;}RequireOwner();CellsChanging();
         // Replay a snapshot: a failing create rethrows with the rest of the queue left for the next flush.
         var queued=latchedOps.ToArray();latchedOps.Clear();
         foreach(var op in queued)
@@ -209,7 +209,7 @@ public sealed partial class VulkanVoxels : IDisposable
     public void BeginPlan(Vector3D camera,BoundingFrustumD frustum)
     {
         RequireOwner();FlushMessages();DropPlan();
-        if(ResidentActive())return;
+        if(ResidentActive()){BeginResidentCull(camera,frustum);return;}
         if(!FastPathEnabled||!PlanAheadEnabled||!backend.WorldLayouts.TryGetValue(20,out var single)||!backend.WorldLayouts.TryGetValue(21,out var triple))return;
         // First use of a layout fills shared reflection caches; do it on this thread.
         VoxelObjectConstants.Warm(single);VoxelObjectConstants.Warm(triple);
@@ -221,6 +221,7 @@ public sealed partial class VulkanVoxels : IDisposable
     {
         RequireOwner();FlushMessages();
         if(ResidentActive()){DropPlan();Materials.BeginFrame();Foliage.BeginFrame();DrawResident(camera,frustum,visible);return;}
+        DropResidentCull();
         if(planTask!=null&&planCamera==camera){var task=planTask.Value;planTask=null;task.Wait();
             // Plan and emission ran on a job (unscoped there); charge their time to this frame.
             RendererCpuProfiler.Add(RendererCpuProfiler.Phase.VoxelCull,planTicks);
@@ -261,11 +262,45 @@ public sealed partial class VulkanVoxels : IDisposable
     internal bool SpotShadows;
     public static bool CascadeCullEnabled=System.Environment.GetEnvironmentVariable("SE_VULKAN_VOXEL_CASCADE_CULL")!="0";
     uint MaskTimed(BoundingBoxD bounds,Vector3D camera){if(!RendererCpuProfiler.Enabled)return CascadeMaskFor?.Invoke(bounds,camera)??0xFFu;long t=System.Diagnostics.Stopwatch.GetTimestamp();uint m=CascadeMaskFor?.Invoke(bounds,camera)??0xFFu;maskTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-t;return m;}
+    // Resident cull plan-ahead: the cull only reads cells, and every cell change runs on the owner thread through
+    // CellsChanging, which waits for a running cull and marks it stale. BeginPlan starts it once the shadows are fitted
+    // (cascade masks are final), overlapping the actor traversal; Draw takes it when nothing changed and the camera is
+    // the same, else culls inline. Cells kept only for a shadowed spot are held apart: the spot state is known at Draw.
+    // SE_VULKAN_VOXEL_RESIDENT_PLAN=0 culls inline.
+    public static bool ResidentPlanEnabled=System.Environment.GetEnvironmentVariable("SE_VULKAN_VOXEL_RESIDENT_PLAN")!="0";
+    RenderJobs.Job? residentCull;Vector3D residentCullCamera;BoundingFrustumD residentCullFrustum;bool residentCullStale,residentCullFailed;long residentCullTicks;
+    readonly List<CellDraw> spotOnlyCells=new();readonly List<uint> residentVisible=new();
+    public long ResidentPlanHits {get;private set;}public long ResidentPlanMisses {get;private set;}
+    void CellsChanging(){if(residentCull==null)return;WaitResidentCull();residentCullStale=true;}
+    void WaitResidentCull(){var task=residentCull;if(task==null)return;using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.VoxelPlanWait,false))task.Value.Wait();}
+    void DropResidentCull(){if(residentCull==null)return;WaitResidentCull();residentCull=null;residentCullStale=false;}
+    void BeginResidentCull(Vector3D camera,BoundingFrustumD frustum)
+    {
+        DropResidentCull();if(!ResidentPlanEnabled)return;
+        residentCullCamera=camera;residentCullFrustum=frustum;residentCullStale=residentCullFailed=false;
+        residentCull=RenderJobs.Start(()=>{long t0=System.Diagnostics.Stopwatch.GetTimestamp();
+            try{CullResident(camera,frustum);}catch{residentCullFailed=true;}
+            residentCullTicks=System.Diagnostics.Stopwatch.GetTimestamp()-t0;});
+    }
     void DrawResident(Vector3D camera,BoundingFrustumD frustum,HashSet<uint> visible)
     {
-        frameMaterials.Clear();cellScratch.Clear();retiredParts.Clear();
+        bool planned=false;
+        if(residentCull!=null){WaitResidentCull();residentCull=null;
+            planned=!residentCullStale&&!residentCullFailed&&residentCullCamera==camera&&ReferenceEquals(residentCullFrustum,frustum);residentCullStale=false;
+            if(planned){ResidentPlanHits++;RendererCpuProfiler.Add(RendererCpuProfiler.Phase.VoxelCull,residentCullTicks);}else ResidentPlanMisses++;}
+        if(!planned)using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.VoxelCull,false))CullResident(camera,frustum);
+        foreach(uint id in residentVisible)visible.Add(id);
+        // A shadowed spot takes any casting draw: the cells the cascade cull dropped come back.
+        if(SpotShadows||!CascadeCullEnabled)foreach(var item in spotOnlyCells){cellScratch.Add(item);foreach(var part in item.Cell.Parts)frameMaterials.Add(part.Material);}
+        if(maskTicks!=0){RendererCpuProfiler.Add(RendererCpuProfiler.Phase.VoxelCascadeMasks,maskTicks);maskTicks=0;}
+        // Near to far: native keeps voxel submission order within a pipeline (SE_VULKAN_VOXEL_FRONT_TO_BACK).
+        if(FrontToBack)cellScratch.Sort(NearFirst);
+        DrawResidentCells(camera);
+    }
+    void CullResident(Vector3D camera,BoundingFrustumD frustum)
+    {
+        frameMaterials.Clear();cellScratch.Clear();retiredParts.Clear();spotOnlyCells.Clear();residentVisible.Clear();maskTicks=0;
         double probe=ProbeDrawDistance*(double)ProbeDrawDistance,shadow=ShadowDrawDistance*(double)ShadowDrawDistance,retire=Foliage.Distance*(double)Foliage.Distance*2.25;
-        using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.VoxelCull,false))
         foreach(var actor in actors.Values)
         {
             if((actor.Flags&(RenderFlags.Visible|RenderFlags.SkipInMainView))!=RenderFlags.Visible)continue;
@@ -287,21 +322,21 @@ public sealed partial class VulkanVoxels : IDisposable
                 // cells were about 80% of the 8,000 voxel draws each frame, emitted, prepared, sorted and skipped.
                 // SE_VULKAN_VOXEL_CASCADE_CULL=0 keeps them.
                 uint cascades=casts&&!culled?MaskTimed(bounds,camera):0u;
-                if(!culled&&outside&&outsideProbe&&cascades==0&&!SpotShadows&&CascadeCullEnabled)culled=true;
-                if(!culled)foreach(var part in cell.Parts)frameMaterials.Add(part.Material);
+                bool spotOnly=!culled&&outside&&outsideProbe&&cascades==0;
+                if(!culled&&!spotOnly)foreach(var part in cell.Parts)frameMaterials.Add(part.Material);
                 if(cell.Parts.Count==0)continue;
                 if(distance>retire)foreach(var p in cell.Parts)if(p.Foliage!=null)retiredParts.Add(p);
                 if(culled)continue;
                 MatrixD relative=matrix;relative.Translation-=camera;
-                cellScratch.Add(new CellDraw{Actor=actor,Cell=cell,Matrix=relative,Distance=distance,Outside=outside,OutsideProbe=outsideProbe,Casts=casts,
+                (spotOnly?spotOnlyCells:cellScratch).Add(new CellDraw{Actor=actor,Cell=cell,Matrix=relative,Distance=distance,Outside=outside,OutsideProbe=outsideProbe,Casts=casts,
                     Origin=(Vector3)(bounds.Center-camera),Radius=(float)bounds.HalfExtents.Length(),Cascades=cascades,PartCount=cell.Parts.Count});
                 seen|=!outside;
             }
-            if(seen)visible.Add(actor.Id);
+            if(seen)residentVisible.Add(actor.Id);
         }
-        if(maskTicks!=0){RendererCpuProfiler.Add(RendererCpuProfiler.Phase.VoxelCascadeMasks,maskTicks);maskTicks=0;}
-        // Near to far: native keeps voxel submission order within a pipeline (SE_VULKAN_VOXEL_FRONT_TO_BACK).
-        if(FrontToBack)cellScratch.Sort(NearFirst);
+    }
+    void DrawResidentCells(Vector3D camera)
+    {
         foreach(var p in retiredParts){Foliage.Retire(p.Foliage);p.Foliage=null;}
         using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.VoxelMaterials,false))Materials.Prepare(frameMaterials);
         using var emitProfile=RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.VoxelEmit,false);
@@ -522,7 +557,7 @@ public sealed partial class VulkanVoxels : IDisposable
     }
     struct CellDraw {public Actor Actor;public Cell Cell;public MatrixD Matrix;public double Distance;public bool Outside,OutsideProbe,Casts;public Vector3 Origin;public float Radius;public uint Cascades;public int PartStart,PartCount;}
     readonly List<CellDraw> cellScratch=new();readonly List<MyVoxelMaterialTriple> frameMaterials=new();readonly List<Part> retiredParts=new();readonly List<byte[]> partConstants=new();
-    public void Clear(){RequireOwner();DropPlan();ops.Clear();latchedOps.Clear();applyActors.Clear();foreach(var actor in actors.Values.ToArray())actor.Dispose();actors.Clear();FlushMeshes();ReleaseHeld(true);Foliage.Clear();Materials.ClearResident();}
+    public void Clear(){RequireOwner();DropPlan();DropResidentCull();ops.Clear();latchedOps.Clear();applyActors.Clear();foreach(var actor in actors.Values.ToArray())actor.Dispose();actors.Clear();FlushMeshes();ReleaseHeld(true);Foliage.Clear();Materials.ClearResident();}
     public void Dispose(){Clear();Foliage.Dispose();Materials.Dispose();}
     private sealed class Part {public NativeBackend.WorldRecipe Recipe;public ulong Mesh;public MyVoxelMaterialTriple Material;public VoxelGeometry Geometry;public List<VulkanFoliage.Stream> Foliage;public NativeFoliagePoint[][] PreparedFoliage;public int FoliageVersion;public float Density;}
     private sealed class Actor : IMyVoxelActor,IDisposable
@@ -540,7 +575,7 @@ public sealed partial class VulkanVoxels : IDisposable
         public event ActionRef<MatrixD> Move;
         public Actor(VulkanVoxels scene,uint id,Vector3I size,MatrixD matrix,RenderFlags flags,float dither,IMyLodController clipmap){Scene=scene;Id=id;Size=size;Matrix=matrix;Flags=flags;Dither=dither;Clipmap=clipmap??throw new ArgumentNullException(nameof(clipmap));}
         public void SetMatrix(MatrixD matrix){if(Matrix.M11!=matrix.M11 || Matrix.M12!=matrix.M12 || Matrix.M13!=matrix.M13 || Matrix.M21!=matrix.M21 || Matrix.M22!=matrix.M22 || Matrix.M23!=matrix.M23 || Matrix.M31!=matrix.M31 || Matrix.M32!=matrix.M32 || Matrix.M33!=matrix.M33)foreach(var cell in Cells)foreach(var part in cell.Parts){Scene.Foliage.Retire(part.Foliage);part.Foliage=null;}Matrix=matrix;MatrixStamp++;Move?.Invoke(ref Matrix);}
-        internal void Change(Action action){Scene.RequireOwner();if(Dead)return;if(IsBatching)pending.Add(action);else action();}
+        internal void Change(Action action){Scene.RequireOwner();if(Dead)return;Scene.CellsChanging();if(IsBatching)pending.Add(action);else action();}
         internal void Notify(Cell cell,bool visible){CellChange?.Invoke(cell.Offset,cell.Lod,visible);Scene.LodChanges++;}
         public IMyVoxelActorCell CreateCell(Vector3D offset,int lod,bool notify=false)
         {Scene.RequireOwner();if(Dead||lod<0||lod>=16)throw new InvalidOperationException("Invalid voxel cell creation.");var cell=new Cell(this,offset,lod);Cells.Add(cell);if(notify)Change(()=>Notify(cell,true));return cell;}

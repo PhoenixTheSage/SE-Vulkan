@@ -2,6 +2,17 @@
 
 ## Planet-hold steady frame against DX11 — 2026-12-14
 
+Resident voxel cull plan-ahead (`SE_VULKAN_VOXEL_RESIDENT_PLAN`, two on/off pairs, 15 s holds):
+
+| | on | off |
+|---|---|---|
+| planet-hold median | 2.03 / 2.02 ms | 2.21 / 2.18 ms |
+| planet-hold fps | 450 / 453 | 419 / 431 |
+| build-thread voxel step | 0.21 / 0.20 ms | 0.50 / 0.49 ms |
+| rock-hold median | 2.85 / 2.81 ms | 2.79 / 2.81 ms |
+
+Planet screenshots between modes differ by at most 3 levels. On rock the on/off difference (0.6-0.8% of pixels) is within the off/off control (0.96%), from the flashing light. VoxelGpuTests: 96 PASS. GuestDepthGpuTests fails "accepted froxel history reduces current center-pixel rejection" with this switch on or off, and with early depth, compressed arrays, cascade cull and near-to-far order all off, so none of these switches causes it.
+
 Spectator flight, Pertam-Orbit world, product defaults, uncapped, 1920x1080, 20 s planet holds (median frame):
 
 | change | median frame | GPU frame |

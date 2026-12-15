@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The resident voxel cull runs as a job that starts once the shadows are fitted, overlapping the actor traversal, instead of inline in the build thread's voxel step. Any cell change waits for a running cull and discards it, and cells kept only for a shadowed spot are held apart until the spot state is known. Planet hold (two paired runs): median frame 2.21/2.18 → 2.03/2.02 ms, voxel step on the build thread 0.49 → 0.20 ms; rock hold unchanged (`SE_VULKAN_VOXEL_RESIDENT_PLAN=0` culls inline).
 - Cut the planet hold's steady frame. At the planet the frame was 3.7 ms against DX11's 1.3 ms; it is now 2.1 ms. Each change can be switched off on its own:
   - Voxel cell emission and the recorder's material lookup run on worker lanes. All parts of a cell with the same layout share one constant block instead of one block per part.
   - Shadow-only voxel cells (outside the view and the probes) that no cascade updating this frame contains, with no shadowed spot active, are no longer emitted. They were about 6,600 of the 8,100 voxel draws a frame (`SE_VULKAN_VOXEL_CASCADE_CULL=0` keeps them).
