@@ -2,6 +2,18 @@
 
 ## Planet-hold steady frame against DX11 — 2026-12-14
 
+Present overlap (2026-12-15; `SE_VULKAN_PRESENT_OVERLAP`, three interleaved pairs, default holds):
+
+| | mode 1 (default) | mode 0 (join before acquire) |
+|---|---|---|
+| planet-hold median | 2.64 / 2.64 / 2.67 ms | 2.73 / 2.74 / 2.70 ms |
+| rock-hold median | 3.49 / 3.51 / 3.51 ms | 3.50 / 3.51 / 3.51 ms |
+| join before acquire | 0.003 ms | 0.90 ms |
+| join before submit | 0.49-0.54 ms | 0.06 ms |
+| recording total | 1.97-2.06 ms | 2.54-2.56 ms |
+
+Presentation on this box slowed during the afternoon: this morning's committed DLL (1c30957) measured 2.71 ms on the planet with the same 0.9 ms join, against 1.92 ms at noon, while the GPU frame stayed at 1.40-1.47 ms in every run. The comparison above is within one session. Planet screenshots between modes differ by at most 3 levels; rock only by the flashing light. Native CTest 28/28 under synchronization validation; a validated in-game run (rock and planet holds, synchronization validation on, overlap active every frame) reported no VUIDs or hazards. Mode 2 (submit ahead of the present) makes `sevk_reflex_gpu --async` report WRITE_AFTER_PRESENT under synchronization validation and raised planet p99 to 16-17 ms in an earlier batch, so it stays opt-in. A first build excluded configurations with asynchronous submission requested; the plugin requests it although it acts only with decoupled present, so the overlap never ran in game until that guard was removed.
+
 Voxel G-buffer recording on workers, started ahead of the shadow passes (2026-12-15; `SE_VULKAN_OLD_MAIN_AHEAD`, two interleaved on/off pairs, default holds):
 
 | | ahead | at the G-buffer |

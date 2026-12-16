@@ -696,6 +696,7 @@ struct Renderer {uint32_t recipe_generation=1;
         auto state=reflex.state();
         uint64_t parent=state.bound&&state.epoch==output.epoch&&state.configured_mode!=UINT32_MAX?output.parent:0;
         if(parent&&env_flag("SE_VULKAN_REFLEX_TRACE",false))std::fprintf(stderr,"Reflex submit: kind=%s queue=%p parent=%llu ordinal=%llu epoch=%llu thread=%zu\n",kind,reinterpret_cast<void*>(target),(unsigned long long)parent,(unsigned long long)output.ordinal,(unsigned long long)output.epoch,std::hash<std::thread::id>{}(std::this_thread::get_id()));
+        std::unique_lock exclusive(queue_mutex,std::defer_lock);if(target==queue)exclusive.lock();
         return reflex_submissions.submit(target,info,parent,[&](const VkSubmitInfo2& tagged){return vkQueueSubmit2(target,1,&tagged,VK_NULL_HANDLE);});
     }
     VkResult reflex_present(VkQueue target,const VkPresentInfoKHR& info,sevk_reflex::Output output) {
@@ -703,7 +704,7 @@ struct Renderer {uint32_t recipe_generation=1;
         bool tracked=output.parent&&state.bound&&state.epoch==output.epoch&&state.configured_mode!=UINT32_MAX;
         if(tracked)reflex.mark(output.parent,output.ordinal?10:4,output.epoch);
         if(tracked&&env_flag("SE_VULKAN_REFLEX_TRACE",false))std::fprintf(stderr,"Reflex present: queue=%p parent=%llu ordinal=%llu epoch=%llu thread=%zu\n",reinterpret_cast<void*>(target),(unsigned long long)output.parent,(unsigned long long)output.ordinal,(unsigned long long)output.epoch,std::hash<std::thread::id>{}(std::this_thread::get_id()));
-        VkResult result=reflex.host_call([&]{return vkQueuePresentKHR(target,&info);});
+        VkResult result;{std::unique_lock exclusive(queue_mutex,std::defer_lock);if(target==queue)exclusive.lock();result=reflex.host_call([&]{return vkQueuePresentKHR(target,&info);});}
         if(tracked)reflex.mark(output.parent,output.ordinal?11:5,output.epoch);
         return result;
     }
@@ -828,6 +829,19 @@ struct Renderer {uint32_t recipe_generation=1;
     // leave up to two copy-and-present tasks queued on the worker. Both present directly.
     bool decoupled_ready()const{return decoupled_present_enabled&&swapchain&&present_queue&&swap_transfer&&async_present&&decoupled.output[0].handle&&!(display_flags&(2|64));}
     bool async_present=!std::getenv("SE_VULKAN_ASYNC_PRESENT") || std::strcmp(std::getenv("SE_VULKAN_ASYNC_PRESENT"),"0")!=0;
+    // Present overlap (SE_VULKAN_PRESENT_OVERLAP=0 turns it off): the direct async present of frame N waits for N's
+    // GPU work, then presents. The recording of N+1 joined that task before acquiring its image and before submitting,
+    // so it waited for N's GPU work and the GPU then idled through the rest of the recording and the submit (planet
+    // hold: about 0.23 ms of join a frame, GPU 1.42 ms against a 1.91 ms frame). In this mode queue_mutex makes the
+    // frame queue's submits and presents and the swapchain's acquires exclusive instead. Mode 1 (default): N+1 acquires
+    // its image while N's present waits and joins it only before submitting, so the recording after the acquire
+    // overlaps N's GPU work. Mode 2 also submits N+1 before N's present and joins where N+1's present is queued;
+    // synchronization validation then reports WRITE_AFTER_PRESENT on the swapchain images (the present still waits
+    // on N's own semaphore chain), so it stays opt-in. A second spare swapchain image lets N+1 hold its image while
+    // N's is still unpresented. Direct present only: decoupled present (off by default; asynchronous submission
+    // acts only with it) keeps the join. SE_VULKAN_PRESENT_OVERLAP=0 joins before acquiring, as before.
+    uint32_t present_overlap_mode=[]{auto v=std::getenv("SE_VULKAN_PRESENT_OVERLAP");return v?uint32_t(std::strtoul(v,nullptr,10)):1u;}();bool present_overlap=present_overlap_mode!=0;uint32_t swap_spare_images{};std::mutex queue_mutex;uint64_t overlap_frames{};
+    bool overlap_present()const{return present_overlap&&async_present&&!frame_decoupled&&!decoupled_present_enabled&&swap_spare_images>=2&&!submit_fifo.thread.joinable()&&!decoupled.thread.joinable();}
     // Deferred acquire (SE_VULKAN_DEFERRED_ACQUIRE=0 restores acquiring in begin_frame): the swapchain image
     // is acquired at the start of end_frame, so begin_frame no longer joins the previous async present
     // (vkQueuePresentKHR blocks for milliseconds) on the render thread. Acquire and present share the
@@ -913,7 +927,7 @@ struct Renderer {uint32_t recipe_generation=1;
     // by waiting for the previous present to finish.
     bool frame_image_pending{};
     bool ensure_frame_image(){if(!frame_image_pending)return target_ready;frame_image_pending=false;auto acquire_at=std::chrono::steady_clock::now();
-        cpu_lap("join present");join_present();cpu_lap("acquire");target_ready=acquire_frame_image(slots[slot_index],false)==0;cpu_lap("after acquire");
+        cpu_lap("join present");if(!overlap_present())join_present();else{poll_present();++overlap_frames;record_count("present overlap frames",1.0);}cpu_lap("acquire");target_ready=acquire_frame_image(slots[slot_index],false)==0;cpu_lap("after acquire");
         work.acquire_us=uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-acquire_at).count());return target_ready;}
     bool present_after_gpu=!std::getenv("SE_VULKAN_PRESENT_AFTER_GPU") || std::strcmp(std::getenv("SE_VULKAN_PRESENT_AFTER_GPU"),"0")!=0;
     SevkPresentFlowStats present_flow{sizeof(SevkPresentFlowStats),SEVK_ABI_VERSION};
@@ -1923,10 +1937,11 @@ struct Renderer {uint32_t recipe_generation=1;
             if(const char* forced=std::getenv("SE_VULKAN_PRESENT_MODE")){std::string f(forced);VkPresentModeKHR want=f=="immediate"?VK_PRESENT_MODE_IMMEDIATE_KHR:f=="mailbox"?VK_PRESENT_MODE_MAILBOX_KHR:f=="fifo"?VK_PRESENT_MODE_FIFO_KHR:mode;
                 count=0;check(vkGetPhysicalDeviceSurfacePresentModesKHR(physical,surface,&count,nullptr),"query present modes");std::vector<VkPresentModeKHR> offered(count);check(vkGetPhysicalDeviceSurfacePresentModesKHR(physical,surface,&count,offered.data()),"query present modes");
                 if(std::find(offered.begin(),offered.end(),want)!=offered.end())mode=want;}
-            uint32_t images = caps.minImageCount + 1;
+            uint32_t images = caps.minImageCount + (present_overlap&&async_present&&!decoupled_present_enabled?2:1);
             // SE_VULKAN_SWAP_IMAGES=<n> asks for more images (diagnostic: does the present call block on a full flip queue? C1).
             if(const char* wanted=std::getenv("SE_VULKAN_SWAP_IMAGES")){long n=std::strtol(wanted,nullptr,10);if(n>long(images)&&n<=8)images=uint32_t(n);}
             if (caps.maxImageCount) images = std::min(images, caps.maxImageCount);
+            swap_spare_images=images>caps.minImageCount?images-caps.minImageCount:0u;
             VkSwapchainCreateInfoKHR swap{ VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR }; swap.surface = surface; swap.minImageCount = images;
             swap.imageFormat = color_format; swap.imageColorSpace = chosen->colorSpace; swap.imageExtent = extent; swap.imageArrayLayers = 1;
             swap.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT; readback_supported = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
@@ -2315,11 +2330,14 @@ struct Renderer {uint32_t recipe_generation=1;
     // dirty instead. 1 means the frame has no swapchain image.
     template<class SlotT> int acquire_frame_image(SlotT& slot,bool can_resize){
         if(!swapchain)return 0;
-        try_acquire_exclusive(false);
-        VkResult result = reflex.host_call([&]{return vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, slot.acquired, VK_NULL_HANDLE, &image_index);});
+        // A present of the previous frame may still be in flight on its stage (present overlap): the swapchain's
+        // acquire, exclusive-mode and present calls share queue_mutex.
+        auto acquire_locked=[&]{std::lock_guard exclusive(queue_mutex);return reflex.host_call([&]{return vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, slot.acquired, VK_NULL_HANDLE, &image_index);});};
+        {std::lock_guard exclusive(queue_mutex);try_acquire_exclusive(false);}
+        VkResult result = acquire_locked();
         if (result == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) {
-            exclusive_held = false; try_acquire_exclusive(false);
-            if (exclusive_held) result = reflex.host_call([&]{return vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, slot.acquired, VK_NULL_HANDLE, &image_index);});
+            exclusive_held = false; {std::lock_guard exclusive(queue_mutex);try_acquire_exclusive(false);}
+            if (exclusive_held) result = acquire_locked();
             else return 1;
         }
         if (result == VK_ERROR_OUT_OF_DATE_KHR) {
@@ -2327,7 +2345,7 @@ struct Renderer {uint32_t recipe_generation=1;
             uint32_t logical_w=sprite_w?sprite_w:extent.width,logical_h=sprite_h?sprite_h:extent.height;
             if(extent.width&&extent.height)resize_output(extent.width,extent.height,logical_w,logical_h,vsync);
             if(suspended||!swapchain)return 1;
-            result = reflex.host_call([&]{return vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, slot.acquired, VK_NULL_HANDLE, &image_index);});
+            result = acquire_locked();
             if(result==VK_ERROR_OUT_OF_DATE_KHR)return 1;
         }
         if (result == VK_SUBOPTIMAL_KHR) surface_poll_due=true;
@@ -2628,7 +2646,7 @@ struct Renderer {uint32_t recipe_generation=1;
         bool async_frame=async_submit_active();VkResult result=VK_SUCCESS;
         record_count("async frame submit active",async_frame?1.0:0.0);
         std::vector<VkSemaphoreSubmitInfo> async_waits(waits.begin(),waits.begin()+wait_count),async_signals(signals.begin(),signals.begin()+submit.signalSemaphoreInfoCount);
-        tail("tail copy wait us");if(async_frame){raise_submit_error();if(!target_ready)submit_frame_async(slot.command,std::move(async_waits),std::move(async_signals),{},true);}else{if(!frame_decoupled)join_present();result = reflex_submit(queue,submit,reflex_output);}tail("tail submit us");if(tl_pipelined){tl_us[2]+=tl_since(acquired_at);++tl_frames;}tl_submit[slot_index]=std::chrono::steady_clock::now();tl_post_at=tl_submit[slot_index];
+        tail("tail copy wait us");if(async_frame){raise_submit_error();if(!target_ready)submit_frame_async(slot.command,std::move(async_waits),std::move(async_signals),{},true);}else{if(!frame_decoupled&&(!overlap_present()||present_overlap_mode<2))join_present();result = reflex_submit(queue,submit,reflex_output);}tail("tail submit us");if(tl_pipelined){tl_us[2]+=tl_since(acquired_at);++tl_frames;}tl_submit[slot_index]=std::chrono::steady_clock::now();tl_post_at=tl_submit[slot_index];
         performance.submit_us=perf_take();
         check_gpu(result, "submit rendered frame"); if(upload_wait)upload_fence=0; if(!async_frame)++accepted_direct_frames; ++stats.submitted_frames;critical_finish.submitted=true;
         if(capture_requested) {capture_completion=slot.completion;capture_valid=true;capture_requested=false;}
@@ -2682,7 +2700,7 @@ struct Renderer {uint32_t recipe_generation=1;
                 VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};present.waitSemaphoreCount=1;present.pWaitSemaphores=&semaphore;present.swapchainCount=1;present.pSwapchains=&chain;present.pImageIndices=&index;
                 uint64_t begin=present_clock();VkResult status=reflex_present(present_queue,present,reflex_output);return PresentResult{status,begin,present_clock()};
             };
-            if(async_present){present_pending=true;present_stage.start([this,submit_present]{present_result=submit_present();});}else accept_present(submit_present());
+            if(async_present){if(present_pending)join_present();present_pending=true;present_stage.start([this,submit_present]{present_result=submit_present();});}else accept_present(submit_present());
         } else if(!swapchain) offscreen_initialized = true;
         tail("tail present enqueue us");performance.present_us=perf_take();tl_post(0);
         present_generated_frame();tl_post(1);
