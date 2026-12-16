@@ -355,11 +355,14 @@ public sealed partial class Plugin
     }
 
     // Native timing reports (SE_VULKAN_GPU_PASS_TIMING / SE_VULKAN_RECORD_TIMING) cover the legs named in
-    // SE_VULKAN_FLIGHT_TIMING_LEGS (default planet-hold) only; they are written at shutdown.
-    static readonly HashSet<string> timingLegs=new((Environment.GetEnvironmentVariable("SE_VULKAN_FLIGHT_TIMING_LEGS")??"planet-hold").Split(',').Select(n=>n.Trim()));
-    static bool flightTimingActive=true;
-    static void FlightTimingReports(FlightLeg leg){bool active=timingLegs.Contains(leg.Name);
-        if(!timingReports||flightRenderer is not MyVulkanRender||active==flightTimingActive)return;flightTimingActive=active;ApplyTimingReports(flightRenderer,active);}
+    // SE_VULKAN_FLIGHT_TIMING_LEGS only (default: the legs SE_VULKAN_FLIGHT_LEGS names, else planet-hold); they are
+    // written at shutdown. The first leg always applies its state, so a timed first leg resets the counters and the
+    // loading frames recorded before it drop out.
+    static readonly HashSet<string> timingLegs=new((Environment.GetEnvironmentVariable("SE_VULKAN_FLIGHT_TIMING_LEGS") is {Length:>0} t?t
+        :Environment.GetEnvironmentVariable("SE_VULKAN_FLIGHT_LEGS") is {Length:>0} l?l:"planet-hold").Split(',').Select(n=>n.Trim()));
+    static int flightTimingActive=-1;
+    static void FlightTimingReports(FlightLeg leg){int active=timingLegs.Contains(leg.Name)?1:0;
+        if(!timingReports||flightRenderer is not MyVulkanRender||active==flightTimingActive)return;flightTimingActive=active;ApplyTimingReports(flightRenderer,active==1);}
     void FinishFlight()
     {
         flightRecording=false;

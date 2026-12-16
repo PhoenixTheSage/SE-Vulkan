@@ -2,6 +2,20 @@
 
 ## Planet-hold steady frame against DX11 — 2026-12-14
 
+Foliage template descriptor sets (2026-12-16; `SE_VULKAN_FOLIAGE_SET_TEMPLATE`, two interleaved pairs, recorder laps on planet-1500):
+
+| | template (default) | per draw (`=0`) |
+|---|---|---|
+| foliage lap per frame | 0.265 / 0.270 ms | 0.374 / 0.386 ms |
+| recording-thread total | 2.59 / 2.56 ms | 2.68 / 2.73 ms |
+| planet-1500 median | 3.20 / 3.18 ms | 3.23 / 3.33 ms |
+| planet-hold median | 1.88 / 1.89 ms | 1.84 / 1.87 ms (no foliage; noise) |
+| foliage draws per frame | 389 / 392 | 383 / 396 |
+
+Environment GPU tests 60/60 and native CTest 28/28 under synchronization validation. An in-game run with synchronization validation over planet-1500 had no hazards; its 16 load-time messages (`VUID-vkCmdCopyImage-aspect-06662` x10, `VUID-VkImageMemoryBarrier2-oldLayout-01212` x6, from `sevk_build_voxel_array` copying source textures created without transfer-source usage) match the 2026-12-15 validated run and predate this change.
+
+Per-leg recorder laps, 1500 m/s vs hold (before the foliage change): recording-thread total 2.77 vs 1.39 ms, wait for the next launch 1.52 vs 0.35 ms; largest growth foliage (+0.38), prepare sort (+0.21), cascades (+0.12), shadow reuse prep (+0.12).
+
 Upload batches without the present join (2026-12-16; `SE_VULKAN_UPLOAD_PRESENT_JOIN`, two interleaved pairs, flight legs):
 
 | | no join (default) | join (`=1`) |

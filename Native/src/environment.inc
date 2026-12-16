@@ -70,7 +70,47 @@ void prepare_foliage(WorldSlot& slot){
     for(uint32_t i=0;i<environment.foliage_draws.size();++i)std::memcpy(static_cast<uint8_t*>(objects.mapped)+world_align(128)*i,environment.foliage_draws[i].object_constants,128);std::memcpy(materials.mapped,environment.foliage_table.data(),4096);
     for(auto* b:{&objects,&materials})check(vmaFlushAllocation(allocator,b->memory,0,VK_WHOLE_SIZE),"flush foliage constants");
 }
+// Per draw only the object constants (binding 2) and the color/normal arrays (128/129) differ. The shared bindings,
+// including the stage extras uniform and catalog resources, are written once per kind into a template set; each
+// draw's set copies them and writes its own three in one update. The per-draw rewrite of every binding was the
+// recording's largest growth in low, fast planet flight. SE_VULKAN_FOLIAGE_SET_TEMPLATE=0 writes every binding per draw.
 void render_foliage(VkCommandBuffer cmd,WorldSlot& slot){
+    static const bool template_sets=env_flag("SE_VULKAN_FOLIAGE_SET_TEMPLATE",true);
+    if(environment.foliage_draws.empty())return;
+    record_count("foliage draws",double(environment.foliage_draws.size()));
+    if(!template_sets){render_foliage_each(cmd,slot);return;}
+    struct Shared {VkDescriptorSet set{};VkDescriptorSetLayout layout{};VkPipelineLayout pipeline_layout{};std::vector<uint32_t> copies;bool object{},color{},normal{};};
+    Shared shared[2]{};
+    auto per_draw=[](uint32_t binding,VkDescriptorType type){return (type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER&&binding==2)||(type==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE&&(binding==128||binding==129));};
+    auto prepare=[&](uint32_t kind)->Shared&{auto& s=shared[kind];if(s.set)return s;uint32_t index=kind?4:2,id=768+index;
+        auto* generation=post.foliage[index].generation?&post.foliage[index]:nullptr;
+        s.layout=generation?generation->layout:environment.foliage_layout;s.pipeline_layout=generation?generation->pipeline_layout:environment.foliage_pipeline_layout;s.set=world_set(slot,s.layout);
+        auto shared_write=[&](uint32_t binding,VkDescriptorType type){
+            if(per_draw(binding,type)){(binding==2?s.object:binding==128?s.color:s.normal)=true;return;}
+            s.copies.push_back(binding);
+            if(type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER){if(binding==6)write_stage_extras(s.set,id);
+                else if(binding==0)world_write_buffer(s.set,0,slot.frame,1280,type);else if(binding==1)world_write_buffer(s.set,1,slot.projections,64,type);else world_write_buffer(s.set,4,environment.foliage_materials[slot_index],4096,type);}
+            else if(type==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)world_write_image(s.set,binding,stock.dither.view);
+            else if(type==VK_DESCRIPTOR_TYPE_SAMPLER)world_write_image(s.set,binding,{},environment_generation_sampler(binding),true);
+        };
+        if(generation)for(auto b:generation->bindings){auto catalog=std::find_if(generation->catalog.begin(),generation->catalog.end(),[&](auto r){return r.binding==b.first;});
+            if(catalog!=generation->catalog.end()){write_stage_catalog(s.set,id,*catalog);s.copies.push_back(b.first);}else shared_write(b.first,b.second);}
+        else {for(uint32_t binding:{0u,1u,2u,4u})shared_write(binding,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);for(uint32_t binding:{128u,129u,156u})shared_write(binding,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);shared_write(259,VK_DESCRIPTOR_TYPE_SAMPLER);}
+        return s;};
+    std::vector<VkWriteDescriptorSet> writes;std::vector<VkCopyDescriptorSet> copies;int bound=-1;
+    for(uint32_t i=0;i<environment.foliage_draws.size();++i){auto& d=environment.foliage_draws[i];auto& mesh=world.meshes.at(d.mesh);uint32_t index=d.kind?4:2,id=768+index;
+        auto& s=prepare(d.kind);auto set=world_set(slot,s.layout);writes.clear();copies.clear();
+        VkDescriptorBufferInfo object{environment.foliage_objects[slot_index].handle,world_align(128)*i,128};
+        VkDescriptorImageInfo color{{},world.arrays.at(d.color).view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},normal{{},world.arrays.at(d.normal).view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        auto add=[&](uint32_t binding,VkDescriptorType type,const VkDescriptorBufferInfo* buffer,const VkDescriptorImageInfo* image){VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};w.dstSet=set;w.dstBinding=binding;w.descriptorCount=1;w.descriptorType=type;w.pBufferInfo=buffer;w.pImageInfo=image;writes.push_back(w);};
+        if(s.object)add(2,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,&object,nullptr);if(s.color)add(128,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,nullptr,&color);if(s.normal)add(129,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,nullptr,&normal);
+        for(uint32_t binding:s.copies){VkCopyDescriptorSet c{VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET};c.srcSet=s.set;c.srcBinding=binding;c.dstSet=set;c.dstBinding=binding;c.descriptorCount=1;copies.push_back(c);}
+        vkUpdateDescriptorSets(device,uint32_t(writes.size()),writes.data(),uint32_t(copies.size()),copies.data());
+        if(bound!=int(d.kind)){vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,environment.foliage_pipelines[d.kind]);bound=int(d.kind);}vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,s.pipeline_layout,0,1,&set,0,nullptr);vkCmdBindVertexBuffers(cmd,0,1,&mesh.vertices.handle,&mesh.vertex_offset);
+        post_note_execution(768);post_note_execution(d.kind?771:769);post_note_execution(id);vkCmdDraw(cmd,mesh.index_count,1,0,0);++environment.stats.foliage_draws;environment.stats.foliage_points+=mesh.index_count;
+    }
+}
+void render_foliage_each(VkCommandBuffer cmd,WorldSlot& slot){
     for(uint32_t i=0;i<environment.foliage_draws.size();++i){auto& d=environment.foliage_draws[i];auto& mesh=world.meshes.at(d.mesh);uint32_t index=d.kind?4:2,id=768+index;
         auto* generation=post.foliage[index].generation?&post.foliage[index]:nullptr;auto set=world_set(slot,generation?generation->layout:environment.foliage_layout);
         auto write=[&](uint32_t binding,VkDescriptorType type){
