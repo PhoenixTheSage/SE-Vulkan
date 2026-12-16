@@ -35,8 +35,11 @@ void flush_uploads() {
     VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};submit.commandBufferInfoCount=1;submit.pCommandBufferInfos=&command;submit.signalSemaphoreInfoCount=1;submit.pSignalSemaphoreInfos=&signal;
     // The direct present shares the frame queue, so the batch joins it first. The decoupled present runs on its own
     // queue and never touches the frame queue: no join (it waited about 2 ms behind the worker's present).
-    // Present overlap mode 2 submits ahead of the present (queue_mutex keeps the calls exclusive).
-    auto join_present=[&]{if(!(frame_decoupled&&!present_pending)&&!(overlap_present()&&present_overlap_mode>=2))this->join_present();};
+    // With present overlap the batch submits ahead of a pending present under queue_mutex: it touches no swapchain
+    // image, and joining waited for the previous frame's GPU work on every frame that uploads (stage B, 1500 m/s
+    // flight). SE_VULKAN_UPLOAD_PRESENT_JOIN=1 joins as before.
+    static const bool upload_join=env_flag("SE_VULKAN_UPLOAD_PRESENT_JOIN",false);
+    auto join_present=[&]{if(!(frame_decoupled&&!present_pending)&&!(overlap_present()&&!upload_join))this->join_present();};
     // Asynchronous submission keeps the batch in timeline order behind a frame submit still in the FIFO.
     if(async_submit_active()){submit_frame_async(batch_command,{},{signal},{},false);++upload_flushes;}
     // Census: the batch's wait for an asynchronous present in flight, then its queue submit.

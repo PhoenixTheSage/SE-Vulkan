@@ -2,6 +2,16 @@
 
 ## Planet-hold steady frame against DX11 — 2026-12-14
 
+Upload batches without the present join (2026-12-16; `SE_VULKAN_UPLOAD_PRESENT_JOIN`, two interleaved pairs, flight legs):
+
+| | no join (default) | join (`=1`) |
+|---|---|---|
+| planet-1500 median | 3.34 / 3.33 ms | 3.38 / 3.38 ms |
+| planet-1500 fps | 216 / 216 | 211 / 213 |
+| planet-hold, planet-500 | unchanged | unchanged |
+
+Native CTest 28/28 under synchronization validation. An in-game run with synchronization validation over planet-500 and planet-1500 reported no VUIDs or hazards; at validation speed an upload rarely overlaps a pending present, so this check is weak. The pipeline census on planet-1500 shows the upload present join at 0 µs; `sevk_end_uploads` still waits about 1.6 ms a frame on the launch thread for the previous frame's recording.
+
 Present overlap (2026-12-15; `SE_VULKAN_PRESENT_OVERLAP`, three interleaved pairs, default holds):
 
 | | mode 1 (default) | mode 0 (join before acquire) |
