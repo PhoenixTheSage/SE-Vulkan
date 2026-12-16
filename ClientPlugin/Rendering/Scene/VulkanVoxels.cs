@@ -53,9 +53,11 @@ public sealed partial class VulkanVoxels : IDisposable
     // native call after the clipmap update and after message replay. A part uploaded and deleted
     // before the flush never reaches native code. Ids are fresh per upload and never reused.
     public static bool BatchEnabled=Environment.GetEnvironmentVariable("SE_VULKAN_VOXEL_BATCH")!="0";
+    static readonly bool FlushJoin=Environment.GetEnvironmentVariable("SE_VULKAN_VOXEL_FLUSH_JOIN")=="1";
     // A clipmap batch commits up to several hundred cells at once when flying fast. Repacking each
     // multi-material part is pure per cell, so Commit runs it in parallel; uploads stay serial and in order.
     public static bool ParallelRepackEnabled=Environment.GetEnvironmentVariable("SE_VULKAN_VOXEL_PARALLEL_REPACK")!="0";
+    public static bool PrepareCopyEnabled=Environment.GetEnvironmentVariable("SE_VULKAN_VOXEL_PREPARE_COPY")!="0";
     private readonly List<(ulong Id,VoxelGeometry Geometry)> pendingUploads=new();
     private readonly Dictionary<ulong,int> pendingUploadAt=new();private readonly List<ulong> pendingRemoves=new();
     public long BatchedFlushes {get;private set;}public long CancelledUploads {get;private set;}
@@ -73,7 +75,10 @@ public sealed partial class VulkanVoxels : IDisposable
     private void FlushMeshes()
     {
         if(pendingUploadAt.Count==0&&pendingRemoves.Count==0){pendingUploads.Clear();return;}
-        RequireOwner();BeforeResourceChange();
+        // A capturing stage A's deferred batch replays in its own stage B, after the previous stage B's calls, so it
+        // does not wait for that launch (about 0.1 ms a frame flying fast). Otherwise the launch finishes first.
+        // SE_VULKAN_VOXEL_FLUSH_JOIN=1 always waits.
+        RequireOwner();if(!(backend.VoxelDeferredMeshesAvailable&&backend.BuildCapturing&&!FlushJoin))BeforeResourceChange();
         if(pendingUploadAt.Count!=pendingUploads.Count)pendingUploads.RemoveAll(u=>u.Geometry==null);
         try
         {
@@ -337,7 +342,9 @@ public sealed partial class VulkanVoxels : IDisposable
     }
     void DrawResidentCells(Vector3D camera)
     {
+        bool timed=RendererCpuProfiler.Enabled;long retireAt=timed?System.Diagnostics.Stopwatch.GetTimestamp():0;
         foreach(var p in retiredParts){Foliage.Retire(p.Foliage);p.Foliage=null;}
+        if(timed)RendererCpuProfiler.Add(RendererCpuProfiler.Phase.VoxelFoliageRetire,System.Diagnostics.Stopwatch.GetTimestamp()-retireAt,retiredParts.Count);
         using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.VoxelMaterials,false))Materials.Prepare(frameMaterials);
         using var emitProfile=RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.VoxelEmit,false);
         PrepareFoliage();
@@ -351,14 +358,17 @@ public sealed partial class VulkanVoxels : IDisposable
             if(stale)staleCells.Add(cell);
         }
         if(staleCells.Count!=0)CommitCells(staleCells);
+        long recordTicks=0,drawTicks=0,mark=timed?System.Diagnostics.Stopwatch.GetTimestamp():0;
         foreach(var item in cellScratch)
         {
+            if(timed){long now=System.Diagnostics.Stopwatch.GetTimestamp();drawTicks+=now-mark;mark=now;}
             var cell=item.Cell;var actor=item.Actor;
             ref var r=ref backend.AddVoxelRecord();
             FillRecord(ref r,cell.Handle,item.Matrix,cell.Offset,cell.Lod,actor.Dither,actor.SpherizeRadius,actor.SpherizeCenter-camera);
             r.OriginX=item.Origin.X;r.OriginY=item.Origin.Y;r.OriginZ=item.Origin.Z;r.Radius=item.Radius;
             r.Flags=(item.Casts?0u:512u)|(item.Outside?4096u:0u)|(item.OutsideProbe?16384u:0u);r.Cascades=item.Cascades;
             Draws+=item.PartCount;ResidentDraws+=item.PartCount;
+            if(timed){long now=System.Diagnostics.Stopwatch.GetTimestamp();recordTicks+=now-mark;mark=now;}
             if(item.Outside||item.Distance>=grassRange||!grass)continue;
             foreach(var part in cell.Parts)
             {
@@ -366,8 +376,12 @@ public sealed partial class VulkanVoxels : IDisposable
                 if(part.Foliage!=null)Foliage.Draw(part.Foliage,MatrixD.CreateScale(1.0/(1<<cell.Lod))*item.Matrix,actor.Dither);
             }
         }
+        if(timed){drawTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-mark;
+            RendererCpuProfiler.Add(RendererCpuProfiler.Phase.VoxelRecords,recordTicks,cellScratch.Count);RendererCpuProfiler.Add(RendererCpuProfiler.Phase.VoxelFoliageDraw,drawTicks);}
         cellScratch.Clear();FinishFoliage();
+        long flushAt=timed?System.Diagnostics.Stopwatch.GetTimestamp():0;
         Foliage.EndFrame();
+        if(timed)RendererCpuProfiler.Add(RendererCpuProfiler.Phase.VoxelFoliageFlush,System.Diagnostics.Stopwatch.GetTimestamp()-flushAt);
     }
     // The record fields VoxelObjectConstants.Write would put in a part's block (native writes the same bytes).
     public static unsafe void FillRecord(ref NativeVoxelRecord r,ulong handle,MatrixD m,Vector3D offset,int lod,float dither,float? spherizeRadius,Vector3D spherizeCenter)
@@ -593,7 +607,7 @@ public sealed partial class VulkanVoxels : IDisposable
         public void Commit(bool allowEmpty=false)
         {
             if(committed)throw new InvalidOperationException("Voxel upload batch already committed.");committed=true;
-            if(ParallelRepackEnabled&&Meshes.Count>1){var meshes=Meshes;RenderJobs.For(meshes.Count,i=>meshes[i].Prepare());}
+            if(ParallelRepackEnabled&&Meshes.Count>1){var meshes=Meshes;try{RenderJobs.For(meshes.Count,i=>meshes[i].Prepare());}finally{foreach(var mesh in meshes)mesh.ReleaseSource();}}
             Meshes.Clear();foreach(var update in Updates)update();Updates.Clear();
         }
     }
@@ -603,13 +617,30 @@ public sealed partial class VulkanVoxels : IDisposable
     private sealed unsafe class CellMesh
     {
         public VoxelGeometry Full;public MyVoxelMeshPartIndex[] Parts;public BoundingBox Bounds;public VoxelGeometry[] PartGeometry;Exception error;bool prepared;
+        // The game's copied cell data (validated by UpdateMesh): Prepare copies it to the native heap, so the copy runs in
+        // the parallel repack instead of serially in the clipmap update (about 0.2 ms a slow frame flying fast). Workers
+        // only read it; the owner disposes it (ReleaseSource), since the game's allocator records are not thread-safe.
+        // SE_VULKAN_VOXEL_PREPARE_COPY=0 copies in UpdateMesh.
+        public MyVoxelRenderCellData Source;public bool HasSource;
+        public void ReleaseSource(){if(!HasSource)return;HasSource=false;Source.Dispose();Source=default;}
+        unsafe void CopySource()
+        {
+            if(!HasSource||Full!=null)return;var data=Source;var full=new VoxelGeometry(data.VertexCount,data.IndexCount);
+            try
+            {
+                Buffer.MemoryCopy((void*)data.Vertices.Ptr,full.Vertices,full.VertexCount*24L,full.VertexCount*24L);
+                if(data.ShortIndices){var source=(ushort*)data.Indices.Ptr;var target=full.Indices;for(int i=0;i<full.IndexCount;++i)target[i]=source[i];}else Buffer.MemoryCopy((void*)data.Indices.Ptr,full.Indices,full.IndexCount*4L,full.IndexCount*4L);
+            }
+            catch{full.Dispose();throw;}
+            Full=full;
+        }
         [ThreadStatic]static int[] stamp,mapped;[ThreadStatic]static int generation;[ThreadStatic]static MyVertexFormatVoxelSingleData[] packed;
         public void Prepare()
         {
             if(prepared)return;
             try
             {
-                PartGeometry=new VoxelGeometry[Parts.Length];int vertexCount=Full.VertexCount,indexCount=Full.IndexCount;var vertices=Full.Vertices;var indices=Full.Indices;
+                CopySource();PartGeometry=new VoxelGeometry[Parts.Length];int vertexCount=Full.VertexCount,indexCount=Full.IndexCount;var vertices=Full.Vertices;var indices=Full.Indices;
                 for(int p=0;p<Parts.Length;p++)
                 {
                     var part=Parts[p];
@@ -632,11 +663,12 @@ public sealed partial class VulkanVoxels : IDisposable
                 }
                 Full?.Dispose();Full=null;
             }
-            catch(Exception e){error=e;Release();}
+            catch(Exception e){error=e;ReleaseGeometry();}
             prepared=true;
         }
         public void ThrowIfInvalid(){if(error!=null)System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();}
-        public void Release(){Full?.Dispose();Full=null;if(PartGeometry!=null)for(int p=0;p<PartGeometry.Length;p++){PartGeometry[p]?.Dispose();PartGeometry[p]=null;}}
+        void ReleaseGeometry(){Full?.Dispose();Full=null;if(PartGeometry!=null)for(int p=0;p<PartGeometry.Length;p++){PartGeometry[p]?.Dispose();PartGeometry[p]=null;}}
+        public void Release(){ReleaseSource();ReleaseGeometry();}
     }
     private sealed class Cell : IMyVoxelActorCell,IDisposable
     {
@@ -657,7 +689,14 @@ public sealed partial class VulkanVoxels : IDisposable
             try
             {
                 if(data.VertexCount<0||data.IndexCount<0||data.Vertices==null||data.Indices==null||data.Vertices.Size<data.VertexCount*24L||data.Indices.Size<data.IndexCount*(data.ShortIndices?2L:4L))throw new InvalidOperationException("Invalid copied voxel render data.");
-                parts=(MyVoxelMeshPartIndex[])data.Parts.Clone();full=new VoxelGeometry(data.VertexCount,data.IndexCount);
+                parts=(MyVoxelMeshPartIndex[])data.Parts.Clone();
+                if(PrepareCopyEnabled)
+                {
+                    if(updateBatch==null)updateBatch=new Batch();if(!(updateBatch is Batch owned))throw new InvalidOperationException("Foreign voxel upload batch.");
+                    var deferred=new CellMesh{Parts=parts,Bounds=bounds,Source=data,HasSource=true};data=default;owned.Meshes.Add(deferred);
+                    owned.Updates.Add(()=>Actor.Change(()=>Apply(deferred)));return;
+                }
+                full=new VoxelGeometry(data.VertexCount,data.IndexCount);
                 Buffer.MemoryCopy((void*)data.Vertices.Ptr,full.Vertices,full.VertexCount*24L,full.VertexCount*24L);
                 if(data.ShortIndices){var source=(ushort*)data.Indices.Ptr;var target=full.Indices;for(int i=0;i<full.IndexCount;++i)target[i]=source[i];}else Buffer.MemoryCopy((void*)data.Indices.Ptr,full.Indices,full.IndexCount*4L,full.IndexCount*4L);
             }
@@ -670,7 +709,7 @@ public sealed partial class VulkanVoxels : IDisposable
         private void Apply(CellMesh mesh)
         {
             if(dead||Actor.Dead){mesh.Release();return;}var uploaded=new List<Part>();var parts=mesh.Parts;var bounds=mesh.Bounds;
-            mesh.Prepare();mesh.ThrowIfInvalid();
+            mesh.Prepare();mesh.ReleaseSource();mesh.ThrowIfInvalid();
             if(!BatchEnabled&&(Parts.Count!=0||Array.Exists(parts,part=>part.IndexCount!=0)))Actor.Scene.BeforeResourceChange();
             try
             {

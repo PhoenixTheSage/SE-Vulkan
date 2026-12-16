@@ -2,6 +2,17 @@
 
 ## Planet-hold steady frame against DX11 — 2026-12-14
 
+Voxel step cuts (2026-12-16; all three on against `FOLIAGE_RAW_PACKETS=0;VOXEL_FLUSH_JOIN=1;VOXEL_PREPARE_COPY=0`, two interleaved pairs):
+
+| | on (default) | off |
+|---|---|---|
+| planet-1500 median | 3.08 / 3.08 ms | 3.14 / 3.16 ms |
+| planet-1500 gen-1 collections | 71 / 64 | 102 / 93 |
+| planet-1500 GC pause | 1.23 / 1.24 s | 1.34 / 1.37 s |
+| planet-hold median | 1.90 / 1.87 ms | 1.92 / 1.89 ms |
+
+CPU detail, planet-1500: voxel draw step 0.633 → 0.355 ms, emission 0.436 → 0.168 ms, foliage draws 0.257 → 0.040 ms, foliage flush 0.161 → 0.073 ms, allocation 126 → 7.5 KB a frame. Synchronization-validated planet run: only the 16 known load-time voxel-array messages. Environment 63/63 (raw foliage packets match the marshalled packets byte for byte and draw the same pixels), Voxel 96, WorldPass 551, CTest 28/28. A clipmap update moved to a worker during the actor traversal was measured slower (planet-1500 3.43/3.34 vs 3.21/3.14 ms) and dropped.
+
 Foliage template descriptor sets (2026-12-16; `SE_VULKAN_FOLIAGE_SET_TEMPLATE`, two interleaved pairs, recorder laps on planet-1500):
 
 | | template (default) | per draw (`=0`) |

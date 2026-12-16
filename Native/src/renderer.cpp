@@ -655,7 +655,7 @@ struct Renderer {uint32_t recipe_generation=1;
     // Wait census (only with SE_VULKAN_PIPELINE_REPORT): native frame address -> waits, microseconds.
     bool pipeline_census=std::getenv("SE_VULKAN_PIPELINE_REPORT")!=nullptr;std::map<void*,std::pair<uint64_t,uint64_t>> pipelined_wait_sites;
     // Census only: ordinary calls by return frame: calls, us, us while an async present was in flight.
-    std::map<void*,std::array<uint64_t,3>> call_sites;std::map<void*,std::array<uint64_t,4>> gap_sites;
+    std::map<void*,std::array<uint64_t,3>> call_sites;std::map<void*,std::array<uint64_t,4>> gap_sites,gap_waited_sites;
     // Phase census (Plan 3 milestone 3, with SE_VULKAN_PIPELINE_REPORT): every native call, keyed by the calling
     // thread's census phase (sevk_set_census_phase; 0 = untagged, not counted), to list what each build stage calls.
     static inline thread_local uint32_t tl_census_phase=0;std::mutex phase_sites_mutex;std::map<std::pair<void*,uint32_t>,uint64_t> phase_sites;
@@ -2917,9 +2917,9 @@ template<class Fn> int32_t call(void* context, Fn&& fn) {
 #if defined(_WIN32)
         if(renderer->pipeline_census){bool presenting=renderer->present_pending&&renderer->present_stage.pending();auto at=std::chrono::steady_clock::now();
             // Census: calls between a recording's end and the next launch (the recorder's idle gap), with start offset.
-            bool gap=renderer->gap_open&&renderer->last_record_end.time_since_epoch().count();uint64_t gap_start=gap?uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(at-renderer->last_record_end).count()):0;if(gap_start>5000)gap=false;int32_t result=fn(*renderer);
+            bool gap=renderer->gap_open&&renderer->last_record_end.time_since_epoch().count(),waited_frame=renderer->tl_waited_frame;uint64_t gap_start=gap?uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(at-renderer->last_record_end).count()):0;if(gap_start>5000)gap=false;int32_t result=fn(*renderer);
             uint64_t us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-at).count());void* frames[4]{};CaptureStackBackTrace(0,4,frames,nullptr);
-            for(void* frame:frames){auto& site=renderer->call_sites[frame];++site[0];site[1]+=us;if(presenting)site[2]+=us;if(gap){auto& g=renderer->gap_sites[frame];++g[0];g[1]+=gap_start;g[2]+=us;g[3]+=gap_entry>=0&&gap_entry<=int64_t(gap_start)?uint64_t(gap_entry):gap_start;}}return result;}
+            for(void* frame:frames){auto& site=renderer->call_sites[frame];++site[0];site[1]+=us;if(presenting)site[2]+=us;if(gap){for(auto* sites:{&renderer->gap_sites,waited_frame?&renderer->gap_waited_sites:nullptr})if(sites){auto& g=(*sites)[frame];++g[0];g[1]+=gap_start;g[2]+=us;g[3]+=gap_entry>=0&&gap_entry<=int64_t(gap_start)?uint64_t(gap_entry):gap_start;}}}return result;}
 #endif
         return fn(*renderer); }
     catch (const std::exception& e) { global_error = e.what(); return -1; }
@@ -3237,9 +3237,10 @@ void SEVK_CALL sevk_destroy(void* context) { if (active_context == context) acti
             {std::map<std::pair<std::string,uint32_t>,uint64_t> phases;if(symbols){alignas(SYMBOL_INFO) char pb[sizeof(SYMBOL_INFO)+256]{};auto* pi=reinterpret_cast<SYMBOL_INFO*>(pb);
                 std::lock_guard lock(r->phase_sites_mutex);for(auto& [key,count]:r->phase_sites){pi->SizeOfStruct=sizeof(SYMBOL_INFO);pi->MaxNameLen=255;DWORD64 offset=0;if(SymFromAddr(process,DWORD64(key.first),&offset,pi)&&std::strncmp(pi->Name,"sevk_",5)==0)phases[{pi->Name,key.second}]+=count;}}
                 std::fprintf(f,",\"PhaseCallSites\":[");bool pf=true;for(auto& [key,count]:phases){std::fprintf(f,"%s{\"Export\":\"%s\",\"Phase\":%u,\"Calls\":%llu}",pf?"":",",key.first.c_str(),key.second,(unsigned long long)count);pf=false;}std::fprintf(f,"]");}
-            {std::map<std::string,std::array<uint64_t,4>> gaps;if(symbols){alignas(SYMBOL_INFO) char gb[sizeof(SYMBOL_INFO)+256]{};auto* gi=reinterpret_cast<SYMBOL_INFO*>(gb);
-                for(auto& [address,site]:r->gap_sites){gi->SizeOfStruct=sizeof(SYMBOL_INFO);gi->MaxNameLen=255;DWORD64 offset=0;if(SymFromAddr(process,DWORD64(address),&offset,gi)&&std::strncmp(gi->Name,"sevk_",5)==0){auto& e=gaps[gi->Name];for(int i=0;i<4;i++)e[i]+=site[i];}}}
-                std::fprintf(f,",\"GapSites\":[");bool gf=true;for(auto& [name,site]:gaps){std::fprintf(f,"%s{\"Export\":\"%s\",\"Calls\":%llu,\"EntryUs\":%llu,\"StartUs\":%llu,\"Us\":%llu}",gf?"":",",name.c_str(),(unsigned long long)site[0],(unsigned long long)site[3],(unsigned long long)site[1],(unsigned long long)site[2]);gf=false;}std::fprintf(f,"]");}
+            // GapWaitedSites: the same, only on frames whose launch thread waited for the recording (stage B ready).
+            for(auto [key,source]:{std::pair<const char*,decltype(&r->gap_sites)>{"GapSites",&r->gap_sites},{"GapWaitedSites",&r->gap_waited_sites}}){std::map<std::string,std::array<uint64_t,4>> gaps;if(symbols){alignas(SYMBOL_INFO) char gb[sizeof(SYMBOL_INFO)+256]{};auto* gi=reinterpret_cast<SYMBOL_INFO*>(gb);
+                for(auto& [address,site]:*source){gi->SizeOfStruct=sizeof(SYMBOL_INFO);gi->MaxNameLen=255;DWORD64 offset=0;if(SymFromAddr(process,DWORD64(address),&offset,gi)&&std::strncmp(gi->Name,"sevk_",5)==0){auto& e=gaps[gi->Name];for(int i=0;i<4;i++)e[i]+=site[i];}}}
+                std::fprintf(f,",\"%s\":[",key);bool gf=true;for(auto& [name,site]:gaps){std::fprintf(f,"%s{\"Export\":\"%s\",\"Calls\":%llu,\"EntryUs\":%llu,\"StartUs\":%llu,\"Us\":%llu}",gf?"":",",name.c_str(),(unsigned long long)site[0],(unsigned long long)site[3],(unsigned long long)site[1],(unsigned long long)site[2]);gf=false;}std::fprintf(f,"]");}
             std::fprintf(f,",\"CallSites\":[");bool first=true;for(auto& [name,site]:exports){std::fprintf(f,"%s{\"Export\":\"%s\",\"Calls\":%llu,\"Us\":%llu,\"PresentUs\":%llu}",first?"":",",name.c_str(),(unsigned long long)site[0],(unsigned long long)site[1],(unsigned long long)site[2]);first=false;}std::fprintf(f,"]");}
         if(symbols)SymCleanup(process);
 #endif

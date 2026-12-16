@@ -30,7 +30,7 @@ public sealed partial class Plugin
     static bool ProductCameraMode => CameraSweepEnabled||FlightEnabled;
 
     // Accumulator slots. Times in Stopwatch ticks, counts in calls; drained at every present.
-    enum Acc { Update, Draw, Plan, Apply, Dispose, Copy, Join, MatCreate, MatPrepare, Foliage, NativeUpload, NativeRemove, DropRecipes, RenderDraw, RenderPresent, GameUpdate, Count }
+    enum Acc { Update, Draw, Plan, Apply, Dispose, Copy, Join, MatCreate, MatPrepare, Foliage, NativeUpload, NativeRemove, DropRecipes, RenderDraw, RenderPresent, GameUpdate, FlushMessages, FlushMeshes, ClipmapUpdate, Count }
     static readonly long[] accTicks=new long[(int)Acc.Count],accCalls=new long[(int)Acc.Count];
     static readonly Dictionary<MethodBase,Acc> accOf=new();
     [ThreadStatic] static int voxelDepth;
@@ -71,6 +71,10 @@ public sealed partial class Plugin
         Time(AccessTools.Method(cell,"Apply"),Acc.Apply);
         Time(AccessTools.Method(cell,"Dispose"),Acc.Dispose);
         Time(AccessTools.Method(cell,"UpdateMesh"),Acc.Copy);
+        // Build-thread voxel update split: message replay (includes its mesh flush), mesh flushes, the game's clipmap update.
+        Time(AccessTools.Method(typeof(VulkanVoxels),"FlushMessages"),Acc.FlushMessages);
+        Time(AccessTools.Method(typeof(VulkanVoxels),"FlushMeshes"),Acc.FlushMeshes);
+        Time(AccessTools.Method(typeof(VRage.Voxels.Clipmap.MyVoxelClipmap),"Update"),Acc.ClipmapUpdate);
         Time(AccessTools.Method(typeof(VulkanVoxelMaterials),"Create"),Acc.MatCreate);
         Time(AccessTools.Method(typeof(VulkanVoxelMaterials),"Prepare"),Acc.MatPrepare);
         Time(AccessTools.Method(typeof(VulkanFoliage),"Generate"),Acc.Foliage);
@@ -124,7 +128,7 @@ public sealed partial class Plugin
             PublicationCostsMs=costs!=null&&legCosts!=null?costNames.Take(Math.Min(costs.Length,legCosts.Length)/2).Select((n,i)=>(n,calls:costs[i*2]-legCosts[i*2],ms:(costs[i*2+1]-legCosts[i*2+1])/1e6)).Where(x=>x.calls!=0).ToDictionary(x=>x.n,x=>new{Calls=x.calls,Ms=Math.Round(x.ms,1)}):null,
             VoxelCells=VoxelCellsLeg(),
             VoxelCalls=totals.Rows.Where(r=>(r.Phase.StartsWith("Voxel")||r.Phase.EndsWith("DirtyActors"))&&r.Calls>0).ToDictionary(r=>r.Phase,r=>Math.Round(r.Calls,1)),
-            MeanWallMs=totals.Rows.Where(r=>r.WallMs>=.05).OrderByDescending(r=>r.WallMs).ToDictionary(r=>r.Phase,r=>Math.Round(r.WallMs,3)),
+            MeanWallMs=totals.Rows.Where(r=>r.WallMs>=.005).OrderByDescending(r=>r.WallMs).ToDictionary(r=>r.Phase,r=>Math.Round(r.WallMs,3)),
             // Thread cycles (millions) and managed allocation (KB) per frame for the same phases: a phase far
             // above its cycles at the box's clock is mostly waiting.
             MeanMCycles=totals.Rows.Where(r=>r.WallMs>=.05&&r.CyclesAvailable).OrderByDescending(r=>r.WallMs).ToDictionary(r=>r.Phase,r=>Math.Round(r.CpuCycles/1e6,3)),

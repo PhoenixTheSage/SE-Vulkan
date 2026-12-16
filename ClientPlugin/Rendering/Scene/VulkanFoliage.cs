@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using ClientPlugin.Rendering.Content;
 using ClientPlugin.Rendering.Interop;
+using ClientPlugin.Rendering.Shaders;
 using VRage;
 using VRage.Import;
 using VRageMath;
@@ -26,7 +27,45 @@ public sealed class VulkanFoliage : IDisposable
     public float Distance=250,Density=1;
     public long GeneratedPoints {get;private set;}
     public VulkanFoliage(NativeBackend backend,VulkanTextureCache textures,VulkanVoxelMaterials materials){this.backend=backend;this.textures=textures;this.materials=materials;}
-    public void BeginFrame()=>packets.Clear();
+    public void BeginFrame(){packets.Clear();rawCount=0;}
+    // Packets go to native as SevkFoliageDraw bytes written here: a per-layout template of the object constants with
+    // only the matrix rows and dither written per draw. About 390 draws a frame each built a reflected buffer by field
+    // name (a new array) and were marshalled one by one. SE_VULKAN_FOLIAGE_RAW_PACKETS=0 builds them as before.
+    public static bool RawPacketsEnabled=Environment.GetEnvironmentVariable("SE_VULKAN_FOLIAGE_RAW_PACKETS")!="0";
+    public const int PacketBytes=168;const int ConstantsAt=40;
+    private byte[] raw=new byte[PacketBytes*512];private int rawCount;
+    private ShaderMetadata templateLayout;private PacketTemplate template;
+    public sealed class PacketTemplate {public byte[] Constants;public WorldConstants.MatrixRows Rows;public int Alpha;}
+    public static PacketTemplate Template(ShaderMetadata layout)
+    {
+        var bytes=WorldConstants.Object(layout,MatrixD.Identity,Vector3.One,Vector3.Zero,1,0);
+        if(bytes.Length!=128)throw new InvalidDataException("foliage object constants are not 128 bytes");
+        return new PacketTemplate{Constants=bytes,Rows=WorldConstants.ObjectRows(layout),Alpha=new ReflectedConstantBuffer(layout,"Object").OffsetOf("object_.custom_alpha")};
+    }
+    // Writes packet `index` of `raw` as the SevkFoliageDraw that WorldConstants.Object(layout,matrix,One,Zero,1,dither) would fill.
+    public static unsafe void WritePacket(byte[] raw,int index,PacketTemplate template,uint kind,ulong mesh,ulong color,ulong normal,MatrixD matrix,float dither)
+    {
+        if(raw.Length<(index+1)*PacketBytes)throw new ArgumentException("foliage packet bytes");
+        fixed(byte* bytes=raw)fixed(byte* source=template.Constants)
+        {
+            byte* p=bytes+index*PacketBytes;
+            *(uint*)p=PacketBytes;*(uint*)(p+4)=kind;*(ulong*)(p+8)=0;
+            *(ulong*)(p+16)=mesh;*(ulong*)(p+24)=color;*(ulong*)(p+32)=normal;
+            byte* c=p+ConstantsAt;Buffer.MemoryCopy(source,c,128,128);var rows=template.Rows;
+            float* r=(float*)(c+rows.Row0);r[0]=(float)matrix.M11;r[1]=(float)matrix.M21;r[2]=(float)matrix.M31;r[3]=(float)matrix.M41;
+            r=(float*)(c+rows.Row1);r[0]=(float)matrix.M12;r[1]=(float)matrix.M22;r[2]=(float)matrix.M32;r[3]=(float)matrix.M42;
+            r=(float*)(c+rows.Row2);r[0]=(float)matrix.M13;r[1]=(float)matrix.M23;r[2]=(float)matrix.M33;r[3]=(float)matrix.M43;
+            *(float*)(c+template.Alpha)=dither;
+        }
+    }
+    private void AddRaw(Material material,ulong mesh,MatrixD matrix,float dither)
+    {
+        var layout=backend.EnvironmentLayouts[4];
+        if(!ReferenceEquals(layout,templateLayout)){template=Template(layout);templateLayout=layout;}
+        if(raw.Length<(rawCount+1)*PacketBytes)Array.Resize(ref raw,raw.Length*2);
+        WritePacket(raw,rawCount,template,material.Kind,mesh,material.Color,material.Normal,matrix,dither);
+        rawCount++;
+    }
     // Set while voxel emission runs on a worker; see VulkanVoxelMaterials.OffOwner.
     internal bool OffOwner;
     internal Action BeforeResourceChange;
@@ -49,7 +88,7 @@ public sealed class VulkanFoliage : IDisposable
         try{backend.ApplyFoliage(pendingUploads,pendingRemoves);Flushes++;}
         finally{pendingUploads.Clear();pendingAt.Clear();pendingRemoves.Clear();}
     }
-    public void EndFrame(){Flush();backend.QueueFoliage(packets,table);}
+    public void EndFrame(){Flush();if(RawPacketsEnabled)backend.QueueFoliage(raw,rawCount,table);else backend.QueueFoliage(packets,table);}
     private Material Get(byte id)
     {
         if(resident.TryGetValue(id,out var cached)&&cached.Version==materials.Version)return cached;
@@ -81,7 +120,7 @@ public sealed class VulkanFoliage : IDisposable
     }
     public void Draw(List<Stream> streams,MatrixD matrix,float dither)
     {
-        foreach(var stream in streams){var material=Get(stream.Material);packets.Add(new NativeFoliageDraw{Size=168,Kind=material.Kind,Mesh=stream.Mesh,Color=material.Color,Normal=material.Normal,Constants=Shaders.WorldConstants.Object(backend.EnvironmentLayouts[4],matrix,Vector3.One,Vector3.Zero,1,dither)});}
+        foreach(var stream in streams){var material=Get(stream.Material);if(RawPacketsEnabled){AddRaw(material,stream.Mesh,matrix,dither);continue;}packets.Add(new NativeFoliageDraw{Size=168,Kind=material.Kind,Mesh=stream.Mesh,Color=material.Color,Normal=material.Normal,Constants=Shaders.WorldConstants.Object(backend.EnvironmentLayouts[4],matrix,Vector3.One,Vector3.Zero,1,dither)});}
     }
     public void Retire(List<Stream> streams)
     {
@@ -91,7 +130,7 @@ public sealed class VulkanFoliage : IDisposable
         foreach(var stream in streams){if(pendingAt.TryGetValue(stream.Mesh,out int at)){pendingUploads[at]=(stream.Mesh,null);pendingAt.Remove(stream.Mesh);}else pendingRemoves.Add(stream.Mesh);}
         streams.Clear();
     }
-    public void Clear(){Flush();packets.Clear();foreach(var m in resident.Values){backend.RemoveResource(5,m.Color);backend.RemoveResource(5,m.Normal);}resident.Clear();Array.Clear(table,0,table.Length);}
+    public void Clear(){Flush();packets.Clear();rawCount=0;foreach(var m in resident.Values){backend.RemoveResource(5,m.Color);backend.RemoveResource(5,m.Normal);}resident.Clear();Array.Clear(table,0,table.Length);}
     public void Dispose()=>Clear();
     // Source: FoliageStreaming.hlsl. Copy triangle distribution and Park-Miller
     // sequence once per replacement, avoiding Vulkan transform-feedback extensions.

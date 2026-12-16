@@ -46,6 +46,7 @@ public sealed partial class NativeBackend
         Check(EnvironmentApi.ApplyFoliage(context,foliageUploads,(uint)n,foliagePoints,(ulong)total,foliageRemoves,(uint)removes.Count),context);
     }
     public void QueueFoliage(List<NativeFoliageDraw> draws,byte[] materials)=>Check(EnvironmentApi.QueueFoliage(context,draws.ToArray(),(uint)draws.Count,materials,(uint)(materials?.Length??0)),context);
+    public void QueueFoliage(byte[] draws,int count,byte[] materials){if(draws.Length<count*168)throw new ArgumentException("foliage packet bytes");Check(EnvironmentApi.QueueFoliageRaw(context,draws,(uint)count,materials,(uint)(materials?.Length??0)),context);}
     private void ClearFoliagePackets(){if(WorldReady)Check(EnvironmentApi.QueueFoliage(context,null,0,null,0),context);}
     public NativeEnvironmentStats GetEnvironmentStats(){var result=new NativeEnvironmentStats{Size=(uint)Marshal.SizeOf(typeof(NativeEnvironmentStats)),AbiVersion=AbiVersion};Check(EnvironmentApi.Stats(context,ref result),context);return result;}
 }
@@ -75,13 +76,15 @@ internal sealed class EnvironmentFunctions
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int FoliageUploadFn(IntPtr ctx,ulong id,[In] NativeFoliagePoint[] points,uint count);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int FoliageApplyFn(IntPtr ctx,[In] NativeFoliageUpload[] uploads,uint count,[In] NativeFoliagePoint[] points,ulong pointCount,[In] ulong[] removes,uint removeCount);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int FoliageQueueFn(IntPtr ctx,[In] NativeFoliageDraw[] draws,uint count,byte[] table,uint bytes);
+    // The same entry point with packets already in SevkFoliageDraw layout (168 bytes each): the pinned bytes go as they are.
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int FoliageQueueRawFn(IntPtr ctx,[In] byte[] draws,uint count,byte[] table,uint bytes);
     internal readonly InitFn Init;internal readonly QueueFn Queue;internal readonly StatsFn Stats;
-    internal readonly FoliageUploadFn UploadFoliage;internal readonly FoliageQueueFn QueueFoliage;internal readonly FoliageApplyFn ApplyFoliage;
+    internal readonly FoliageUploadFn UploadFoliage;internal readonly FoliageQueueFn QueueFoliage;internal readonly FoliageQueueRawFn QueueFoliageRaw;internal readonly FoliageApplyFn ApplyFoliage;
     internal EnvironmentFunctions(Func<string,IntPtr> symbol)
     {
         T Get<T>(string name)where T:Delegate=>(T)Marshal.GetDelegateForFunctionPointer(symbol(name),typeof(T));
         Init=Get<InitFn>("sevk_init_environment");Queue=Get<QueueFn>("sevk_queue_environment");Stats=Get<StatsFn>("sevk_get_environment_stats");
-        UploadFoliage=Get<FoliageUploadFn>("sevk_upload_foliage");QueueFoliage=Get<FoliageQueueFn>("sevk_queue_foliage");ApplyFoliage=Get<FoliageApplyFn>("sevk_apply_foliage");
+        UploadFoliage=Get<FoliageUploadFn>("sevk_upload_foliage");QueueFoliage=Get<FoliageQueueFn>("sevk_queue_foliage");QueueFoliageRaw=Get<FoliageQueueRawFn>("sevk_queue_foliage");ApplyFoliage=Get<FoliageApplyFn>("sevk_apply_foliage");
     }
 }
 [StructLayout(LayoutKind.Sequential,Pack=8)] public struct NativeFoliageUpload {public ulong Id;public uint Count,Reserved;}

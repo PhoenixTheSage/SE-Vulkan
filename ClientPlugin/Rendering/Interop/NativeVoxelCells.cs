@@ -92,10 +92,25 @@ public sealed partial class NativeBackend
         ref var record=ref e.VoxelRecords[e.VoxelRecordCount++];record=default;return ref record;
     }
     bool voxelEmissionPending;
+    // Commits and removals are stage A's until it seals its frame: SealFrameEmission moves them into the frame's
+    // emission, which only that frame's stage B reads. One shared list was appended to by stage A (cell disposals in
+    // the clipmap update) while stage B copied and cleared it; a removal between the two was lost.
+    // A caller with no bound emission (one stage, tests) seals its own commits at the queue.
+    void SealVoxelCommits(FrameEmission e)
+    {
+        if(voxelCommits.Count==0)return;
+        if(e.VoxelParts.Count!=0&&voxelDefinedParts.Count!=0||e.VoxelDefinedParts.Count!=0&&voxelParts.Count!=0)throw new InvalidOperationException("Handle and defined voxel parts cannot share a queue.");
+        uint at=(uint)(voxelDefinedParts.Count!=0?e.VoxelDefinedParts.Count:e.VoxelParts.Count);
+        foreach(var commit in voxelCommits){var c=commit;if(c.PartCount!=0)c.PartOffset+=at;e.VoxelCommits.Add(c);}
+        e.VoxelParts.AddRange(voxelParts);e.VoxelDefinedParts.AddRange(voxelDefinedParts);
+        voxelCommits.Clear();voxelParts.Clear();voxelDefinedParts.Clear();
+    }
     // Stage B, after the world queue and before the stage report (the next stage A commits only after it).
     unsafe void QueueVoxelCells()
     {
-        var e=E;int records=e.VoxelRecordCount;e.VoxelRecordCount=0;
+        var e=E;if(boundEmission==null)SealVoxelCommits(e);
+        var voxelCommits=e.VoxelCommits;var voxelParts=e.VoxelParts;var voxelDefinedParts=e.VoxelDefinedParts;
+        int records=e.VoxelRecordCount;e.VoxelRecordCount=0;
         if(voxelCommits.Count==0&&records==0||voxelQueue==null)return;
         // Copied into arrays: net48 has no span over a List.
         if(commitArray.Length<voxelCommits.Count)commitArray=new NativeVoxelCommit[Math.Max(voxelCommits.Count,256)];voxelCommits.CopyTo(commitArray);

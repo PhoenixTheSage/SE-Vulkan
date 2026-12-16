@@ -39,6 +39,8 @@ public sealed partial class NativeBackend
         internal byte[][] RecycleBlocks=Array.Empty<byte[]>(),RecycleSpare=Array.Empty<byte[]>();
         // Resident voxel cells: this frame's drawn-cell records (NativeVoxelCells).
         internal NativeVoxelRecord[] VoxelRecords=Array.Empty<NativeVoxelRecord>();internal int VoxelRecordCount;
+        // The cell commits and removals stage A sealed into this frame (NativeVoxelCells.SealVoxelCommits).
+        internal readonly List<NativeVoxelCommit> VoxelCommits=new();internal readonly List<NativeVoxelPart> VoxelParts=new();internal readonly List<NativeVoxelDefinedPart> VoxelDefinedParts=new();
         internal readonly List<MainOwnerOrder> ResidentSets=new();internal readonly List<uint> ResidentRemovals=new();
     }
     [ThreadStatic]static FrameEmission boundEmission;
@@ -65,7 +67,10 @@ public sealed partial class NativeBackend
     [System.Runtime.InteropServices.UnmanagedFunctionPointer(System.Runtime.InteropServices.CallingConvention.Cdecl)]delegate int ContextToggleFn(IntPtr ctx,uint value);
     [System.Runtime.InteropServices.UnmanagedFunctionPointer(System.Runtime.InteropServices.CallingConvention.Cdecl)]delegate int ContextOnlyFn(IntPtr ctx);
     ContextToggleFn buildCapture,buildStages;ContextOnlyFn replayCapture,sealCapture;
-    public void SetBuildCapture(bool enable){buildCapture??=(ContextToggleFn)System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer(GetSymbol("sevk_set_build_capture"),typeof(ContextToggleFn));Check(buildCapture(context,enable?1u:0u),context);}
+    public void SetBuildCapture(bool enable){buildCapture??=(ContextToggleFn)System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer(GetSymbol("sevk_set_build_capture"),typeof(ContextToggleFn));Check(buildCapture(context,enable?1u:0u),context);buildCapturing=enable;}
+    // The calling thread is a capturing stage A: its deferrable calls replay in its stage B, after the previous one.
+    [ThreadStatic]static bool buildCapturing;
+    public bool BuildCapturing=>buildCapturing;
     public void ReplayBuildCapture(){replayCapture??=(ContextOnlyFn)System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer(GetSymbol("sevk_replay_build_capture"),typeof(ContextOnlyFn));Check(replayCapture(context),context);}
     // Stage B reports its captured frame's world queued; the next stage A's first scene-changing call waits for it.
     public void StageQueued(){stageQueued??=(ContextOnlyFn)System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer(GetSymbol("sevk_stage_queued"),typeof(ContextOnlyFn));Check(stageQueued(context),context);}
@@ -77,7 +82,7 @@ public sealed partial class NativeBackend
     internal void SealFrameEmission(){
         var e=E;e.ResidentSets.Clear();e.ResidentRemovals.Clear();
         foreach(var entry in residentSets)e.ResidentSets.Add(new MainOwnerOrder{Owner=entry.Key,Group=entry.Value});
-        foreach(uint owner in residentRemovals)e.ResidentRemovals.Add(owner);residentSets.Clear();residentRemovals.Clear();}
+        foreach(uint owner in residentRemovals)e.ResidentRemovals.Add(owner);residentSets.Clear();residentRemovals.Clear();SealVoxelCommits(e);}
     // Ends stage A's capture: its calls wait, in frame order, for that frame's stage B to replay them.
     public void SealBuildCapture(){sealCapture??=(ContextOnlyFn)System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer(GetSymbol("sevk_seal_build_capture"),typeof(ContextOnlyFn));Check(sealCapture(context),context);}
     // Two build stages (Plan 3 milestone 5): queue-time pass snapshots per submission and lazily opened upload batches.
