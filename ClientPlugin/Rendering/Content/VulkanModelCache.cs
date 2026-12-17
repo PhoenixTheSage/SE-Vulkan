@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using ClientPlugin.Diagnostics;
 using ClientPlugin.Rendering.Interop;
 using VRage.Import;
 using VRageMath;
@@ -76,16 +77,22 @@ namespace ClientPlugin.Rendering.Content
             ParsedModel parsed = null;
             try
             {
-                parsed = prefetched.TryRemove(key, out var pending) ? pending.GetAwaiter().GetResult() : Parse(path, scale);
+                using (RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.ModelParse))
+                    parsed = prefetched.TryRemove(key, out var pending) ? pending.GetAwaiter().GetResult() : Parse(path, scale);
                 var model = parsed.Model;
-                if (backend.WorldReady) UploadWorldModel(model, parsed.Tangents, parsed.Bitangents, parsed.Normals);
-                else foreach (var part in model.Parts) backend.UploadMesh(part.Mesh, model.Vertices, part.Indices);
+                using (RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.ModelUpload))
+                {
+                    if (parsed.Vertices != IntPtr.Zero) UploadPrepared(model, parsed);
+                    else if (backend.WorldReady) UploadWorldModel(model, parsed.Tangents, parsed.Bitangents, parsed.Normals);
+                    else foreach (var part in model.Parts) backend.UploadMesh(part.Mesh, model.Vertices, part.Indices);
+                }
                 models.Add(key, model);
                 if (PrefetchLodModels && backend.WorldReady && model.LodDescriptors.Length > 0) PrefetchLods(model);
                 return model;
             }
             catch (Exception error)
             {
+                parsed?.Dispose();
                 Release(parsed?.Model);
                 models[key] = null;
                 LoadFailed?.Invoke(path, error);
@@ -97,7 +104,63 @@ namespace ClientPlugin.Rendering.Content
         // root now parses its LOD files on the thread pool; the first GetLod only uploads them (native uploads stay on
         // the threads that own them). SE_VULKAN_PREFETCH_LODS=0 loads LODs on first use.
         static readonly bool PrefetchLodModels = Environment.GetEnvironmentVariable("SE_VULKAN_PREFETCH_LODS") != "0";
-        private sealed class ParsedModel { public VulkanModel Model; public Byte4[] Tangents, Bitangents, Normals; }
+        // A prefetched model also carries its shared world stream, built and compacted on the thread pool: the 33 ms a
+        // rock LOD's first use spent on the build thread was this vertex build and compaction, not the native copy.
+        private sealed class ParsedModel
+        {
+            public VulkanModel Model; public Byte4[] Tangents, Bitangents, Normals;
+            public IntPtr Vertices, Indices; public int Count, Used, Total;
+            public void Dispose()
+            {
+                var v = System.Threading.Interlocked.Exchange(ref Vertices, IntPtr.Zero); if (v != IntPtr.Zero) Marshal.FreeHGlobal(v);
+                var i = System.Threading.Interlocked.Exchange(ref Indices, IntPtr.Zero); if (i != IntPtr.Zero) Marshal.FreeHGlobal(i);
+            }
+        }
+        // The CPU half of a shared native upload, for any thread: world vertices, the concatenated part indices and
+        // their compaction. Falls back to the upload-time path for skinned or managed-stream models.
+        private unsafe ParsedModel PrepareStreams(ParsedModel parsed)
+        {
+            var model = parsed.Model;
+            if (!NativeModelStreams || !backend.SharedModelGeometryEnabled || model.Parts.Count == 0 || (model.BlendWeights != null && model.BlendWeights.Length != 0)) return parsed;
+            int count = model.Vertices.Length / 8, total = 0; foreach (var part in model.Parts) total = checked(total + part.Indices.Length);
+            IntPtr source = Marshal.AllocHGlobal(checked((IntPtr)((long)Math.Max(1, count) * sizeof(NativeWorldVertex)))), indices = IntPtr.Zero, target = IntPtr.Zero;
+            try
+            {
+                BuildWorldVertices(model, parsed.Tangents, parsed.Bitangents, parsed.Normals, (NativeWorldVertex*)source);
+                model.WorldVertices = null;
+                indices = Marshal.AllocHGlobal(checked((IntPtr)((long)Math.Max(1, total) * 4)));
+                int at = 0; foreach (var part in model.Parts) { part.IndexStart = (uint)at; fixed (uint* p = part.Indices) Buffer.MemoryCopy(p, (uint*)indices + at, (long)part.Indices.Length * 4, (long)part.Indices.Length * 4); at += part.Indices.Length; }
+                int used = count;
+                if (compactGeometry)
+                {
+                    target = Marshal.AllocHGlobal(checked((IntPtr)((long)Math.Max(1, count) * sizeof(NativeWorldVertex))));
+                    used = WorldMeshGeometry.CompactInto((NativeWorldVertex*)source, count, (uint*)indices, total, (NativeWorldVertex*)target);
+                    Marshal.FreeHGlobal(source); source = target; target = IntPtr.Zero;
+                }
+                parsed.Vertices = source; parsed.Indices = indices; parsed.Count = count; parsed.Used = used; parsed.Total = total;
+                source = IntPtr.Zero; indices = IntPtr.Zero;
+                return parsed;
+            }
+            finally
+            {
+                if (source != IntPtr.Zero) Marshal.FreeHGlobal(source);
+                if (indices != IntPtr.Zero) Marshal.FreeHGlobal(indices);
+                if (target != IntPtr.Zero) Marshal.FreeHGlobal(target);
+            }
+        }
+        // The native half: copy the prepared stream and register each part's range (as UploadWorldParts does).
+        private unsafe void UploadPrepared(VulkanModel model, ParsedModel parsed)
+        {
+            try
+            {
+                model.SharedMesh = AllocateMesh();
+                backend.UploadWorldMesh(model.SharedMesh, (NativeWorldVertex*)parsed.Vertices, parsed.Used, (uint*)parsed.Indices, parsed.Total);
+                foreach (var part in model.Parts) backend.RegisterWorldMeshRange(part.Mesh, model.SharedMesh, part.IndexStart, (uint)part.Indices.Length);
+                model.ExpandedVertexBytes = (long)parsed.Count * 80 * model.Parts.Count; expandedVertexBytes += model.ExpandedVertexBytes;
+                model.UploadedVertexBytes = parsed.Used * 80L; uploadedVertexBytes += model.UploadedVertexBytes; model.IndexBytes = parsed.Total * 4L; indexBytes += model.IndexBytes;
+            }
+            finally { parsed.Dispose(); }
+        }
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, System.Threading.Tasks.Task<ParsedModel>> prefetched = new System.Collections.Concurrent.ConcurrentDictionary<string, System.Threading.Tasks.Task<ParsedModel>>();
         private void PrefetchLods(VulkanModel root)
         {
@@ -108,7 +171,7 @@ namespace ClientPlugin.Rendering.Content
                 if (string.IsNullOrWhiteSpace(path)) continue;
                 string key = path + "@" + scale.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
                 if (models.ContainsKey(key) || prefetched.ContainsKey(key)) continue;
-                var task = System.Threading.Tasks.Task.Run(() => Parse(path, scale));
+                var task = System.Threading.Tasks.Task.Run(() => PrepareStreams(Parse(path, scale)));
                 task.ContinueWith(t => _ = t.Exception, System.Threading.Tasks.TaskContinuationOptions.OnlyOnFaulted);
                 prefetched[key] = task;
             }
@@ -434,7 +497,7 @@ namespace ClientPlugin.Rendering.Content
             model.ExpandedVertexBytes=model.UploadedVertexBytes=model.IndexBytes=model.SkinVertexBytes=model.SkinIndexBytes=0;
         }
 
-        public void Clear() { lock (gate) { prefetched.Clear(); FlushReleases(); foreach (var model in models.Values) Release(model); models.Clear(); } }
+        public void Clear() { lock (gate) { foreach (var pending in prefetched.Values) pending.ContinueWith(t => t.Result.Dispose(), System.Threading.Tasks.TaskContinuationOptions.OnlyOnRanToCompletion); prefetched.Clear(); FlushReleases(); foreach (var model in models.Values) Release(model); models.Clear(); } }
         // Frame split (milestone 6): a runtime model replaced during Apply may still be drawn by the frame Build is
         // assembling, so its native meshes are released at the hand-off, once that Build has joined.
         public bool DeferReleases;
