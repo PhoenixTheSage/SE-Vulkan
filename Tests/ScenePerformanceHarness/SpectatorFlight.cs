@@ -56,7 +56,7 @@ public sealed partial class Plugin
         // Whole-frame attribution: renderer Draw and Present bodies on the render thread, and the
         // game's update-thread tick (summed and max since the previous present).
         void Wall(MethodBase method,Acc slot){if(method==null)throw new Exception("Flight hook target missing for "+slot);accOf[method]=slot;
-            harmony.Patch(method,prefix:new HarmonyMethod(typeof(Plugin),nameof(AccBegin)),postfix:new HarmonyMethod(typeof(Plugin),nameof(AccEnd)));}
+            PatchSlot(method,slot);}
         Wall(AccessTools.Method(renderer,"Draw"),Acc.RenderDraw);
         Wall(AccessTools.Method(renderer,"Present"),Acc.RenderPresent);
         Wall(AccessTools.Method(typeof(MySandboxGame),"Update"),Acc.GameUpdate);
@@ -64,7 +64,7 @@ public sealed partial class Plugin
         voxelsFieldFlight=AccessTools.Field(typeof(MyVulkanRender),"voxels");
         var cell=AccessTools.Inner(typeof(VulkanVoxels),"Cell");
         void Time(MethodBase method,Acc slot){if(method==null)throw new Exception("Flight hook target missing for "+slot);accOf[method]=slot;
-            harmony.Patch(method,prefix:new HarmonyMethod(typeof(Plugin),nameof(AccBegin)),postfix:new HarmonyMethod(typeof(Plugin),nameof(AccEnd)));}
+            PatchSlot(method,slot);}
         Time(AccessTools.Method(typeof(VulkanVoxels),"Update"),Acc.Update);
         Time(AccessTools.Method(typeof(VulkanVoxels),"Draw"),Acc.Draw);
         Time(AccessTools.Method(typeof(VulkanVoxels),"BeginPlan"),Acc.Plan);
@@ -88,16 +88,36 @@ public sealed partial class Plugin
         var track=AccessTools.Method(typeof(VulkanScene),"TrackGpuVisibleActor");var drop=AccessTools.Method(typeof(VulkanScene),"RemoveGpuActor");
         if(track!=null&&drop!=null){harmony.Patch(track,prefix:new HarmonyMethod(typeof(Plugin),nameof(GpuActorAdded)));harmony.Patch(drop,prefix:new HarmonyMethod(typeof(Plugin),nameof(GpuActorRemoved)));}
     }
-    static void AccBegin(MethodBase __originalMethod,out long __state)
+    // Each slot patches with its own closed SlotHook<T> class: Harmony's __originalMethod argument built a new
+    // MethodBase on every call, about 160 MB over a 1500 m/s leg in the Vulkan process alone (the voxel cell hooks
+    // run thousands of times a frame), which inflated its gen-0 and gen-1 counts against DX11.
+    interface ISlotTag{Acc Slot{get;}}
+    static class SlotHook<T> where T:struct,ISlotTag
     {
-        var slot=accOf[__originalMethod];
+        static readonly Acc Slot=default(T).Slot;
+        public static void Begin(out long __state)=>AccBegin(Slot,out __state);
+        public static void End(long __state)=>AccEnd(Slot,__state);
+    }
+    struct TagUpdate:ISlotTag{public Acc Slot=>Acc.Update;} struct TagDraw:ISlotTag{public Acc Slot=>Acc.Draw;} struct TagPlan:ISlotTag{public Acc Slot=>Acc.Plan;}
+    struct TagApply:ISlotTag{public Acc Slot=>Acc.Apply;} struct TagDispose:ISlotTag{public Acc Slot=>Acc.Dispose;} struct TagCopy:ISlotTag{public Acc Slot=>Acc.Copy;}
+    struct TagJoin:ISlotTag{public Acc Slot=>Acc.Join;} struct TagMatCreate:ISlotTag{public Acc Slot=>Acc.MatCreate;} struct TagMatPrepare:ISlotTag{public Acc Slot=>Acc.MatPrepare;}
+    struct TagFoliage:ISlotTag{public Acc Slot=>Acc.Foliage;} struct TagDropRecipes:ISlotTag{public Acc Slot=>Acc.DropRecipes;} struct TagRenderDraw:ISlotTag{public Acc Slot=>Acc.RenderDraw;}
+    struct TagRenderPresent:ISlotTag{public Acc Slot=>Acc.RenderPresent;} struct TagGameUpdate:ISlotTag{public Acc Slot=>Acc.GameUpdate;} struct TagFlushMessages:ISlotTag{public Acc Slot=>Acc.FlushMessages;}
+    struct TagFlushMeshes:ISlotTag{public Acc Slot=>Acc.FlushMeshes;} struct TagClipmapUpdate:ISlotTag{public Acc Slot=>Acc.ClipmapUpdate;}
+    static readonly Dictionary<Acc,Type> slotTags=new(){{Acc.Update,typeof(TagUpdate)},{Acc.Draw,typeof(TagDraw)},{Acc.Plan,typeof(TagPlan)},{Acc.Apply,typeof(TagApply)},{Acc.Dispose,typeof(TagDispose)},
+        {Acc.Copy,typeof(TagCopy)},{Acc.Join,typeof(TagJoin)},{Acc.MatCreate,typeof(TagMatCreate)},{Acc.MatPrepare,typeof(TagMatPrepare)},{Acc.Foliage,typeof(TagFoliage)},{Acc.DropRecipes,typeof(TagDropRecipes)},
+        {Acc.RenderDraw,typeof(TagRenderDraw)},{Acc.RenderPresent,typeof(TagRenderPresent)},{Acc.GameUpdate,typeof(TagGameUpdate)},{Acc.FlushMessages,typeof(TagFlushMessages)},{Acc.FlushMeshes,typeof(TagFlushMeshes)},{Acc.ClipmapUpdate,typeof(TagClipmapUpdate)}};
+    void PatchSlot(MethodBase method,Acc slot){var hook=typeof(SlotHook<>).MakeGenericType(slotTags[slot]);
+        harmony.Patch(method,prefix:new HarmonyMethod(hook.GetMethod("Begin")),postfix:new HarmonyMethod(hook.GetMethod("End")));}
+    static void AccBegin(Acc slot,out long __state)
+    {
         if(slot<=Acc.Plan)voxelDepth++;
         if(slot==Acc.Update){nativeIndex[0]=0;nativeIndex[1]=0;}
         __state=Stopwatch.GetTimestamp();
     }
-    static void AccEnd(MethodBase __originalMethod,long __state)
+    static void AccEnd(Acc slot,long __state)
     {
-        long elapsed=Stopwatch.GetTimestamp()-__state;var slot=accOf[__originalMethod];
+        long elapsed=Stopwatch.GetTimestamp()-__state;
         if(slot<=Acc.Plan)voxelDepth--;
         if(slot==Acc.Join&&voxelDepth<=0)return;
         Interlocked.Add(ref accTicks[(int)slot],elapsed);Interlocked.Increment(ref accCalls[(int)slot]);
@@ -105,7 +125,9 @@ public sealed partial class Plugin
     }
     static long gameUpdateMax;
     static readonly Dictionary<string,long[]> gpuChurn=new();
-    static string ActorModel(object data){var model=Traverse.Create(data).Field("Model").GetValue();return model==null?"(none)":Traverse.Create(model).Field("Name").GetValue<string>()??"(unnamed)";}
+    static readonly Dictionary<Type,FieldInfo> modelFields=new(),nameFields=new();
+    static FieldInfo CachedField(Dictionary<Type,FieldInfo> cache,Type type,string name){lock(cache){if(!cache.TryGetValue(type,out var field))cache[type]=field=AccessTools.Field(type,name);return field;}}
+    static string ActorModel(object data){var model=CachedField(modelFields,data.GetType(),"Model")?.GetValue(data);return model==null?"(none)":CachedField(nameFields,model.GetType(),"Name")?.GetValue(model) as string??"(unnamed)";}
     static void Churn(object data,int which){if(!flightRecording)return;string name;try{name=ActorModel(data);}catch{name="?";}lock(gpuChurn){if(!gpuChurn.TryGetValue(name,out var c))gpuChurn[name]=c=new long[2];c[which]++;}}
     static void GpuActorAdded(object data)=>Churn(data,0);
     static void GpuActorRemoved(object data){if(Traverse.Create(data).Field("GpuHandle").GetValue<ulong>()!=0)Churn(data,1);}
@@ -353,7 +375,7 @@ public sealed partial class Plugin
         if(flightWindowLeg!=(leg.Record?leg.Name:null)){CloseFlightWindow();if(leg.Record){flightWindow.Reset();flightWindowLeg=leg.Name;lock(gpuChurn)gpuChurn.Clear();
             try{voxelCellsAt=VoxelCellsSnapshot();}catch(Exception e)when(e is MissingMemberException||e is TypeLoadException){voxelCellsAt=null;}
             var backend=(flightRenderer==null?null:BackendField?.GetValue(flightRenderer)) as ClientPlugin.Rendering.Interop.NativeBackend;try{legTopology=backend?.GetGpuTopologyCounts();legCosts=backend?.GetGpuCpuCosts();}catch{legTopology=legCosts=null;}}}
-        flightPhase=leg.Name;flightRecording=leg.Record;ResidentAb(leg,t);LegShot(leg,t);Dx11GpuFrames(leg);FlightTimingReports(leg);
+        flightPhase=leg.Name;flightRecording=leg.Record;AllocationSampler.Start();AllocationSampler.Leg=leg.Record?leg.Name:null;ResidentAb(leg,t);LegShot(leg,t);Dx11GpuFrames(leg);FlightTimingReports(leg);
         var (position,forward,up)=leg.At(t);
         MySpectator.Static.Position=position;MySpectator.Static.SetTarget(position+forward,up);
     }
@@ -387,7 +409,7 @@ public sealed partial class Plugin
         File.WriteAllText(Path.Combine(reports,"flight-frames.csv"),csv.ToString());
         var buckets=new List<object>();string[] labels={"0","1-9","10-99","100-999","1000-4999","5000+"};
         for(int which=0;which<2;which++)for(int b=0;b<6;b++)buckets.Add(new{Call=which==0?"upload_voxel_mesh":"remove_world_mesh",IndexInUpdate=labels[b],Calls=bucketCalls[which,b],MeanUs=bucketCalls[which,b]==0?0:bucketTicks[which,b]*1e6/Stopwatch.Frequency/bucketCalls[which,b]});
-        File.WriteAllText(Path.Combine(reports,"flight-phases.json"),JsonSerializer.Serialize(flightPhaseLegs,sweepJson));
+        File.WriteAllText(Path.Combine(reports,"flight-phases.json"),JsonSerializer.Serialize(flightPhaseLegs,sweepJson));AllocationSampler.Leg=null;AllocationSampler.Write(reports);
         File.WriteAllText(Path.Combine(reports,"flight-native.json"),JsonSerializer.Serialize(buckets,sweepJson));
         if(expected=="Vulkan")File.WriteAllText(Path.Combine(reports,"vulkan-status.txt"),ClientPlugin.Diagnostics.VulkanDiagnostics.Report());
         File.WriteAllText(Path.Combine(reports,"result.json"),JsonSerializer.Serialize(new{SpectatorFlight=true,Frames=rows.Length,Backend=expected,Scope="Scripted spectator flight; per-present intervals with voxel work drained at each present. Renderer defaults kept."},sweepJson));

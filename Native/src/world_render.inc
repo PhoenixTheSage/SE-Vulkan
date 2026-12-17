@@ -388,6 +388,8 @@ struct OldMainCounts{uint64_t commands{},groups{},packets{};};
 // A phase recorded ahead on workers (start_old_main_ahead); record_old_main joins and executes it.
 struct OldMainAhead{bool active{};uint32_t workers{},color_count{};std::vector<OldMainEntry> entries;std::array<VkCommandBuffer,4> secondaries{};std::array<OldMainCounts,4> counts{};sevk_jobs::Group jobs;};
 std::array<OldMainAhead,4> old_main_ahead;bool main_selection_ahead=false;
+static bool old_entry_less(const OldMainEntry& a,const OldMainEntry& b){if(a.order.valid!=b.order.valid)return a.order.valid<b.order.valid;return a.order.valid&&a.order.key<b.order.key;}
+uint64_t old_main_merge_fallbacks=0;
 void old_main_entries(uint32_t phase,std::vector<OldMainEntry>& entries){entries.clear();
     const auto& selection=world.current().main_selection;const auto* plan=world.indirect_stats.enabled?&world.current().indirect_plans[0]:nullptr;
     auto managed=[&](uint32_t draw,uint32_t index){const auto& d=world.current().draws[draw];if(world_main_phase(d.packet.pipeline,d.packet.flags)==phase)entries.push_back({d.old_order,0,index});};
@@ -399,7 +401,34 @@ void old_main_entries(uint32_t phase,std::vector<OldMainEntry>& entries){entries
             if(!input.old||main_geometry_phase(true,world_cutout(input.main_pipeline),world_cutout(input.main_pipeline)?world_decal_technique_order(input.main_pipeline):0u)!=phase)continue;
             entries.push_back({gpu_resident.published?gpu_resident.upload.source.batches.at(b).old_order:SevkOldPartOrder{},1,b});}
     }}
-    std::stable_sort(entries.begin(),entries.end(),[](const OldMainEntry& a,const OldMainEntry& b){if(a.order.valid!=b.order.valid)return a.order.valid<b.order.valid;return a.order.valid&&a.order.key<b.order.key;});
+    std::stable_sort(entries.begin(),entries.end(),old_entry_less);
+}
+// All four phases in one pass (SE_VULKAN_OLD_MAIN_MERGE=0 builds each phase alone): the selection follows the draw
+// sort, which within a stock phase orders by key validity and key exactly as old_entry_less does, so each phase's
+// managed entries arrive sorted. Only the GPU-resident batches are sorted, then merged in stably after them, which is
+// the order stable_sort gave the whole list. A managed list that is not sorted falls back to stable_sort.
+void old_main_entries_all(const std::array<std::vector<OldMainEntry>*,4>& out){
+    static const bool merged=env_flag("SE_VULKAN_OLD_MAIN_MERGE",true);
+    if(!merged){for(uint32_t p=0;p<4;++p)old_main_entries(p,*out[p]);return;}
+    for(auto* entries:out)entries->clear();
+    const auto& selection=world.current().main_selection;const auto* plan=world.indirect_stats.enabled?&world.current().indirect_plans[0]:nullptr;
+    auto managed=[&](uint32_t draw,uint32_t index){const auto& d=world.current().draws[draw];uint32_t phase=world_main_phase(d.packet.pipeline,d.packet.flags);if(phase<4)out[phase]->push_back({d.old_order,0,index});};
+    if(plan){for(uint32_t i=0;i<plan->runs.size();i++)managed(selection[plan->runs[i].selection_start],i);}else for(uint32_t i=0;i<selection.size();i++)managed(selection[i],i);
+    std::array<size_t,4> managed_count{};for(uint32_t p=0;p<4;++p)managed_count[p]=out[p]->size();
+    auto& r=opaque_reference;
+    if(opaque_stock.ready&&r.frame_ready){uint32_t view=gpu_resident.published?gpu_resident.view_map[0]:0;if(view<r.view_count&&(r.views[view].flags&1)){
+        uint32_t count=r.view_batches?uint32_t(r.recording_batches.at(view).size()):uint32_t(opaque_stock.batches.size());
+        for(uint32_t n=0;n<count;n++){uint32_t b=r.view_batches?r.recording_batches[view][n]:n;const auto& input=opaque_stock.batches[b].input;if(!input.old)continue;
+            uint32_t phase=main_geometry_phase(true,world_cutout(input.main_pipeline),world_cutout(input.main_pipeline)?world_decal_technique_order(input.main_pipeline):0u);if(phase>=4)continue;
+            out[phase]->push_back({gpu_resident.published?gpu_resident.upload.source.batches.at(b).old_order:SevkOldPartOrder{},1,b});}
+    }}
+    for(uint32_t p=0;p<4;++p){auto& entries=*out[p];auto middle=entries.begin()+ptrdiff_t(managed_count[p]);
+        if(!std::is_sorted(entries.begin(),middle,old_entry_less)){++old_main_merge_fallbacks;std::stable_sort(entries.begin(),entries.end(),old_entry_less);continue;}
+        std::stable_sort(middle,entries.end(),old_entry_less);std::inplace_merge(entries.begin(),middle,entries.end(),old_entry_less);}
+    static const bool verify=env_flag("SE_VULKAN_OLD_MAIN_MERGE_CHECK",false);
+    if(verify){std::vector<OldMainEntry> expected;for(uint32_t p=0;p<4;++p){old_main_entries(p,expected);const auto& got=*out[p];
+        bool same=expected.size()==got.size();for(size_t i=0;same&&i<got.size();++i)same=expected[i].kind==got[i].kind&&expected[i].index==got[i].index&&expected[i].order.valid==got[i].order.valid&&expected[i].order.key==got[i].order.key;
+        if(!same)throw std::runtime_error("merged old main entries differ from the per-phase build");}}
 }
 // Records entries [begin,end) into target. A managed run split at a range boundary records the same draws in the same
 // order.
@@ -477,7 +506,8 @@ void start_old_main_ahead(WorldSlot& slot){
     // The selection the G-buffer would build; start_new_main_entries and the G-buffer keep it.
     if(!world.indirect_stats.enabled){auto& selection=world.current().main_selection;selection.clear();for(uint32_t i:world.current().order)if(!(world.current().draws[i].packet.flags&(4096|8192)))selection.push_back(i);}
     main_selection_ahead=true;VkDescriptorSet stock_set=VK_NULL_HANDLE;uint32_t started=0;
-    for(uint32_t phase=0;phase<4;++phase){auto& ahead=old_main_ahead[phase];old_main_entries(phase,ahead.entries);ahead.workers=old_main_worker_count(ahead.entries,true);if(ahead.workers<2)continue;
+    old_main_entries_all({&old_main_ahead[0].entries,&old_main_ahead[1].entries,&old_main_ahead[2].entries,&old_main_ahead[3].entries});
+    for(uint32_t phase=0;phase<4;++phase){auto& ahead=old_main_ahead[phase];ahead.workers=old_main_worker_count(ahead.entries,true);if(ahead.workers<2)continue;
         bool stock=std::any_of(ahead.entries.begin(),ahead.entries.end(),[](const OldMainEntry& e){return e.kind!=0;});if(stock&&!stock_set)stock_set=opaque_stock_view_set(slot,false);
         uint32_t use=world.old_main_uses++;for(uint32_t k=0;k<ahead.workers;++k)ahead.secondaries[k]=old_main_secondary(k,use);
         ahead.counts={};ahead.color_count=3;ahead.active=true;started+=ahead.workers;
@@ -854,9 +884,9 @@ void render_world(){
     static thread_local std::array<std::vector<SortKey>,2> previous_keys;static thread_local std::array<std::vector<uint32_t>,2> previous_order;
     static const bool sort_reuse=env_flag("SE_VULKAN_SORT_REUSE",true);
     bool reused=sort_reuse&&previous_keys[slot_index]==keys&&previous_order[slot_index].size()==order.size();
-    if(reused){order=previous_order[slot_index];++world.sort_reuses;}else
-    std::sort(order.begin(),order.end(),[&](uint32_t a,uint32_t b){
-        const auto& A=keys[a];const auto& B=keys[b];
+    // Reads key_store, not the thread_local keys: the parallel sort runs it on workers.
+    auto draw_less=[&key_store](uint32_t a,uint32_t b){
+        const auto& A=key_store[a];const auto& B=key_store[b];
         if(A.phase!=B.phase)return A.phase<B.phase;
         if(A.phase<4){if(A.old_valid!=B.old_valid)return A.old_valid<B.old_valid;
             // Equal stock keys order by owner, then submission; owner 0 keeps submission order.
@@ -870,7 +900,20 @@ void render_world(){
             return a<b;
         }
         if(A.pipeline!=B.pipeline)return A.pipeline<B.pipeline;if(A.voxel&&B.voxel)return a<b;if(A.mesh!=B.mesh)return A.mesh<B.mesh;if(A.material!=B.material)return A.material<B.material;return a<b;
-    });
+    };
+    // Parallel sort (SE_VULKAN_PARALLEL_SORT=0 sorts on this thread): every branch of draw_less ends in the draw index,
+    // so it is a strict total order and four sorted quarters merged give exactly std::sort's order. Flying fast the
+    // keys change every frame (no reuse) and the full sort cost the recording thread about 0.2 ms.
+    static const bool parallel_sort=env_flag("SE_VULKAN_PARALLEL_SORT",true);
+    if(reused){order=previous_order[slot_index];++world.sort_reuses;}
+    else if(parallel_sort&&parallel_prepare&&order.size()>=2048){
+        const uint32_t n=uint32_t(order.size());std::array<uint32_t,5> at{};for(uint32_t k=0;k<=4;++k)at[k]=uint32_t(uint64_t(n)*k/4);
+        auto first=order.begin();
+        sevk_jobs::parallel_for(sevk_jobs::Upload,sevk_jobs::Priority::High,4,4,[&](uint32_t k){std::sort(first+at[k],first+at[k+1],draw_less);});
+        sevk_jobs::parallel_for(sevk_jobs::Upload,sevk_jobs::Priority::High,2,2,[&](uint32_t k){std::inplace_merge(first+at[2*k],first+at[2*k+1],first+at[2*k+2],draw_less);});
+        std::inplace_merge(first,first+at[2],first+n,draw_less);
+    }
+    else std::sort(order.begin(),order.end(),draw_less);
     if(sort_reuse&&!reused){previous_keys[slot_index]=keys;previous_order[slot_index]=order;}
     cpu_lap("prepare upload join");upload_job.wait();
     check(vmaFlushAllocation(allocator,slot.instances.memory,0,VK_WHOLE_SIZE),"flush batched world uniforms/instances");if(!world.retained_objects)check(vmaFlushAllocation(allocator,slot.objects.memory,0,VK_WHOLE_SIZE),"flush legacy world objects");
@@ -903,7 +946,7 @@ void render_world(){
     uint32_t updates=scheduled_shadows?shadow_update_mask:reuse_shadows?0u:(1u<<shadow_count)-1;
     bool parallel=world.parallel_cascades && std::popcount(updates)>1;
     if(parallel){prepare_cascade_commands();for(uint32_t c=0;c<shadow_count;++c)if(updates&(1u<<c)){sevk_jobs::shared().submit(cascade_jobs[c],sevk_jobs::Cascade,sevk_jobs::Priority::Normal,[this,c,&cascade_counts]{cascade_counts[c]=record_cascade_secondary(c);});++world.cascade_tasks;}}
-    start_old_main_ahead(slot);start_csm_copies();frame_mark("spot shadows");render_spot_shadows(cmd,slot,object_offsets,instance_offsets);work.spot_us=profile_take();start_new_main_entries();frame_mark("cascades");
+    cpu_lap("old main ahead start");start_old_main_ahead(slot);cpu_lap("csm copies start");start_csm_copies();frame_mark("spot shadows");render_spot_shadows(cmd,slot,object_offsets,instance_offsets);work.spot_us=profile_take();start_new_main_entries();frame_mark("cascades");
     if(updates){for(uint32_t c=0;c<shadow_count;++c){if(!(updates&(1u<<c)))continue;auto& image=shadow_images[c];barrier(cmd,image.handle,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,VK_IMAGE_ASPECT_DEPTH_BIT,(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT),VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
         VkRenderingAttachmentInfo d{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};d.imageView=image.view;d.imageLayout=VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;d.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;d.storeOp=VK_ATTACHMENT_STORE_OP_STORE;d.clearValue.depthStencil={1,0};VkRenderingInfo r{VK_STRUCTURE_TYPE_RENDERING_INFO};r.renderArea={{0,0},{shadow_resolution,shadow_resolution}};r.layerCount=1;r.pDepthAttachment=&d;if(parallel)r.flags=VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;vkCmdBeginRendering(cmd,&r);world_viewport(cmd,shadow_resolution,shadow_resolution);
         if(parallel){GeometryRecordCounts count;{critical_profile::Scope join(critical_profile::CascadeJoin);cascade_jobs[c].wait();count=cascade_counts[c];}merge_shadow(count);world.cascade_task_commands+=count.commands;vkCmdExecuteCommands(cmd,1,&world.cascade_commands[slot_index][c]);}else emit_cascade(c);vkCmdEndRendering(cmd);barrier(cmd,image.handle,VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_ASPECT_DEPTH_BIT,VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT),VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);render_shadow_occlusion(cmd,slot,c);}shadow_image_mask|=updates;std::memcpy(saved_shadow_matrices,shadow_matrices,sizeof(saved_shadow_matrices));saved_shadow_count=shadow_count;saved_caster_signature=caster_signature;saved_shadows=true;}render_guest_depth_views(cmd,slot);work.shadow_us=profile_take();frame_mark("gbuffer");

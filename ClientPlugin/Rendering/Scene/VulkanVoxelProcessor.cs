@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using VRage;
@@ -15,6 +16,16 @@ public sealed class VulkanVoxelProcessorProvider : IMyVoxelRenderDataProcessorPr
     public IMyVoxelRenderDataProcessor GetRenderDataProcessor(int vertexCount,int indexCount,int partsCount)
         =>new VulkanVoxelProcessor(vertexCount,indexCount,partsCount);
 }
+// Power-of-two buckets of staging arrays shared by the meshing workers (net48 has no public ArrayPool). Each bucket
+// keeps a few arrays; the rest go to the collector.
+internal static class StagingPool<T>
+{
+    static readonly ConcurrentBag<T[]>[] buckets=CreateBuckets();
+    static ConcurrentBag<T[]>[] CreateBuckets(){var result=new ConcurrentBag<T[]>[31];for(int i=0;i<result.Length;i++)result[i]=new ConcurrentBag<T[]>();return result;}
+    static int Bucket(int length){int b=0;while((1<<b)<length)b++;return b;}
+    public static T[] Rent(int length){int b=Bucket(Math.Max(length,256));if(b>=24)return new T[length];return buckets[b].TryTake(out var array)?array:new T[1<<b];}
+    public static void Return(T[] array){int b=Bucket(array.Length);if(b>=24||(1<<b)!=array.Length||buckets[b].Count>=16)return;buckets[b].Add(array);}
+}
 internal sealed class VulkanVoxelArray : NativeArray { public VulkanVoxelArray(int bytes):base(bytes){} }
 internal sealed class VulkanVoxelProcessor : IMyVoxelRenderDataProcessor
 {
@@ -23,14 +34,21 @@ internal sealed class VulkanVoxelProcessor : IMyVoxelRenderDataProcessor
     private readonly List<MyVoxelMeshPartIndex> parts=new List<MyVoxelMeshPartIndex>();
     private int vertexOffset,indexOffset;
     private bool disposed;
+    // The arrays are only staging for the native copy in GetDataAndDispose, so they are rented and returned there. One
+    // per meshed cell was about 1.5 GB of vertex and index arrays over a 1500 m/s planet leg, most of the plugin's
+    // allocation. A processor the game abandons leaves its arrays to the collector. SE_VULKAN_VOXEL_PROCESSOR_POOL=0
+    // allocates them.
+    static readonly bool Pooled=Environment.GetEnvironmentVariable("SE_VULKAN_VOXEL_PROCESSOR_POOL")!="0";
     public VulkanVoxelProcessor(int vc,int ic,int pc)
     {
         if(vc<0||ic<0||pc<0||vc>10000000||ic>30000000)throw new ArgumentOutOfRangeException();
-        vertices=new MyVertexFormatVoxelSingleData[vc];indices=new uint[ic];
+        if(Pooled){vertices=StagingPool<MyVertexFormatVoxelSingleData>.Rent(vc);indices=StagingPool<uint>.Rent(ic);capacityVertices=vc;capacityIndices=ic;}
+        else{vertices=new MyVertexFormatVoxelSingleData[vc];indices=new uint[ic];capacityVertices=vc;capacityIndices=ic;}
     }
+    private readonly int capacityVertices,capacityIndices;
     public unsafe void AddPart(MyList<MyVertexFormatVoxelSingleData> source,ushort* input,int count,MyVoxelMaterialTriple material)
     {
-        if(disposed||source==null||count<0||count%3!=0||(count>0&&input==null)||source.Count>vertices.Length-vertexOffset||count>indices.Length-indexOffset)throw new InvalidOperationException("Invalid voxel processor part.");
+        if(disposed||source==null||count<0||count%3!=0||(count>0&&input==null)||source.Count>capacityVertices-vertexOffset||count>capacityIndices-indexOffset)throw new InvalidOperationException("Invalid voxel processor part.");
         Array.Copy(source.GetInternalArray(),0,vertices,vertexOffset,source.Count);
         for(int i=0;i<count;++i){if(input[i]>=source.Count)throw new ArgumentOutOfRangeException("voxel index");indices[indexOffset+i]=(uint)(vertexOffset+input[i]);}
         parts.Add(new MyVoxelMeshPartIndex{Materials=material,StartIndex=indexOffset,IndexCount=count});vertexOffset+=source.Count;indexOffset+=count;
@@ -48,5 +66,6 @@ internal sealed class VulkanVoxelProcessor : IMyVoxelRenderDataProcessor
             data.Vertices=va;data.Indices=ia;data.Normals=null;data.Parts=parts.ToArray();data.ShortIndices=false;data.VertexCount=vertexOffset;data.IndexCount=indexOffset;data.CellBounds=bounds;
         }
         catch{va?.Dispose();ia?.Dispose();throw;}
+        finally{if(Pooled){StagingPool<MyVertexFormatVoxelSingleData>.Return(vertices);StagingPool<uint>.Return(indices);}}
     }
 }

@@ -17,14 +17,16 @@ internal static class StockParticles
     internal static object StaticGet(Type type,string name)=>MemberGet(type,null,name);
     private static readonly ConcurrentDictionary<(Type,string,bool),MemberInfo> members=new ConcurrentDictionary<(Type,string,bool),MemberInfo>();
     private static readonly ConcurrentDictionary<(Type,string,bool),MethodInfo> methods=new ConcurrentDictionary<(Type,string,bool),MethodInfo>();
-    private static MemberInfo Member(Type type,string name,bool isStatic)=>members.GetOrAdd((type,name,isStatic),key=>{var flags=BindingFlags.Public|BindingFlags.NonPublic|(isStatic?BindingFlags.Static:BindingFlags.Instance);return (MemberInfo)type.GetField(name,flags)??type.GetProperty(name,flags)??throw new MissingMemberException(type.FullName,name);});
+    // Static factories read the key: a capturing lambda allocated a closure on every lookup, cached or not (about
+    // 140 MB over a 1500 m/s planet leg, from the per-light particle wrappers).
+    private static MemberInfo Member(Type type,string name,bool isStatic)=>members.GetOrAdd((type,name,isStatic),static key=>{var (type,name,isStatic)=key;var flags=BindingFlags.Public|BindingFlags.NonPublic|(isStatic?BindingFlags.Static:BindingFlags.Instance);return (MemberInfo)type.GetField(name,flags)??type.GetProperty(name,flags)??throw new MissingMemberException(type.FullName,name);});
     private static object MemberGet(Type type,object target,string name){var m=Member(type,name,target==null);return m is FieldInfo f?f.GetValue(target):((PropertyInfo)m).GetValue(target,null);}
     internal static void Set(object target,string name,object value)=>MemberSet(target.GetType(),target,name,value);
     internal static void StaticSet(Type type,string name,object value)=>MemberSet(type,null,name,value);
     private static void MemberSet(Type type,object target,string name,object value){var m=Member(type,name,target==null);if(m is FieldInfo f)f.SetValue(target,value);else ((PropertyInfo)m).SetValue(target,value,null);}
     internal static object Call(object target,string name,params object[] args)=>Invoke(target.GetType(),target,name,args);
     internal static object StaticCall(Type type,string name,params object[] args)=>Invoke(type,null,name,args);
-    private static object Invoke(Type type,object target,string name,object[] args){try{return methods.GetOrAdd((type,name,target==null),key=>type.GetMethod(name,BindingFlags.Public|BindingFlags.NonPublic|(target==null?BindingFlags.Static:BindingFlags.Instance))??throw new MissingMethodException(type.FullName,name)).Invoke(target,args);}catch(TargetInvocationException e){throw e.InnerException??e;}}
+    private static object Invoke(Type type,object target,string name,object[] args){try{return methods.GetOrAdd((type,name,target==null),static key=>{var (type,name,isStatic)=key;return type.GetMethod(name,BindingFlags.Public|BindingFlags.NonPublic|(isStatic?BindingFlags.Static:BindingFlags.Instance))??throw new MissingMethodException(type.FullName,name);}).Invoke(target,args);}catch(TargetInvocationException e){throw e.InnerException??e;}}
     internal static object Manager=>StaticGet(Managers,"ParticleEffectsManager");
 }
 internal sealed class StockEffect

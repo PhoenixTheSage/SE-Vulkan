@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Cut the recorder's growth and the plugin's allocation when flying fast. 1500 m/s planet flight (two paired runs, the three switches off against on): median frame 3.01/3.08 → 2.99/3.02 ms, gen-1 collections 63/63 → 41/43, GC pause 1.05/1.02 → 0.77/0.79 s; planet hold unchanged. Each can be switched off:
+  - The recorder's draw sort splits into four quarters sorted on workers and merged, for 2,048 draws or more. The comparator ends in the draw index, so the order is unchanged. Sort lap 0.336 → 0.208 ms (`SE_VULKAN_PARALLEL_SORT=0`).
+  - The G-buffer's worker draw lists are built for all four phases in one pass, merging the GPU-resident batches into the already ordered managed entries instead of sorting each phase's whole list (`SE_VULKAN_OLD_MAIN_MERGE=0`; `SE_VULKAN_OLD_MAIN_MERGE_CHECK=1` compares against the per-phase lists and throws on a mismatch).
+  - The voxel mesher's vertex and index staging arrays come from a shared pool and return to it once copied to native memory; one new pair per meshed cell was about 1.5 GB per leg (`SE_VULKAN_VOXEL_PROCESSOR_POOL=0`). The mesh repack reuses one index array per thread.
+  - The stock particle wrappers' reflection caches no longer allocate a closure per lookup.
+
+  Allocation on that leg fell from 3.15 to 1.21 GB (DX11 0.42 GB); gen-1 collections 76 → 42 (DX11 18).
+- The flight harness samples allocations by type and GC collections per leg (`SE_VULKAN_FLIGHT_ALLOC=1`, writes `flight-allocations.json`). Its timing hooks no longer take Harmony's `__originalMethod`, which built a method object on every hooked call (about 160 MB per leg in the Vulkan process only), and its GPU churn hook caches its field lookups.
 - Cut the voxel step's growth when flying fast. 1500 m/s planet flight (two paired runs, all three switched off against on): median frame 3.14/3.16 → 3.08/3.08 ms, gen-1 collections 102/93 → 71/64, GC pause 1.34/1.37 → 1.23/1.24 s; planet hold unchanged. Each can be switched off:
   - Foliage draw packets are written straight into one reused buffer in the native layout, from a per-layout constants template with only the matrix rows and dither written per draw, and reach `sevk_queue_foliage` pinned. About 390 draws a frame each built a reflected constant buffer by field name and were marshalled one by one. Voxel draw step 0.63 → 0.36 ms a frame, its allocation 126 → 7.5 KB (`SE_VULKAN_FOLIAGE_RAW_PACKETS=0`).
   - A capturing stage A's deferred voxel mesh batch no longer waits for the previous frame's launch: it replays in its own stage B, after that launch. The no-draw path still waits (`SE_VULKAN_VOXEL_FLUSH_JOIN=1` always waits).

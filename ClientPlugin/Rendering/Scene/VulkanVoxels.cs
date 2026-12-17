@@ -634,7 +634,7 @@ public sealed partial class VulkanVoxels : IDisposable
             catch{full.Dispose();throw;}
             Full=full;
         }
-        [ThreadStatic]static int[] stamp,mapped;[ThreadStatic]static int generation;[ThreadStatic]static MyVertexFormatVoxelSingleData[] packed;
+        [ThreadStatic]static int[] stamp,mapped;[ThreadStatic]static int generation;[ThreadStatic]static MyVertexFormatVoxelSingleData[] packed;[ThreadStatic]static uint[] ownScratch;
         public void Prepare()
         {
             if(prepared)return;
@@ -651,15 +651,15 @@ public sealed partial class VulkanVoxels : IDisposable
                     if(stamp==null||stamp.Length<vertexCount){int size=Math.Max(vertexCount,stamp==null?4096:stamp.Length*2);stamp=new int[size];mapped=new int[size];generation=0;}
                     if(packed==null||packed.Length<Math.Min(vertexCount,part.IndexCount))packed=new MyVertexFormatVoxelSingleData[Math.Max(vertexCount,4096)];
                     if(++generation==int.MaxValue){Array.Clear(stamp,0,stamp.Length);generation=1;}
-                    int gen=generation,count=0;var own=new uint[part.IndexCount];
-                    for(int i=0;i<own.Length;++i)
+                    int gen=generation,count=0;if(ownScratch==null||ownScratch.Length<part.IndexCount)ownScratch=new uint[Math.Max(part.IndexCount,4096)];var own=ownScratch;int ownCount=part.IndexCount;
+                    for(int i=0;i<ownCount;++i)
                     {
                         uint original=indices[part.StartIndex+i];if(original>=(uint)vertexCount)throw new InvalidOperationException("Voxel index out of bounds.");
                         if(stamp[original]!=gen){stamp[original]=gen;mapped[original]=count;packed[count++]=vertices[original];}own[i]=(uint)mapped[original];
                     }
-                    var g=new VoxelGeometry(count,own.Length);PartGeometry[p]=g;
+                    var g=new VoxelGeometry(count,ownCount);PartGeometry[p]=g;
                     fixed(MyVertexFormatVoxelSingleData* src=packed)Buffer.MemoryCopy(src,g.Vertices,count*24L,count*24L);
-                    fixed(uint* src=own)Buffer.MemoryCopy(src,g.Indices,own.Length*4L,own.Length*4L);
+                    fixed(uint* src=own)Buffer.MemoryCopy(src,g.Indices,ownCount*4L,ownCount*4L);
                 }
                 Full?.Dispose();Full=null;
             }
