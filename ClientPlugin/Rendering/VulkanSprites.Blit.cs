@@ -16,11 +16,11 @@ internal sealed partial class VulkanSprites
         int count = 0;
         foreach (var packet in buildMain.Sprites)
         {
-            var source = packet.Sprite;
-            if (!PlaceMain(viewport, packet.IgnoreBounds, source, width, height, out var placed)) continue;
+            if (!PlaceMain(viewport, packet.IgnoreBounds, packet, width, height, out var placed)) continue;
             ref var copy = ref buffer[count++];
-            copy.Texture = source.Texture; copy.Angle = source.Angle; copy.Flags = source.Flags;
-            for (int i = 0; i < 4; ++i) { copy.Uv[i] = source.Uv[i]; copy.Color[i] = source.Color[i]; }
+            copy.Texture = packet.Texture; copy.Angle = packet.Angle; copy.Flags = packet.Flags;
+            copy.Uv[0] = packet.Uv.X; copy.Uv[1] = packet.Uv.Y; copy.Uv[2] = packet.Uv.Z; copy.Uv[3] = packet.Uv.W;
+            copy.Color[0] = packet.Color.X; copy.Color[1] = packet.Color.Y; copy.Color[2] = packet.Color.Z; copy.Color[3] = packet.Color.W;
             copy.Destination[0] = placed.X; copy.Destination[1] = placed.Y; copy.Destination[2] = placed.Width; copy.Destination[3] = placed.Height;
             copy.Origin[0] = placed.OriginX; copy.Origin[1] = placed.OriginY;
             copy.Clip[0] = placed.ClipX; copy.Clip[1] = placed.ClipY; copy.Clip[2] = placed.ClipWidth; copy.Clip[3] = placed.ClipHeight;

@@ -573,7 +573,7 @@ public sealed partial class VulkanVoxels : IDisposable
     readonly List<CellDraw> cellScratch=new();readonly List<MyVoxelMaterialTriple> frameMaterials=new();readonly List<Part> retiredParts=new();readonly List<byte[]> partConstants=new();
     public void Clear(){RequireOwner();DropPlan();DropResidentCull();ops.Clear();latchedOps.Clear();applyActors.Clear();foreach(var actor in actors.Values.ToArray())actor.Dispose();actors.Clear();FlushMeshes();ReleaseHeld(true);Foliage.Clear();Materials.ClearResident();}
     public void Dispose(){Clear();Foliage.Dispose();Materials.Dispose();}
-    private sealed class Part {public NativeBackend.WorldRecipe Recipe;public ulong Mesh;public MyVoxelMaterialTriple Material;public VoxelGeometry Geometry;public List<VulkanFoliage.Stream> Foliage;public NativeFoliagePoint[][] PreparedFoliage;public int FoliageVersion;public float Density;}
+    private sealed class Part {public NativeBackend.WorldRecipe Recipe;public ulong Mesh;public MyVoxelMaterialTriple Material;public VoxelGeometry Geometry;public List<VulkanFoliage.Stream> Foliage;public ArraySegment<NativeFoliagePoint>[] PreparedFoliage;public int FoliageVersion;public float Density;}
     private sealed class Actor : IMyVoxelActor,IDisposable
     {
         internal readonly VulkanVoxels Scene;internal readonly IMyLodController Clipmap;

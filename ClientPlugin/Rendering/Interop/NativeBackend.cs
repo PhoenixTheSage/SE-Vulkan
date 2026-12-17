@@ -251,6 +251,7 @@ public sealed partial class NativeBackend : IDisposable
     }
     public static float[] RawColorValues(Color c) => new[] { c.R / 255f, c.G / 255f, c.B / 255f, c.A / 255f };
     public static float[] ColorValues(Color c) => new[] { ToLinear(c.R / 255f), ToLinear(c.G / 255f), ToLinear(c.B / 255f), c.A / 255f };
+    public static Vector4 ColorVector(Color c) => new Vector4(ToLinear(c.R / 255f), ToLinear(c.G / 255f), ToLinear(c.B / 255f), c.A / 255f);
     private static float ToLinear(float value) => value <= .04045f ? value / 12.92f : (float)Math.Pow((value + .055f) / 1.055f, 2.4);
 
     private IntPtr Utf8(string value)

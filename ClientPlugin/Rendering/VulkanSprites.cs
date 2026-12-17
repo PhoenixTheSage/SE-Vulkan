@@ -14,11 +14,21 @@ namespace ClientPlugin.Rendering;
 internal sealed partial class VulkanSprites
 {
     private sealed class FontEntry { public MyFont Font; public Color Mask; public bool Premultiplied; public readonly Dictionary<int, string> BitmapPaths = new(); }
-    private readonly struct Packet
+    // Plain values: a NativeSprite packet held five small arrays, so every glyph and HUD sprite allocated five
+    // arrays per frame, most of the renderer's steady allocation. NativeSprite is built only where a caller asks for one.
+    private struct Packet
     {
-        public readonly NativeSprite Sprite;
-        public readonly bool IgnoreBounds;
-        public Packet(NativeSprite sprite, bool ignoreBounds) { Sprite = sprite; IgnoreBounds = ignoreBounds; }
+        public ulong Texture;
+        public RectangleF Destination;
+        public Vector4 Uv, Color;
+        public float Angle;
+        public Vector2 Origin;
+        public Rectangle Clip;
+        public uint Flags;
+        public bool IgnoreBounds;
+        public NativeSprite ToSprite() => new NativeSprite { Texture = Texture, Destination = new[] { Destination.X, Destination.Y, Destination.Width, Destination.Height },
+            Uv = new[] { Uv.X, Uv.Y, Uv.Z, Uv.W }, Color = new[] { Color.X, Color.Y, Color.Z, Color.W }, Angle = Angle, Origin = new[] { Origin.X, Origin.Y },
+            Clip = new[] { Clip.X, Clip.Y, Clip.Width, Clip.Height }, Flags = Flags };
     }
     private sealed class Batch { public readonly List<Packet> Sprites = new(); public readonly Stack<Rectangle> Clips = new(); }
     private readonly VulkanTextureCache textures;
@@ -56,15 +66,15 @@ internal sealed partial class VulkanSprites
         // active in either viewport (MySpritesManager.Render).
         return new MainViewport { ValidScale = validScale, Scale = viewportScale, OffsetX = (width - width * viewportScale) * .5f, OffsetY = (height - height * viewportScale) * .5f };
     }
-    bool PlaceMain(in MainViewport viewport, bool ignoreBounds, in NativeSprite sprite, int width, int height, out MainPlacement placed)
+    bool PlaceMain(in MainViewport viewport, bool ignoreBounds, in Packet sprite, int width, int height, out MainPlacement placed)
     {
         placed = default;
         if (!ignoreBounds && (!viewport.ValidScale || viewport.Scale == 0)) return false;
         float scale = ignoreBounds ? 1 : viewport.Scale;
         float x = ignoreBounds ? 0 : viewport.OffsetX, y = ignoreBounds ? 0 : viewport.OffsetY;
-        placed.X = sprite.Destination[0] * scale + x; placed.Y = sprite.Destination[1] * scale + y;
-        placed.Width = sprite.Destination[2] * scale; placed.Height = sprite.Destination[3] * scale;
-        placed.OriginX = sprite.Origin[0] * scale; placed.OriginY = sprite.Origin[1] * scale;
+        placed.X = sprite.Destination.X * scale + x; placed.Y = sprite.Destination.Y * scale + y;
+        placed.Width = sprite.Destination.Width * scale; placed.Height = sprite.Destination.Height * scale;
+        placed.OriginX = sprite.Origin.X * scale; placed.OriginY = sprite.Origin.Y * scale;
         Rectangle bounds = new Rectangle(0, 0, width, height);
         if (!ignoreBounds)
         {
@@ -74,12 +84,12 @@ internal sealed partial class VulkanSprites
             int right = (int)Math.Ceiling(x + width * scale - .5f), bottom = (int)Math.Ceiling(y + height * scale - .5f);
             bounds = Rectangle.Intersect(bounds, new Rectangle(left, top, right - left, bottom - top));
         }
-        if (sprite.Clip[2] >= 0)
+        if (sprite.Clip.Width >= 0)
         {
             // Stock truncates transformed left/top and right/bottom, rather
             // than truncating transformed dimensions independently.
-            float left = sprite.Clip[0] * scale + x, top = sprite.Clip[1] * scale + y;
-            int l = (int)left, t = (int)top, r = (int)(left + sprite.Clip[2] * scale), b = (int)(top + sprite.Clip[3] * scale);
+            float left = sprite.Clip.X * scale + x, top = sprite.Clip.Y * scale + y;
+            int l = (int)left, t = (int)top, r = (int)(left + sprite.Clip.Width * scale), b = (int)(top + sprite.Clip.Height * scale);
             bounds = Rectangle.Intersect(bounds, new Rectangle(l, t, r - l, b - t));
         }
         placed.ClipX = bounds.X; placed.ClipY = bounds.Y; placed.ClipWidth = Math.Max(0, bounds.Width); placed.ClipHeight = Math.Max(0, bounds.Height);
@@ -92,8 +102,8 @@ internal sealed partial class VulkanSprites
         var viewport = BeginMain(width, height, ViewportScale);
         foreach (var packet in main.Sprites)
         {
-            if (!PlaceMain(viewport, packet.IgnoreBounds, packet.Sprite, width, height, out var placed)) continue;
-            var copy = Copy(packet.Sprite);
+            if (!PlaceMain(viewport, packet.IgnoreBounds, packet, width, height, out var placed)) continue;
+            var copy = packet.ToSprite();
             copy.Destination[0] = placed.X; copy.Destination[1] = placed.Y; copy.Destination[2] = placed.Width; copy.Destination[3] = placed.Height;
             copy.Origin[0] = placed.OriginX; copy.Origin[1] = placed.OriginY;
             copy.Clip = new[] { placed.ClipX, placed.ClipY, placed.ClipWidth, placed.ClipHeight };
@@ -105,7 +115,7 @@ internal sealed partial class VulkanSprites
     {
         if (!targets.TryGetValue(target, out var batch)) return Array.Empty<NativeSprite>();
         var copy = new NativeSprite[batch.Sprites.Count];
-        for (int i = 0; i < copy.Length; ++i) copy[i] = Copy(batch.Sprites[i].Sprite);
+        for (int i = 0; i < copy.Length; ++i) copy[i] = batch.Sprites[i].ToSprite();
         batch.Sprites.Clear(); batch.Clips.Clear(); return copy;
     }
     // Font definitions belong to the device, not the world. The game does not
@@ -168,7 +178,7 @@ internal sealed partial class VulkanSprites
                 var half = atlas.HalfSize * atlas.Scale;
                 var rect = new RectangleF(atlas.Position.X * atlas.Scale.X - half.X, atlas.Position.Y * atlas.Scale.Y - half.Y, half.X * 2, half.Y * 2);
                 Add(batch, atlas.Texture, rect, null, atlas.Color, (float)Math.Atan2(atlas.RightVector.Y, atlas.RightVector.X), half,
-                    atlas.IgnoreBounds, new[] { atlas.TextureOffset.X, atlas.TextureOffset.Y, atlas.TextureSize.X, atlas.TextureSize.Y });
+                    atlas.IgnoreBounds, new Vector4(atlas.TextureOffset.X, atlas.TextureOffset.Y, atlas.TextureSize.X, atlas.TextureSize.Y));
                 return true;
             case MyRenderMessageDrawStringAligned text: AddText(batch, text, text.TextureWidthInPx, text.Alignment); return true;
             case MyRenderMessageDrawString text: AddText(batch, text, 0, MyRenderTextAlignmentEnum.Align_Left); return true;
@@ -190,10 +200,13 @@ internal sealed partial class VulkanSprites
         var font = entry.Font;
         var scale = draw.ScreenScale * (144f / 185f);
         var color = draw.ColorMask * entry.Mask;
-        var lines = draw.Text.Split('\n');
-        for (var lineIndex = 0; lineIndex < lines.Length; ++lineIndex)
+        // Most HUD strings are one line: split only text that has breaks (the split allocated per string per frame).
+        var text = draw.Text;
+        var lines = text.IndexOf('\n') < 0 ? null : text.Split('\n');
+        int lineCount = lines?.Length ?? 1;
+        for (var lineIndex = 0; lineIndex < lineCount; ++lineIndex)
         {
-            var line = lines[lineIndex];
+            var line = lines == null ? text : lines[lineIndex];
             var lineWidth = font.MeasureString(line, draw.ScreenScale).X;
             var x = draw.ScreenCoord.X;
             if (textureWidth > 0)
@@ -225,25 +238,26 @@ internal sealed partial class VulkanSprites
     }
 
     private void Add(Batch batch, string texture, RectangleF destination, Rectangle? source, Color color,
-        float angle, Vector2 origin, bool ignoreBounds, float[] explicitUv = null, bool premultiplied = true)
+        float angle, Vector2 origin, bool ignoreBounds, Vector4? explicitUv = null, bool premultiplied = true)
     {
         if(TraceHud&&ReferenceEquals(batch,main)&&destination.Width>=1000&&destination.Height>=600)
             hudSprites.Add(new{Texture=texture,Destination=destination.ToString(),Color=color.ToString(),premultiplied});
         var handle = textures.GetSpriteTexture(texture, out _);
         if (!string.IsNullOrEmpty(texture) && handle == 0) return; // Missing content is reported by the cache, not painted as a white substitute.
-        var uv = new[] { 0f, 0f, 1f, 1f };
+        var uv = new Vector4(0, 0, 1, 1);
         if (source.HasValue)
         {
             textures.GetSize(texture, out var width, out var height);
-            var r = source.Value; uv = new[] { r.X / (float)width, r.Y / (float)height, r.Width / (float)width, r.Height / (float)height };
+            var r = source.Value; uv = new Vector4(r.X / (float)width, r.Y / (float)height, r.Width / (float)width, r.Height / (float)height);
         }
-        else if (explicitUv != null)
+        else if (explicitUv.HasValue)
         {
             // DrawSpriteAtlas converts normalized coordinates to integer source
             // pixels before MySpritesRenderer normalizes the rectangle again.
             textures.GetSize(texture, out var width, out var height);
-            uv = new[] { (int)(explicitUv[0] * width) / (float)width, (int)(explicitUv[1] * height) / (float)height,
-                (int)(explicitUv[2] * width) / (float)width, (int)(explicitUv[3] * height) / (float)height };
+            var e = explicitUv.Value;
+            uv = new Vector4((int)(e.X * width) / (float)width, (int)(e.Y * height) / (float)height,
+                (int)(e.Z * width) / (float)width, (int)(e.W * height) / (float)height);
         }
         AddPacket(batch, handle, destination, uv, color, angle, origin, ignoreBounds, premultiplied);
     }
@@ -251,38 +265,30 @@ internal sealed partial class VulkanSprites
     {
         var destination = VideoGeometry.Destination(draw.Rectangle, width, height, draw.FitMode);
         if (destination.Width <= 0 || destination.Height <= 0) return;
-        AddPacket(GetBatch(draw.TargetTexture), texture, destination, new[] { 0f, 0f, 1f, 1f }, draw.Color, 0, Vector2.Zero, draw.IgnoreBounds, true);
+        AddPacket(GetBatch(draw.TargetTexture), texture, destination, new Vector4(0, 0, 1, 1), draw.Color, 0, Vector2.Zero, draw.IgnoreBounds, true);
     }
     internal void RemoveVideoTexture(ulong texture)
     {
         // Stock resolves queued video draws after state changes. A close or
         // replacement in the same frame must not leave a missing-ID sprite.
-        main.Sprites.RemoveAll(packet => packet.Sprite.Texture == texture);
-        foreach (var batch in targets.Values) batch.Sprites.RemoveAll(packet => packet.Sprite.Texture == texture);
+        main.Sprites.RemoveAll(packet => packet.Texture == texture);
+        foreach (var batch in targets.Values) batch.Sprites.RemoveAll(packet => packet.Texture == texture);
     }
-    private static void AddPacket(Batch batch, ulong handle, RectangleF destination, float[] uv, Color color, float angle, Vector2 origin, bool ignoreBounds, bool premultiplied)
+    private static void AddPacket(Batch batch, ulong handle, RectangleF destination, Vector4 uv, Color color, float angle, Vector2 origin, bool ignoreBounds, bool premultiplied)
     {
         var scissor = batch.Clips.Count > 0 ? batch.Clips.Peek() : new Rectangle(0, 0, -1, -1);
         // Stock MySpritesRenderer packs these values into HalfVector4 before
         // viewport transformation. Preserve its subpixel glyph/atlas sampling.
         Vector4 rect = new HalfVector4(destination.Width,destination.Height,destination.X,destination.Y).ToVector4();
-        Vector4 coords = new HalfVector4(uv[0],uv[1],uv[2],uv[3]).ToVector4();
+        Vector4 coords = new HalfVector4(uv.X,uv.Y,uv.Z,uv.W).ToVector4();
         Vector4 rotation = new HalfVector4(destination.X+origin.X,destination.Y+origin.Y,(float)Math.Cos(angle),(float)Math.Sin(angle)).ToVector4();
         destination = new RectangleF(rect.Z,rect.W,rect.X,rect.Y);
         origin = new Vector2(rotation.X-destination.X,rotation.Y-destination.Y);
         angle = (float)Math.Atan2(rotation.W,rotation.Z);
-        uv = new[] { coords.X,coords.Y,coords.Z,coords.W };
-        batch.Sprites.Add(new Packet(new NativeSprite {
-            Texture = handle, Destination = new[] { destination.X, destination.Y, destination.Width, destination.Height },
-            Uv = uv, Color = NativeBackend.ColorValues(color), Angle = angle, Origin = new[] { origin.X, origin.Y },
-            Clip = new[] { scissor.X, scissor.Y, scissor.Width, scissor.Height }, Flags = premultiplied ? 2u : 4u
-        }, ignoreBounds));
-    }
-    private static NativeSprite Copy(NativeSprite sprite)
-    {
-        sprite.Destination = (float[])sprite.Destination.Clone(); sprite.Uv = (float[])sprite.Uv.Clone();
-        sprite.Color = (float[])sprite.Color.Clone(); sprite.Origin = (float[])sprite.Origin.Clone(); sprite.Clip = (int[])sprite.Clip.Clone();
-        return sprite;
+        batch.Sprites.Add(new Packet {
+            Texture = handle, Destination = destination, Uv = coords, Color = NativeBackend.ColorVector(color), Angle = angle, Origin = origin,
+            Clip = scissor, Flags = premultiplied ? 2u : 4u, IgnoreBounds = ignoreBounds
+        });
     }
     private void Warn(string message)
     {

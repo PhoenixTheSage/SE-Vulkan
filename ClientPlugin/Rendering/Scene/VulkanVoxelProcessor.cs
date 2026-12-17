@@ -16,15 +16,17 @@ public sealed class VulkanVoxelProcessorProvider : IMyVoxelRenderDataProcessorPr
     public IMyVoxelRenderDataProcessor GetRenderDataProcessor(int vertexCount,int indexCount,int partsCount)
         =>new VulkanVoxelProcessor(vertexCount,indexCount,partsCount);
 }
-// Power-of-two buckets of staging arrays shared by the meshing workers (net48 has no public ArrayPool). Each bucket
-// keeps a few arrays; the rest go to the collector.
+// Power-of-two buckets of staging arrays shared by the meshing and foliage workers (net48 has no public ArrayPool).
+// Each bucket keeps up to 4 MB of arrays (at least 16): a foliage flush returns hundreds of small arrays at once, and a
+// count cap of 16 sent most of them to the collector. The rest go to the collector.
 internal static class StagingPool<T>
 {
     static readonly ConcurrentBag<T[]>[] buckets=CreateBuckets();
     static ConcurrentBag<T[]>[] CreateBuckets(){var result=new ConcurrentBag<T[]>[31];for(int i=0;i<result.Length;i++)result[i]=new ConcurrentBag<T[]>();return result;}
     static int Bucket(int length){int b=0;while((1<<b)<length)b++;return b;}
-    public static T[] Rent(int length){int b=Bucket(Math.Max(length,256));if(b>=24)return new T[length];return buckets[b].TryTake(out var array)?array:new T[1<<b];}
-    public static void Return(T[] array){int b=Bucket(array.Length);if(b>=24||(1<<b)!=array.Length||buckets[b].Count>=16)return;buckets[b].Add(array);}
+    static readonly int ElementBytes=SizeOfElement();static int SizeOfElement(){try{return System.Runtime.InteropServices.Marshal.SizeOf(typeof(T));}catch(ArgumentException){return 64;}}
+    public static T[] Rent(int length){int b=Bucket(Math.Max(length,16));if(b>=24)return new T[length];return buckets[b].TryTake(out var array)?array:new T[1<<b];}
+    public static void Return(T[] array){int b=Bucket(array.Length);if(b>=24||(1<<b)!=array.Length||buckets[b].Count>=Math.Max(16,(4<<20)/Math.Max(1,ElementBytes<<b)))return;buckets[b].Add(array);}
 }
 internal sealed class VulkanVoxelArray : NativeArray { public VulkanVoxelArray(int bytes):base(bytes){} }
 internal sealed class VulkanVoxelProcessor : IMyVoxelRenderDataProcessor

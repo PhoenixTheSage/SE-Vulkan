@@ -17,10 +17,10 @@ public static partial class WorldConstants
 {
     static readonly bool FrameVerify=Environment.GetEnvironmentVariable("SE_VULKAN_FRAME_CONSTANTS_VERIFY")=="1";
     static readonly Dictionary<ShaderMetadata,FrameWriter> FrameWriters=new();
-    public static byte[] Frame(ShaderMetadata layout,MatrixD view,MatrixD projection,int width,int height,MyEnvironmentLightData light,float emission=1,MatrixD? background=null,MyRenderFogSettings? fog=null,float time=0,float delta=0,MyRenderSettings? renderSettings=null,Vector3? cameraDelta=null,MyPostprocessSettings? postprocess=null,bool specularProbes=false,float renderFraction=1,MyTextureDebugMultipliers? textureMultipliers=null)
+    public static byte[] Frame(ShaderMetadata layout,MatrixD view,MatrixD projection,int width,int height,MyEnvironmentLightData light,float emission=1,MatrixD? background=null,MyRenderFogSettings? fog=null,float time=0,float delta=0,MyRenderSettings? renderSettings=null,Vector3? cameraDelta=null,MyPostprocessSettings? postprocess=null,bool specularProbes=false,float renderFraction=1,MyTextureDebugMultipliers? textureMultipliers=null,byte[] into=null)
     {
         FrameWriter writer;lock(FrameWriters)if(!FrameWriters.TryGetValue(layout,out writer))FrameWriters.Add(layout,writer=new FrameWriter(layout));
-        var bytes=writer.Write(view,projection,width,height,light,emission,background,fog,time,delta,renderSettings,cameraDelta,postprocess,specularProbes,textureMultipliers);
+        var bytes=writer.Write(view,projection,width,height,light,emission,background,fog,time,delta,renderSettings,cameraDelta,postprocess,specularProbes,textureMultipliers,into);
         if(FrameVerify){
             var reference=FrameReflected(layout,view,projection,width,height,light,emission,background,fog,time,delta,renderSettings,cameraDelta,postprocess,specularProbes,renderFraction,textureMultipliers);
             if(reference.Length!=bytes.Length)throw new InvalidOperationException("Frame constants verify: size mismatch.");
@@ -80,9 +80,10 @@ public static partial class WorldConstants
         static unsafe void Matrix(byte* raw,int offset,MatrixD value,float[] scratch){NativeBackend.MatrixValues(value,scratch);fixed(float* source=scratch)Buffer.MemoryCopy(source,raw+offset,64,64);}
         static unsafe void S(byte* raw,int offset,float value)=>*(float*)(raw+offset)=value;
         static unsafe void V(byte* raw,int offset,Vector3 value){float* f=(float*)(raw+offset);f[0]=value.X;f[1]=value.Y;f[2]=value.Z;}
-        public unsafe byte[] Write(MatrixD view,MatrixD projection,int width,int height,MyEnvironmentLightData light,float emission,MatrixD? background,MyRenderFogSettings? fog,float time,float delta,MyRenderSettings? renderSettings,Vector3? cameraDelta,MyPostprocessSettings? postprocess,bool specularProbes,MyTextureDebugMultipliers? textureMultipliers)
+        public unsafe byte[] Write(MatrixD view,MatrixD projection,int width,int height,MyEnvironmentLightData light,float emission,MatrixD? background,MyRenderFogSettings? fog,float time,float delta,MyRenderSettings? renderSettings,Vector3? cameraDelta,MyPostprocessSettings? postprocess,bool specularProbes,MyTextureDebugMultipliers? textureMultipliers,byte[] into=null)
         {
-            var bytes=new byte[size];var matrix=matrixScratch??=new float[16];
+            // A caller that copies the block out (the probe faces) passes a reused buffer of the block size; the writer sets every byte.
+            byte[] bytes;if(into!=null&&into.Length==size){bytes=into;Array.Clear(bytes,0,size);}else bytes=new byte[size];var matrix=matrixScratch??=new float[16];
             object postData=(postprocess??MyPostprocessSettings.Default).GetProcessedData();var textures=textureMultipliers??MyTextureDebugMultipliers.Defaults;
             fixed(byte* raw=bytes)
             {

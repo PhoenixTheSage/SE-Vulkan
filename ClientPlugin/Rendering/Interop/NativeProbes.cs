@@ -40,7 +40,7 @@ public sealed partial class NativeBackend
     bool probeResetPending;
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]delegate int ProbeStatsSnapshotFn(IntPtr ctx,ref NativeProbeStats stats);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]delegate int ProbeScheduleSnapshotFn(IntPtr ctx,ref NativeProbeScheduleStats stats);
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]delegate int ProbeSetDeferredFn(IntPtr ctx,ref NativeProbeConfig config,uint skipLevels);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]delegate int ProbeSetDeferredFn(IntPtr ctx,[In] ref NativeProbeConfig config,uint skipLevels);
     ProbeStatsSnapshotFn probeStatsSnapshot;ProbeScheduleSnapshotFn probeScheduleSnapshot;ProbeSetDeferredFn probeSetDeferred;
     public NativeProbeStats GetProbeScheduleStatsForConfigure(out NativeProbeScheduleStats schedule)
     {
@@ -67,6 +67,8 @@ public sealed partial class NativeBackend
     public byte[] ReadbackProbe(uint kind,uint face,uint mip,int resolution){int size=resolution>>(int)mip;var pixels=new byte[checked(size*size*8)];Check(ProbeApi.Readback(context,kind,face,mip,pixels,(ulong)pixels.Length),context);return pixels;}
 }
 [StructLayout(LayoutKind.Sequential,Pack=8)]
+// The set calls pass it [In]: native takes it const, and a plain ref marshalled its 7.5 KB frame block and projections back
+// into new arrays on every call.
 public struct NativeProbeConfig {public uint Size,AbiVersion,Resolution,Flags;public ulong Brdf;public float Blend;public uint Reserved;[MarshalAs(UnmanagedType.ByValArray,SizeConst=7680)]public byte[] Frames;[MarshalAs(UnmanagedType.ByValArray,SizeConst=96)]public float[] Projections;}
 [StructLayout(LayoutKind.Sequential,Pack=8)]
 public struct NativeProbeStats {public uint Size,AbiVersion;public ulong Faces,GeometryDraws,PrefilterPasses,BlendPasses,Cycles,AtmospherePasses;public uint Ready,NextFace;}
@@ -74,8 +76,8 @@ public struct NativeProbeStats {public uint Size,AbiVersion;public ulong Faces,G
 internal sealed class ProbeFunctions
 {
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]internal delegate int InitFn(IntPtr ctx,uint id,byte[] data,ulong bytes);
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]internal delegate int SetFn(IntPtr ctx,ref NativeProbeConfig config);
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]internal delegate int SetPrefilterFn(IntPtr ctx,ref NativeProbeConfig config,uint skipLevels);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]internal delegate int SetFn(IntPtr ctx,[In] ref NativeProbeConfig config);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]internal delegate int SetPrefilterFn(IntPtr ctx,[In] ref NativeProbeConfig config,uint skipLevels);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]internal delegate int StatsFn(IntPtr ctx,ref NativeProbeStats stats);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]internal delegate int ScheduleFn(IntPtr ctx,ref NativeProbeScheduleStats stats);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]internal delegate int ReadbackFn(IntPtr ctx,uint kind,uint face,uint mip,[Out]byte[] pixels,ulong capacity);

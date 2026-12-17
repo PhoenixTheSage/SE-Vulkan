@@ -34,14 +34,14 @@ public sealed partial class NativeBackend
     public void UploadFoliage(ulong id,NativeFoliagePoint[] points)=>Check(EnvironmentApi.UploadFoliage(context,id,points,(uint)points.Length),context);
     // One frame's foliage stream uploads and removals in one deferrable call (see sevk_apply_foliage).
     NativeFoliageUpload[] foliageUploads=new NativeFoliageUpload[64];NativeFoliagePoint[] foliagePoints=new NativeFoliagePoint[1<<14];ulong[] foliageRemoves=new ulong[64];
-    public void ApplyFoliage(List<(ulong Id,NativeFoliagePoint[] Points)> uploads,List<ulong> removes)
+    public void ApplyFoliage(List<(ulong Id,ArraySegment<NativeFoliagePoint> Points)> uploads,List<ulong> removes)
     {
-        int n=0;long total=0;foreach(var u in uploads)if(u.Points!=null){n++;total+=u.Points.Length;}
+        int n=0;long total=0;foreach(var u in uploads)if(u.Points.Array!=null){n++;total+=u.Points.Count;}
         if(n==0&&removes.Count==0)return;
         if(foliageUploads.Length<n)Array.Resize(ref foliageUploads,Math.Max(n,foliageUploads.Length*2));
         if(foliagePoints.Length<total)Array.Resize(ref foliagePoints,(int)Math.Max(total,foliagePoints.Length*2L));
         if(foliageRemoves.Length<removes.Count)Array.Resize(ref foliageRemoves,Math.Max(removes.Count,foliageRemoves.Length*2));
-        int k=0,at=0;foreach(var u in uploads){if(u.Points==null)continue;foliageUploads[k++]=new NativeFoliageUpload{Id=u.Id,Count=(uint)u.Points.Length};Array.Copy(u.Points,0,foliagePoints,at,u.Points.Length);at+=u.Points.Length;}
+        int k=0,at=0;foreach(var u in uploads){if(u.Points.Array==null)continue;foliageUploads[k++]=new NativeFoliageUpload{Id=u.Id,Count=(uint)u.Points.Count};Array.Copy(u.Points.Array,u.Points.Offset,foliagePoints,at,u.Points.Count);at+=u.Points.Count;}
         removes.CopyTo(foliageRemoves);
         Check(EnvironmentApi.ApplyFoliage(context,foliageUploads,(uint)n,foliagePoints,(ulong)total,foliageRemoves,(uint)removes.Count),context);
     }

@@ -154,10 +154,12 @@ namespace ClientPlugin.Rendering.Scene
             }
         }
         private void DrainGenerated(List<MyBillboard> into) { lock (generated) { into.AddRange(generated); generated.Clear(); } }
+        private float[] projectionScratch,projectionRow;
         private void Prepare()
         {
-            var projections=new float[512];for(int j=0;j<32;j++)Array.Copy(NativeBackend.MatrixValues(MatrixD.Identity),0,projections,j*16,16);
-            if(haveShared)foreach(var entry in matrices){if(entry.Key<0 || entry.Key>=32)continue;var data=entry.Value;float width=backend.PresentationWidth,height=backend.PresentationHeight;MatrixD viewport=MatrixD.Identity;viewport.M11=data.Viewport.Width/width;viewport.M22=data.Viewport.Height/height;viewport.M41=data.Viewport.OffsetX/width;viewport.M42=(height-data.Viewport.OffsetY-data.Viewport.Height)/height;MatrixD matrix=data.ViewAtZero*data.Projection*viewport;Array.Copy(NativeBackend.MatrixValues(matrix),0,projections,entry.Key*16,16);}backend.SetBillboardProjections(projections);
+            // Reused: native copies the block during the call (a new block and 33 matrix arrays a frame before).
+            var projections=projectionScratch??=new float[512];var row=projectionRow??=new float[16];NativeBackend.MatrixValues(MatrixD.Identity,row);for(int j=0;j<32;j++)Array.Copy(row,0,projections,j*16,16);
+            if(haveShared)foreach(var entry in matrices){if(entry.Key<0 || entry.Key>=32)continue;var data=entry.Value;float width=backend.PresentationWidth,height=backend.PresentationHeight;MatrixD viewport=MatrixD.Identity;viewport.M11=data.Viewport.Width/width;viewport.M22=data.Viewport.Height/height;viewport.M41=data.Viewport.OffsetX/width;viewport.M42=(height-data.Viewport.OffsetY-data.Viewport.Height)/height;MatrixD matrix=data.ViewAtZero*data.Projection*viewport;NativeBackend.MatrixValues(matrix,row);Array.Copy(row,0,projections,entry.Key*16,16);}backend.SetBillboardProjections(projections);
             Vector3D camera = scene.FrameView.CameraPosition;
             // Keen deliberately leaves LDR/PostPP in submission order. HUD
             // backgrounds, labels and cursor share a plane and alpha-compose

@@ -9,6 +9,7 @@ namespace ClientPlugin.Rendering;
 internal sealed class VulkanShadows
 {
     private float[] splits = new float[6];
+    private float[] constantScratch,rowScratch;private readonly float[] cascadeRow=new float[16];
     public readonly MyShadowsSettings Settings=new();
     private bool debugShadows=true;
     // Frame split (milestone 4): messages write AppliedSettings during Apply; Latch copies a change into Settings, which
@@ -132,7 +133,7 @@ internal sealed class VulkanShadows
                 bool used=schedule.IsUsed(cascade,render.ShadowCascadeUsageBasedSkip,UsageFeedback.Completion!=0,UsageFeedback.Pixels[cascade]);
                 if(fitted[cascade] && !used){retain=true;ValidMask&=~(1u<<cascade);}
             }
-            if(retain){System.Array.Copy(NativeBackend.MatrixValues(MatrixD.CreateTranslation(camera)*worldMatrices[cascade]),0,matrices,cascade*16,16);continue;}
+            if(retain){NativeBackend.MatrixValues(MatrixD.CreateTranslation(camera)*worldMatrices[cascade],cascadeRow);System.Array.Copy(cascadeRow,0,matrices,cascade*16,16);continue;}
             Vector3D cascadeDirection=StockSchedulingEnabled?lightDirections[cascade]:direction;
             up=System.Math.Abs(cascadeDirection.Y)>=.99?Vector3D.Right:Vector3D.Up;
             for(int i=0;i<8;i++){int corner=i%4;corners[i]=Vector3D.Transform(new Vector3D(StockFittingEnabled?(corner<2?-x:x):(i%2==0?-x:x),StockFittingEnabled?(corner==0||corner==3?-y:y):(i%4<2?-y:y),-1)*(i<4?near:far),inverseView);}
@@ -160,15 +161,15 @@ internal sealed class VulkanShadows
             if(StockFittingEnabled){var inv=MatrixD.Invert(final);var start=Vector3D.Transform(Vector3D.Transform(new Vector3D(-1,-1,0),inv),global);var size=Vector3D.Transform(Vector3D.Transform(new Vector3D(1,1,1),inv),global)-start;cascadeScales[cascade]=new Vector4((float)(1/size.X),(float)(1/size.Y),(float)(1/size.Z),0);}
             updatePositions[cascade]=StockSchedulingEnabled?frozenCamera:camera;UpdateMask|=1u<<cascade;
             if(casterFrusta[cascade]==null)casterFrusta[cascade]=new BoundingFrustumD(worldMatrices[cascade]);else casterFrusta[cascade].Matrix=worldMatrices[cascade];
-            System.Array.Copy(NativeBackend.MatrixValues(MatrixD.CreateTranslation(camera)*worldMatrices[cascade]),0,matrices,cascade*16,16);
+            NativeBackend.MatrixValues(MatrixD.CreateTranslation(camera)*worldMatrices[cascade],cascadeRow);System.Array.Copy(cascadeRow,0,matrices,cascade*16,16);
         }
         backend.SetShadowCascades(matrices, splits);
         backend.SetShadowSchedule(StockSchedulingEnabled,UpdateMask,ValidMask,render.ShadowCascadeUsageBasedSkip);
         if(StockFittingEnabled){
-            var constants=new float[300];MatrixD clip=new MatrixD(.5,0,0,0,0,-.5,0,0,0,0,1,0,.5,.5,0,1);
+            var constants=constantScratch??=new float[300];System.Array.Clear(constants,0,constants.Length);var row=rowScratch??=new float[16];MatrixD clip=new MatrixD(.5,0,0,0,0,-.5,0,0,0,0,1,0,.5,.5,0,1);
             for(int c=0;c<count;c++){
-                System.Array.Copy(NativeBackend.MatrixValues(MatrixD.CreateTranslation(camera)*worldMatrices[c]*clip),0,constants,c*16,16);
-                System.Array.Copy(NativeBackend.MatrixValues(MatrixD.CreateTranslation(camera)*extrudedWorldMatrices[c]*clip),0,constants,128+c*16,16);
+                NativeBackend.MatrixValues(MatrixD.CreateTranslation(camera)*worldMatrices[c]*clip,row);System.Array.Copy(row,0,constants,c*16,16);
+                NativeBackend.MatrixValues(MatrixD.CreateTranslation(camera)*extrudedWorldMatrices[c]*clip,row);System.Array.Copy(row,0,constants,128+c*16,16);
                 Vector4 scale=cascadeScales[c]/cascadeScales[0]+Vector4.One*c*.3f;scale*=c<4?3:c<5?2:1;
                 constants[264+c*4]=(float)scale.X;constants[265+c*4]=(float)scale.Y;constants[266+c*4]=(float)scale.Z;constants[267+c*4]=0; // Unused stock padding; Scale.W is 0/0.
             }

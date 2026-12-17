@@ -79,14 +79,14 @@ public sealed class VulkanFoliage : IDisposable
     // before the flush never reaches native code. Removals keep their order with the draws: the flush runs right
     // before the queue that stops drawing them. SE_VULKAN_FOLIAGE_BATCH=0 restores one call per stream.
     public static bool BatchEnabled=Environment.GetEnvironmentVariable("SE_VULKAN_FOLIAGE_BATCH")!="0";
-    private readonly List<(ulong Id,NativeFoliagePoint[] Points)> pendingUploads=new();private readonly Dictionary<ulong,int> pendingAt=new();private readonly List<ulong> pendingRemoves=new();
+    private readonly List<(ulong Id,ArraySegment<NativeFoliagePoint> Points)> pendingUploads=new();private readonly Dictionary<ulong,int> pendingAt=new();private readonly List<ulong> pendingRemoves=new();
     public long Flushes {get;private set;}
     public void Flush()
     {
         if(pendingUploads.Count==0&&pendingRemoves.Count==0)return;
         if(OffOwner)throw new VulkanVoxels.OwnerThreadRequired();
         try{backend.ApplyFoliage(pendingUploads,pendingRemoves);Flushes++;}
-        finally{pendingUploads.Clear();pendingAt.Clear();pendingRemoves.Clear();}
+        finally{foreach(var u in pendingUploads)ReturnPoints(u.Points);pendingUploads.Clear();pendingAt.Clear();pendingRemoves.Clear();}
     }
     public void EndFrame(){Flush();if(RawPacketsEnabled)backend.QueueFoliage(raw,rawCount,table);else backend.QueueFoliage(packets,table);}
     private Material Get(byte id)
@@ -104,18 +104,24 @@ public sealed class VulkanFoliage : IDisposable
     }
     // Point generation only: reads the part geometry and the material definitions, touches no renderer state,
     // so many parts can run on workers while the owner thread waits. Null for a slot with no foliage.
-    public unsafe NativeFoliagePoint[][] Points(VoxelGeometry geometry,MyVoxelMaterialTriple triple,int lod,MatrixD actor)
+    // The slots' points are pooled arrays (SE_VULKAN_FOLIAGE_POINT_POOL=0 allocates exact arrays): they live only until the
+    // upload batch copies them into its staging, and an exact array per slot was about 100 MB per 1500 m/s leg, most of
+    // it on the large object heap. A prepared set dropped without uploading leaves its arrays to the collector.
+    static readonly bool PointPool=Environment.GetEnvironmentVariable("SE_VULKAN_FOLIAGE_POINT_POOL")!="0";
+    static NativeFoliagePoint[] Exact(ArraySegment<NativeFoliagePoint> points){if(points.Array==null)return Array.Empty<NativeFoliagePoint>();if(points.Offset==0&&points.Count==points.Array.Length)return points.Array;var exact=new NativeFoliagePoint[points.Count];Array.Copy(points.Array,points.Offset,exact,0,points.Count);return exact;}
+    static void ReturnPoints(ArraySegment<NativeFoliagePoint> points){if(PointPool&&points.Array!=null&&points.Count>0)StagingPool<NativeFoliagePoint>.Return(points.Array);}
+    public unsafe ArraySegment<NativeFoliagePoint>[] Points(VoxelGeometry geometry,MyVoxelMaterialTriple triple,int lod,MatrixD actor)
     {
-        var result=new NativeFoliagePoint[3][];byte[] ids={triple.I0,triple.I1,triple.I2};
+        var result=new ArraySegment<NativeFoliagePoint>[3];byte[] ids={triple.I0,triple.I1,triple.I2};
         for(int slot=0;slot<3;++slot){byte id=ids[slot];if(id==255 || !materials.TryGetFoliage(id,out var definition) || !(definition.Density>0) || (definition.Entries==null || definition.Entries.Length==0))continue;
-            result[slot]=GeneratePoints(geometry.Vertices,geometry.Indices,geometry.IndexCount,slot,id,definition.Density*Density/(1<<lod),1<<lod,actor);}
+            result[slot]=GeneratePointsInto(geometry.Vertices,geometry.Indices,geometry.IndexCount,slot,id,definition.Density*Density/(1<<lod),1<<lod,actor,PointPool);}
         return result;
     }
-    public List<Stream> Generate(VoxelGeometry geometry,MyVoxelMaterialTriple triple,int lod,MatrixD actor,NativeFoliagePoint[][] prepared=null)
+    public List<Stream> Generate(VoxelGeometry geometry,MyVoxelMaterialTriple triple,int lod,MatrixD actor,ArraySegment<NativeFoliagePoint>[] prepared=null)
     {
         var streams=new List<Stream>();
         try{var all=prepared??Points(geometry,triple,lod,actor);byte[] ids={triple.I0,triple.I1,triple.I2};for(int slot=0;slot<3;++slot){byte id=ids[slot];var points=all[slot];
-            if(points==null||points.Length==0)continue;var stream=new Stream{Mesh=next++,Material=id};if(BatchEnabled){if(OffOwner)throw new VulkanVoxels.OwnerThreadRequired();pendingAt[stream.Mesh]=pendingUploads.Count;pendingUploads.Add((stream.Mesh,points));}else{PrepareResourceChange();backend.UploadFoliage(stream.Mesh,points);}streams.Add(stream);GeneratedPoints+=points.Length;
+            if(points.Array==null||points.Count==0)continue;var stream=new Stream{Mesh=next++,Material=id};if(BatchEnabled){if(OffOwner)throw new VulkanVoxels.OwnerThreadRequired();pendingAt[stream.Mesh]=pendingUploads.Count;pendingUploads.Add((stream.Mesh,points));}else{PrepareResourceChange();backend.UploadFoliage(stream.Mesh,Exact(points));ReturnPoints(points);}streams.Add(stream);GeneratedPoints+=points.Count;
         }return streams;}catch{Retire(streams);throw;}
     }
     public void Draw(List<Stream> streams,MatrixD matrix,float dither)
@@ -127,7 +133,7 @@ public sealed class VulkanFoliage : IDisposable
         if(streams==null||streams.Count==0)return;
         if(!BatchEnabled){PrepareResourceChange();foreach(var stream in streams)backend.RemoveResource(3,stream.Mesh);streams.Clear();return;}
         if(OffOwner)throw new VulkanVoxels.OwnerThreadRequired();
-        foreach(var stream in streams){if(pendingAt.TryGetValue(stream.Mesh,out int at)){pendingUploads[at]=(stream.Mesh,null);pendingAt.Remove(stream.Mesh);}else pendingRemoves.Add(stream.Mesh);}
+        foreach(var stream in streams){if(pendingAt.TryGetValue(stream.Mesh,out int at)){ReturnPoints(pendingUploads[at].Points);pendingUploads[at]=(stream.Mesh,default);pendingAt.Remove(stream.Mesh);}else pendingRemoves.Add(stream.Mesh);}
         streams.Clear();
     }
     public void Clear(){Flush();packets.Clear();rawCount=0;foreach(var m in resident.Values){backend.RemoveResource(5,m.Color);backend.RemoveResource(5,m.Normal);}resident.Clear();Array.Clear(table,0,table.Length);}
@@ -141,6 +147,8 @@ public sealed class VulkanFoliage : IDisposable
     }
     // Indices are validated against the vertex count when the part geometry is prepared.
     public static unsafe NativeFoliagePoint[] GeneratePoints(MyVertexFormatVoxelSingleData* vertices,uint* indices,int indexCount,int slot,byte material,float density,float scale,MatrixD rotation)
+        =>Exact(GeneratePointsInto(vertices,indices,indexCount,slot,material,density,scale,rotation,false));
+    static unsafe ArraySegment<NativeFoliagePoint> GeneratePointsInto(MyVertexFormatVoxelSingleData* vertices,uint* indices,int indexCount,int slot,byte material,float density,float scale,MatrixD rotation,bool pooled)
     {
         var result=pointScratch??=new List<NativeFoliagePoint>(4096);result.Clear();
         unchecked{for(int i=0;i+2<indexCount;i+=3){var a=vertices[indices[i]];var b=vertices[indices[i+1]];var c=vertices[indices[i+2]];Vector3 p0=a.Position*scale,p1=b.Position*scale,p2=c.Position*scale;
@@ -149,7 +157,7 @@ public sealed class VulkanFoliage : IDisposable
             var random=new StockRandom(0x12345678^seed);float spawn=Vector3.Cross(p1-p0,p2-p0).Length()*.5f*density*weight;int count=Math.Min(24,(int)spawn+(random.Float()<spawn-(float)Math.Floor(spawn)?1:0));
             Vector3 normal=Vector3.Normalize(VF_Packer.UnpackNormal(a.PackedNormal)+VF_Packer.UnpackNormal(b.PackedNormal)+VF_Packer.UnpackNormal(c.PackedNormal));normal=Vector3.Normalize(Vector3.TransformNormal(normal,(Matrix)rotation));uint packed=(uint)((normal.X*.5f+.5f)*255)|(((uint)((normal.Z*.5f+.5f)*127)|(normal.Y>0?128u:0))<<8);
             for(int point=0;point<count;++point){float r1=random.Float(),r2=random.Float(),root=(float)Math.Sqrt(r1);uint r=random.Int();Vector3 p=(1-root)*p0+(1-r2)*root*p1+r2*root*p2;result.Add(new NativeFoliagePoint{X=p.X,Y=p.Y,Z=p.Z,NormalSeedMaterial=packed|((r&255)<<16)|((uint)material<<24)});if(result.Count>4000000)throw new InvalidDataException("Foliage cell exceeds four million point limit.");}
-        }}return result.ToArray();
+        }}if(result.Count==0)return default;var points=pooled?StagingPool<NativeFoliagePoint>.Rent(result.Count):new NativeFoliagePoint[result.Count];result.CopyTo(points);return new ArraySegment<NativeFoliagePoint>(points,0,result.Count);
     }
     [ThreadStatic]static List<NativeFoliagePoint> pointScratch;
     private struct StockRandom

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Cut the renderer's steady allocation further. Planet hold allocation 703 → 323 MB per leg (gen-0 collections 85 → 33); 1500 m/s planet flight 1.20 → 0.74 GB (gen-0 107 → 60, gen-1 39 → 30; DX11 0.42 GB, 34 and 18). Two paired runs against the previous commit, before the foliage pool fix: planet hold median 1.88/1.89 → 1.84/1.86 ms, 1500 m/s median unchanged (3.02/3.00 → 3.03/2.97 ms), gen-1 40/42 → 36/34.
+  - Sprite packets hold plain values. Each glyph and HUD sprite built five small arrays a frame; arrays are built only for offscreen targets and tests. One-line text is no longer split.
+  - The probe configuration passes to native as input only: the plain `ref` marshalled its 7.5 KB frame block and projections back into new arrays on every call. The six probe faces write their frame constants and matrices into reused buffers.
+  - Foliage point slots come from a shared pool and return to it once the upload batch copies them (`SE_VULKAN_FOLIAGE_POINT_POOL=0`). The staging pool keeps up to 4 MB per size instead of 16 arrays.
+  - The billboard projections and the shadow pass constants reuse their arrays.
 - Cut the recorder's growth and the plugin's allocation when flying fast. 1500 m/s planet flight (two paired runs, the three switches off against on): median frame 3.01/3.08 → 2.99/3.02 ms, gen-1 collections 63/63 → 41/43, GC pause 1.05/1.02 → 0.77/0.79 s; planet hold unchanged. Each can be switched off:
   - The recorder's draw sort splits into four quarters sorted on workers and merged, for 2,048 draws or more. The comparator ends in the draw index, so the order is unchanged. Sort lap 0.336 → 0.208 ms (`SE_VULKAN_PARALLEL_SORT=0`).
   - The G-buffer's worker draw lists are built for all four phases in one pass, merging the GPU-resident batches into the already ordered managed entries instead of sorting each phase's whole list (`SE_VULKAN_OLD_MAIN_MERGE=0`; `SE_VULKAN_OLD_MAIN_MERGE_CHECK=1` compares against the per-phase lists and throws on a mismatch).
