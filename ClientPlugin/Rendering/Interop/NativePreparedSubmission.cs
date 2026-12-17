@@ -46,7 +46,7 @@ public sealed partial class NativeBackend
             f[0]=(float)world.M11;f[1]=(float)world.M21;f[2]=(float)world.M31;f[3]=(float)world.M41;
             f[4]=(float)world.M12;f[5]=(float)world.M22;f[6]=(float)world.M32;f[7]=(float)world.M42;
             f[8]=(float)world.M13;f[9]=(float)world.M23;f[10]=(float)world.M33;f[11]=(float)world.M43;}}
-        int cell=WideRigidBatchesEnabled?64:16,x=(int)Math.Floor(origin.X/cell),y=(int)Math.Floor(origin.Y/cell),z=(int)Math.Floor(origin.Z/cell);
+        int cell=WideRigidBatchesEnabled?64:16;RigidCell(origin,cell,out int x,out int y,out int z);
         if(lodAlpha==0&&stream==null&&count==1&&TryBulkModel(actor,flags,cascades,origin,radius,cell,x,y,z)){actor.UsedModelBatch=true;return;}
         if(lodAlpha==0&&stream==null&&count==1&&TryModelBatch(actor,flags,cascades,origin,radius,cell,x,y,z)){actor.UsedModelBatch=true;return;}
         using var appendProfile=ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.PreparedAppend,false);
@@ -66,7 +66,7 @@ public sealed partial class NativeBackend
         var hint=part.Hint;RigidBatch batch;
         if(RigidBatchHintsEnabled&&ReferenceEquals(hint.Owner,E)&&hint.Epoch==E.RigidCacheEpoch&&hint.Slot>=0&&hint.Slot<E.RigidBatchSlots.Count&&hint.Key.Flags==flags&&hint.Key.Cascades==cascades&&hint.Key.MainGroup==MainGroupToken&&hint.Key.OldOrder.Equals(part.OldOrder)&&hint.Key.Cell==cell&&hint.Key.X==x&&hint.Key.Y==y&&hint.Key.Z==z)batch=E.RigidBatchSlots[hint.Slot];
         else{
-            var key=new RigidBatchKey(part.Pipeline,part.Mesh,part.Color,part.Normal,part.Extensions,part.Alpha,part.Tint,part.Emissive,part.Dither,flags,cascades,origin,cell,part.Lod,MainGroupToken,part.OldOrder);
+            var key=new RigidBatchKey(part.Pipeline,part.Mesh,part.Color,part.Normal,part.Extensions,part.Alpha,part.Tint,part.Emissive,part.Dither,flags,cascades,x,y,z,cell,part.Lod,MainGroupToken,part.OldOrder);
             if(!E.RigidBatches.TryGetValue(key,out batch)){batch=new RigidBatch{Frame=-1,CacheIndex=E.RigidBatchSlots.Count,Constants=WorldConstants.Object(WorldLayouts[part.Pipeline+2],MatrixD.Identity,part.Tint,Vector3.Zero,part.Emissive,0,null,part.Dither,lod:part.Lod)};E.RigidBatches.Add(key,batch);E.RigidBatchSlots.Add(batch);}
             hint.Owner=E;hint.Epoch=E.RigidCacheEpoch;hint.Slot=batch.CacheIndex;hint.Key=key;
         }

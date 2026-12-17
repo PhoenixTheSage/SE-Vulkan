@@ -10,6 +10,16 @@ public sealed partial class NativeBackend
     public bool RigidBatchingEnabled {get;set;}=true;
     public bool RigidBatchHintsEnabled {get;set;}=true;
     public bool WideRigidBatchesEnabled {get;set;}=Environment.GetEnvironmentVariable("SE_VULKAN_WIDE_RIGID_BATCHES")!="0";
+    // Batch cells are world-space: a batch's bounds grow from its instances, so the cell only groups them. Cells of the
+    // camera-relative origin moved with the camera, so in flight every batch re-keyed every few frames and was rebuilt
+    // (new batch, instance array, object constants and dictionary entry) until 32,768 stale entries forced a reset.
+    // SE_VULKAN_WORLD_RIGID_CELLS=0 keys by the camera-relative origin.
+    public static bool WorldRigidCellsEnabled=Environment.GetEnvironmentVariable("SE_VULKAN_WORLD_RIGID_CELLS")!="0";
+    internal void RigidCell(Vector3 origin,int cell,out int x,out int y,out int z)
+    {
+        Vector3D at=WorldRigidCellsEnabled?CameraPosition+(Vector3D)origin:(Vector3D)origin;
+        x=(int)Math.Floor(at.X/cell);y=(int)Math.Floor(at.Y/cell);z=(int)Math.Floor(at.Z/cell);
+    }
     public uint LogicalRigidDraws { get=>E.LogicalRigidDraws; private set=>E.LogicalRigidDraws=value; }
     internal readonly struct RigidBatchKey : IEquatable<RigidBatchKey>
     {
@@ -19,8 +29,8 @@ public sealed partial class NativeBackend
         public readonly Vector3 Tint;
         public readonly float Emissive,Dither;
         public readonly int X,Y,Z,Cell;
-        public RigidBatchKey(uint pipeline,ulong mesh,ulong color,ulong normal,ulong extensions,ulong alpha,Vector3 tint,float emissive,float dither,uint flags,uint cascades,Vector3 origin,int cell,uint lod=0,uint mainGroup=0,NativeOldPartOrder oldOrder=default)
-        {OldOrder=oldOrder;Pipeline=pipeline;Lod=lod;MainGroup=mainGroup;Mesh=mesh;Color=color;Normal=normal;Extensions=extensions;Alpha=alpha;Tint=tint;Emissive=emissive;Dither=dither;Flags=flags;Cascades=cascades;Cell=cell;X=(int)Math.Floor(origin.X/cell);Y=(int)Math.Floor(origin.Y/cell);Z=(int)Math.Floor(origin.Z/cell);}
+        public RigidBatchKey(uint pipeline,ulong mesh,ulong color,ulong normal,ulong extensions,ulong alpha,Vector3 tint,float emissive,float dither,uint flags,uint cascades,int x,int y,int z,int cell,uint lod=0,uint mainGroup=0,NativeOldPartOrder oldOrder=default)
+        {OldOrder=oldOrder;Pipeline=pipeline;Lod=lod;MainGroup=mainGroup;Mesh=mesh;Color=color;Normal=normal;Extensions=extensions;Alpha=alpha;Tint=tint;Emissive=emissive;Dither=dither;Flags=flags;Cascades=cascades;Cell=cell;X=x;Y=y;Z=z;}
         public bool Equals(RigidBatchKey b)=>OldOrder.Equals(b.OldOrder)&&Pipeline==b.Pipeline && Lod==b.Lod && MainGroup==b.MainGroup && Mesh==b.Mesh && Color==b.Color && Normal==b.Normal && Extensions==b.Extensions && Alpha==b.Alpha && Tint==b.Tint && Emissive==b.Emissive && Dither==b.Dither && Flags==b.Flags && Cascades==b.Cascades && Cell==b.Cell && X==b.X && Y==b.Y && Z==b.Z;
         public override bool Equals(object b)=>b is RigidBatchKey key && Equals(key);
         public override int GetHashCode(){unchecked{int h=(int)Pipeline;h=h*31+(int)Lod;h=h*31+(int)MainGroup;h=h*31+Mesh.GetHashCode();h=h*31+Color.GetHashCode();h=h*31+Normal.GetHashCode();h=h*31+Extensions.GetHashCode();h=h*31+Alpha.GetHashCode();h=h*31+Tint.GetHashCode();h=h*31+Emissive.GetHashCode();h=h*31+Dither.GetHashCode();h=h*31+(int)Flags;h=h*31+(int)Cascades;h=h*31+Cell;h=h*31+X;h=h*31+Y;return h*31+Z;}}
@@ -59,7 +69,7 @@ public sealed partial class NativeBackend
             return AddWorldPacket(pipeline,mesh,color,normal,extensions,alpha,
                 WorldConstants.Object(WorldLayouts[pipeline],world,tint,hsv,emissive,0,null,dither,true,lod),
                 null,1,flags,cascades,origin,radius);
-        var key=new RigidBatchKey(pipeline,mesh,color,normal,extensions,alpha,tint,emissive,dither,flags,cascades,origin,WideRigidBatchesEnabled?64:16,lod,MainGroupToken,E.OldPartOrder);
+        int cell=WideRigidBatchesEnabled?64:16;RigidCell(origin,cell,out int cellX,out int cellY,out int cellZ);var key=new RigidBatchKey(pipeline,mesh,color,normal,extensions,alpha,tint,emissive,dither,flags,cascades,cellX,cellY,cellZ,cell,lod,MainGroupToken,E.OldPartOrder);
         RigidBatch batch;
         if(RigidBatchHintsEnabled && hint!=null && ReferenceEquals(hint.Owner,E) && hint.Epoch==E.RigidCacheEpoch && hint.Slot>=0 && hint.Slot<E.RigidBatchSlots.Count && hint.Key.Equals(key))
         {
