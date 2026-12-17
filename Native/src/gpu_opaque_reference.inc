@@ -61,6 +61,11 @@ Buffer opaque_reference_buffer(uint64_t bytes,VkBufferUsageFlags usage,const voi
     bool local=std::getenv("SE_VULKAN_GPU_OPAQUE_DEVICE_LOCAL")&&std::string(std::getenv("SE_VULKAN_GPU_OPAQUE_DEVICE_LOCAL"))=="1";auto b=make_buffer(std::max(bytes,uint64_t(4)),usage|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT,!(local&&gpu_working),true,local);
     try{if(b.mapped){if(data)std::memcpy(b.mapped,data,size_t(bytes));else std::memset(b.mapped,0,size_t(b.bytes));check(vmaFlushAllocation(allocator,b.memory,0,b.bytes),"flush opaque immutable input");}else{if(data)throw std::runtime_error("GPU working buffer initialization must be explicit");if(opaque_fills_batched){opaque_pending_fills.push_back({b.handle,b.bytes});return b;}immediate([&](VkCommandBuffer cmd){vkCmdFillBuffer(cmd,b.handle,0,b.bytes,0);VkMemoryBarrier2 m{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};m.srcStageMask=VK_PIPELINE_STAGE_2_TRANSFER_BIT;m.srcAccessMask=VK_ACCESS_2_TRANSFER_WRITE_BIT;m.dstStageMask=VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;m.dstAccessMask=VK_ACCESS_2_SHADER_STORAGE_READ_BIT|VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT|VK_ACCESS_2_UNIFORM_READ_BIT|VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};d.memoryBarrierCount=1;d.pMemoryBarriers=&m;vkCmdPipelineBarrier2(cmd,&d);});}}catch(...){destroy_buffer(b);throw;}return b;
 }
+// A host-written input with room past its rows: allocated zeroed at capacity, the first bytes copied from data.
+Buffer opaque_reference_buffer_room(uint64_t capacity,uint64_t bytes,VkBufferUsageFlags usage,const void* data){
+    auto b=opaque_reference_buffer(std::max(capacity,bytes),usage);if(!bytes)return b;
+    try{if(!b.mapped||!data)throw std::runtime_error("opaque input with room must be host-written");std::memcpy(b.mapped,data,size_t(bytes));check(vmaFlushAllocation(allocator,b.memory,0,bytes),"flush opaque input with room");}catch(...){destroy_buffer(b);throw;}return b;
+}
 void opaque_reference_read(Buffer& buffer,void* output,uint64_t bytes){
     if(bytes>buffer.bytes)throw std::runtime_error("opaque verification range");if(buffer.mapped){check(vmaInvalidateAllocation(allocator,buffer.memory,0,bytes),"invalidate opaque verification");std::memcpy(output,buffer.mapped,bytes);return;}
     auto staging=make_buffer(bytes,VK_BUFFER_USAGE_TRANSFER_DST_BIT,true,true);try{immediate([&](VkCommandBuffer cmd){VkMemoryBarrier2 m{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};m.srcStageMask=VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;m.srcAccessMask=VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;m.dstStageMask=VK_PIPELINE_STAGE_2_TRANSFER_BIT;m.dstAccessMask=VK_ACCESS_2_TRANSFER_READ_BIT;VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};d.memoryBarrierCount=1;d.pMemoryBarriers=&m;vkCmdPipelineBarrier2(cmd,&d);VkBufferCopy copy{0,0,bytes};vkCmdCopyBuffer(cmd,buffer.handle,staging.handle,1,&copy);m.srcStageMask=VK_PIPELINE_STAGE_2_TRANSFER_BIT;m.srcAccessMask=VK_ACCESS_2_TRANSFER_WRITE_BIT;m.dstStageMask=VK_PIPELINE_STAGE_2_HOST_BIT;m.dstAccessMask=VK_ACCESS_2_HOST_READ_BIT;vkCmdPipelineBarrier2(cmd,&d);});check(vmaInvalidateAllocation(allocator,staging.memory,0,bytes),"invalidate explicit opaque readback");std::memcpy(output,staging.mapped,bytes);}catch(...){destroy_buffer(staging);throw;}destroy_buffer(staging);
@@ -99,6 +104,10 @@ void init_opaque_reference(const SevkOpaqueReferenceConfig& c,bool shared_geomet
         if(c.source_count)s.source_inputs.assign(c.source_instances,c.source_instances+c.source_count*64ull);++opaque_source_epoch;
         s.material_ids.resize(gpu_opaque::texture_capacity);for(uint32_t t=0;t<c.material_count;t++)s.material_ids[t]=c.material_textures[t];
         s.part_count=c.part_count;s.view_count=s.view_capacity=c.view_count;s.reference_capacity=c.reference_capacity;s.draw_capacity=c.draw_capacity;s.source_count=c.source_count;
+        // A publication with spare slots also leaves room for families appended in place (gpu_scene_append_families).
+        s.family_capacity=c.family_count;s.part_capacity=c.part_count;s.batch_capacity=s.batch_count;
+        if(gpu_range_headroom&&gpu_append_families&&gpu_owned_inputs&&shared_geometry){s.family_capacity=std::min(8192u,c.family_count+std::max(16u,c.family_count/2));
+            s.part_capacity=std::min(gpu_opaque::max_parts,c.part_count+std::max(512u,c.part_count/2));s.batch_capacity=std::min(gpu_opaque::max_batches,s.batch_count+std::max(128u,s.batch_count/2));}
         for(uint32_t f=0;f<c.family_count;f++){auto& family=c.families[f];if(!family.generation||family.threshold_count>16||uint64_t(family.first_part)+family.part_count>c.part_count)throw std::runtime_error("invalid opaque immutable family");
             float last=-1;for(uint32_t l=0;l<family.threshold_count;l++){float value=family.thresholds[l];if(!std::isfinite(value)||value<0||value<last)throw std::runtime_error("invalid opaque LOD thresholds");last=value;}
             std::vector<bool> ready(family.threshold_count+1);for(uint32_t p=family.first_part;p<family.first_part+family.part_count;p++){auto& part=c.parts[p];if(part.family!=f||part.lod>family.threshold_count||!part.generation||part.reserved>=s.batch_count||part.vertex_offset||part.padding||part.draw_first||part.draw_capacity||!part.index_count||part.index_count%3||part.first_index%3||(!shared_geometry&&uint64_t(part.first_index)+part.index_count>c.index_count)||!(part.flags&3)||(part.flags&~63u)||((part.flags&12)==12)||((part.flags&12)&&!part.coverage_count)||part.coverage_count>32||(!shared_geometry&&part.material>=gpu_opaque::texture_capacity))throw std::runtime_error("invalid opaque immutable part");ready[part.lod]=true;}
@@ -123,29 +132,31 @@ void init_opaque_reference(const SevkOpaqueReferenceConfig& c,bool shared_geomet
         opaque_fills_batched=batch_fills;struct Unbatch{Renderer* r;~Unbatch(){r->opaque_fills_batched=false;r->opaque_pending_fills.clear();}} unbatch{this};
         s.versions.assign(c.actor_count,1);s.revision=1;constexpr auto storage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         s.depths.resize(c.view_count);
-        s.families=opaque_reference_buffer(c.family_count*sizeof(SevkOpaqueFamily),storage,c.families);
-        s.parts=opaque_reference_buffer(c.part_count*sizeof(SevkOpaquePart),storage,s.part_inputs.data());
+        s.families=opaque_reference_buffer_room(s.family_capacity*uint64_t(sizeof(SevkOpaqueFamily)),c.family_count*uint64_t(sizeof(SevkOpaqueFamily)),storage,c.families);
+        s.parts=opaque_reference_buffer_room(s.part_capacity*uint64_t(sizeof(SevkOpaquePart)),c.part_count*uint64_t(sizeof(SevkOpaquePart)),storage,s.part_inputs.data());
         s.gpu_part_inputs=s.part_inputs;refresh_opaque_distance_fade();
         s.recording_families=gpu_opaque::recording_family_batches(s.part_inputs,c.family_count);
         // Internal immutable selected-LOD lists. Public family/part ABI and
         // original part identities remain unchanged for coverage/readback.
-        std::vector<uint32_t> role_parts(c.family_count*17*2*2);
+        // Headers for every family the capacity admits, so an appended family's header never lands on a list.
+        std::vector<uint32_t> role_parts(s.family_capacity*17*2*2);
         for(uint32_t f=0;f<c.family_count;f++)for(uint32_t lod=0;lod<=c.families[f].threshold_count;lod++)for(uint32_t role=0;role<2;role++){
             uint32_t at=((f*17+lod)*2+role)*2;role_parts[at]=uint32_t(role_parts.size());
             auto& family=c.families[f];for(uint32_t p=family.first_part;p<family.first_part+family.part_count;p++)
                 if(c.parts[p].lod==lod&&(c.parts[p].flags&(role?1u:2u))){role_parts.push_back(p);++role_parts[at+1];}
         }
-        s.role_parts=opaque_reference_buffer(role_parts.size()*4ull,storage,role_parts.data());
+        s.role_used=uint32_t(role_parts.size());s.role_capacity=s.role_used+(s.part_capacity-c.part_count)*2;
+        s.role_parts=opaque_reference_buffer_room(s.role_capacity*4ull,role_parts.size()*4ull,storage,role_parts.data());
         s.sources=opaque_reference_buffer(c.source_count*64ull,storage,c.source_instances);
         if(!shared_geometry){s.vertices=opaque_reference_buffer(c.vertex_count*12ull,VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,c.vertices);s.indices=opaque_reference_buffer(c.index_count*4ull,VK_BUFFER_USAGE_INDEX_BUFFER_BIT,c.indices);}
         s.selectors=opaque_reference_buffer(c.actor_count*sizeof(SevkOpaqueSelector),storage);s.spot_signatures=opaque_reference_buffer(c.actor_count*64ull*48,storage,nullptr,true); // GPU-only (written and read by the cull): VRAM, not the BAR heap, which WDDM demotes when Resizable BAR is off
         s.object_inputs.reset(c.actor_count);
         for(auto& slot:s.slots){slot.versions.resize(c.actor_count);slot.appearance_versions.resize(c.actor_count);
-            if(gpu_owned_inputs)slot.parts=opaque_reference_buffer(c.part_count*sizeof(SevkOpaquePart),storage,s.gpu_part_inputs.data());
+            if(gpu_owned_inputs)slot.parts=opaque_reference_buffer_room(s.part_capacity*uint64_t(sizeof(SevkOpaquePart)),c.part_count*uint64_t(sizeof(SevkOpaquePart)),storage,s.gpu_part_inputs.data());
             slot.actors=opaque_reference_buffer(c.actor_count*sizeof(SevkOpaqueActor),storage);slot.object_inputs=opaque_reference_buffer(s.object_inputs.bytes.size(),storage);
             slot.views=opaque_reference_buffer(c.view_count*sizeof(SevkOpaqueView),storage);
             slot.selections=opaque_reference_buffer(c.actor_count*c.view_count*sizeof(SevkOpaqueSelection),storage,nullptr,true);
-            slot.groups=opaque_reference_buffer(c.part_count*c.view_count*2ull*12,storage|VK_BUFFER_USAGE_TRANSFER_DST_BIT,nullptr,true);
+            slot.groups=opaque_reference_buffer(s.part_capacity*c.view_count*2ull*12,storage|VK_BUFFER_USAGE_TRANSFER_DST_BIT,nullptr,true);
             slot.references=opaque_reference_buffer(c.reference_capacity*sizeof(SevkOpaqueReference),storage,nullptr,true);
             // Plan 4 run merge: args and stock draws hold one more view-sized region (the run region), counts hold one run
             // count per batch after the error flags, and runs is the host-written run table (stage 10). Only stock
@@ -153,13 +164,13 @@ void init_opaque_reference(const SevkOpaqueReferenceConfig& c,bool shared_geomet
             s.run_region=shared_geometry&&uint64_t(c.draw_capacity)*(c.view_count+1ull)*32<=gpu_opaque::storage_range;const uint64_t region_views=c.view_count+(s.run_region?1ull:0ull);
             slot.args=opaque_reference_buffer(c.draw_capacity*region_views*sizeof(SevkOpaqueIndirect),storage|VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,nullptr,true);
             slot.draws=opaque_reference_buffer(c.draw_capacity*c.view_count*sizeof(SevkOpaqueDrawRecord),storage,nullptr,true);
-            slot.counts=opaque_reference_buffer((c.view_count*s.batch_count+1+c.view_count+s.batch_count)*4ull,storage|(opaque_conditional?VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT:0)|VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT,nullptr,true);
+            slot.counts=opaque_reference_buffer((c.view_count*s.batch_capacity+1+c.view_count+s.batch_capacity)*4ull,storage|(opaque_conditional?VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT:0)|VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT,nullptr,true);
             slot.stock_objects=opaque_reference_buffer((c.reference_capacity+1)*128ull,storage|VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,nullptr,true);
             slot.stock_colour=opaque_reference_buffer(c.reference_capacity*64ull,storage,nullptr,true);
             slot.stock_depth=opaque_reference_buffer(c.reference_capacity*48ull,storage,nullptr,true);
             slot.stock_draws=opaque_reference_buffer(c.draw_capacity*region_views*32ull,storage,nullptr,true);
-            slot.runs=opaque_reference_buffer(s.run_region?(2+s.batch_count*6ull)*4:8,storage);
-            uint32_t blocks=(c.part_count*c.view_count*2+63)/64;slot.scan=opaque_reference_buffer((blocks+(blocks+63)/64)*4ull,storage,nullptr,true);
+            slot.runs=opaque_reference_buffer(s.run_region?(2+s.batch_capacity*6ull)*4:8,storage);
+            uint32_t blocks=(s.part_capacity*c.view_count*2+63)/64;slot.scan=opaque_reference_buffer((blocks+(blocks+63)/64)*4ull,storage,nullptr,true);
         }
         flush_opaque_fills();
         }

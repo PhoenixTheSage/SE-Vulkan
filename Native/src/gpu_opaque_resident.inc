@@ -139,6 +139,87 @@ bool gpu_scene_repartition_ranges(const std::vector<SevkOpaqueActor>& actors){
     }
     return false;
 }
+// New families join the published topology in place instead of republishing it, which cost about 110 ms of the build
+// thread on Pertam (6,350 actors) for each family first seen in flight. A publication with spare slots leaves room for
+// families, parts, batches and role lists (init_opaque_reference); an appended family's rows, role lists and batches
+// lie past the published ones, so frames in flight never read them, and each slot takes the new part rows when it
+// next latches. New batches start with empty argument ranges: the placement that follows re-cuts them
+// (gpu_scene_repartition_ranges). Everything is planned first; returns false, changing nothing, when the families do
+// not fit, and the caller republishes as before. SE_VULKAN_GPU_OPAQUE_APPEND_FAMILIES=0 always republishes.
+bool gpu_scene_append_families(const std::vector<gpu_scene::ResidentActor>& changed){
+    auto& resident=gpu_resident;auto& r=opaque_reference;auto& stock=opaque_stock;
+    if(!gpu_append_families||!gpu_resident_deltas||!gpu_in_place||!gpu_owned_inputs||!resident.published||!r.initialized||!r.stock_geometry||!stock.ready)return false;
+    std::vector<std::shared_ptr<const gpu_scene::Family>> added;std::set<const gpu_scene::Family*> seen;
+    // Only new actors' families: a published actor moving to a new family takes the binding patch (which keeps the family
+    // count, and so needs no append) or republishes.
+    for(auto& a:changed)if(resident.actor_indices.contains(a.handle))continue;else if(a.family&&!resident.family_indices.contains(a.family)&&seen.insert(a.family.get()).second)added.push_back(a.family);
+    if(added.empty())return false;
+    GpuSceneCostScope cost(gpu_scene_costs,GpuSceneCosts::AppendFamilies);
+    const uint32_t first_family=uint32_t(r.family_inputs.size()),first_part=r.part_count,first_batch=r.batch_count;
+    if(uint64_t(first_family)+added.size()>r.family_capacity)return false;
+    // Batches: an existing key keeps its batch; a new key appends one.
+    std::map<gpu_scene::BatchKey,uint32_t> batch_index;for(uint32_t b=0;b<resident.upload.source.batches.size();b++)batch_index.emplace(resident.upload.source.batches[b],b);
+    if(batch_index.size()!=r.batch_count)return false;
+    std::vector<gpu_scene::BatchKey> new_keys;std::vector<OpaqueStockState::Batch> new_batches;bool fits=true;
+    auto batch_of=[&](const gpu_scene::BatchKey& key,const gpu_scene::Part& part){auto [it,inserted]=batch_index.emplace(key,first_batch+uint32_t(new_keys.size()));
+        if(inserted){new_keys.push_back(key);SevkOpaqueStockBatch input{part.geometry.mesh,key.old?1u:0u,key.colour,key.depth,key.forward,key.flags,0};auto found=world.meshes.find(input.mesh);
+            if(found==world.meshes.end()||input.main_pipeline>=(input.old?2656u:28u)||input.depth_pipeline>=(input.old?2656u:28u)||(input.old&&(world_unfade(input.main_pipeline)>=96||world_unfade(input.depth_pipeline)>=96))){fits=false;new_batches.push_back({input});}
+            else{auto& main=input.old?stock.older[input.main_pipeline]:stock.newer[input.main_pipeline];auto& depth=input.old?stock.older[input.depth_pipeline]:stock.newer[input.depth_pipeline];if(!main.back||!depth.back)fits=false;
+                new_batches.push_back({input,found->second.vertices.handle,found->second.indices.handle});}}
+        return it->second;};
+    // Material slots, as a binding patch takes them: a texture already resident keeps its slot, a new one takes a free one.
+    auto next_materials=r.material_ids;std::vector<uint32_t> references(next_materials.size());
+    for(auto& part:r.gpu_part_inputs)for(uint32_t texture:part.textures)++references.at(texture);
+    auto texture_of=[&](uint64_t id)->uint32_t{if(!id)return 0;if(!textures.contains(id)){fits=false;return 0;}
+        auto found=std::find(next_materials.begin()+1,next_materials.end(),id);uint32_t at;
+        if(found!=next_materials.end())at=uint32_t(found-next_materials.begin());
+        else{auto free=std::find(references.begin()+1,references.end(),0u);if(free==references.end()){fits=false;return 0;}at=uint32_t(free-references.begin());next_materials[at]=id;}
+        ++references[at];return at;};
+    std::vector<SevkOpaqueFamily> families;std::vector<SevkOpaquePart> parts;std::vector<uint64_t> meshes;
+    for(uint32_t k=0;k<added.size()&&fits;k++)families.push_back(gpu_scene::emit_family(*added[k],first_family+k,first_part,parts,meshes,batch_of,texture_of));
+    if(!fits||parts.empty()||uint64_t(first_part)+parts.size()>r.part_capacity||uint64_t(first_batch)+new_batches.size()>r.batch_capacity)return false;
+    // The publication's family and part rules (init_opaque_reference), and the stock part derivation (set_opaque_stock_batches).
+    for(auto& family:families){if(family.threshold_count>16||!family.part_count)return false;float last=-1;for(uint32_t l=0;l<family.threshold_count;l++){float value=family.thresholds[l];if(!std::isfinite(value)||value<0||value<last)return false;last=value;}
+        std::vector<bool> ready(family.threshold_count+1);for(uint32_t p=family.first_part;p<family.first_part+family.part_count;p++){auto& part=parts[p-first_part];
+            if(part.lod>family.threshold_count||!part.index_count||part.index_count%3||part.first_index%3||!(part.flags&3)||(part.flags&~63u)||((part.flags&12)==12)||((part.flags&12)&&!part.coverage_count)||part.coverage_count>32)return false;ready[part.lod]=true;}
+        if(std::any_of(ready.begin(),ready.end(),[](bool value){return !value;}))return false;}
+    std::vector<SevkOpaquePart> derived=parts;std::vector<OpaqueStockState::Geometry> geometry;std::unordered_set<uint64_t> geometry_ids;for(auto& g:stock.geometry)geometry_ids.insert(g.id);
+    for(size_t p=0;p<derived.size();p++){auto& part=derived[p];auto it=world.meshes.find(meshes[p]);if(it==world.meshes.end()||uint64_t(part.first_index)+part.index_count>it->second.index_count)return false;
+        auto& mesh=it->second;auto& batch=part.reserved<first_batch?stock.batches[part.reserved]:new_batches[part.reserved-first_batch];
+        if(mesh.vertex_stride!=sizeof(SevkWorldVertex)||mesh.vertices.handle!=batch.vertices||mesh.indices.handle!=batch.indices||mesh.vertex_offset%sizeof(SevkWorldVertex)||mesh.index_offset%4||mesh.vertex_offset/sizeof(SevkWorldVertex)>INT32_MAX||mesh.index_offset/4+part.first_index>UINT32_MAX)return false;
+        part.padding=batch.input.old&&batch.input.depth_pipeline>=2560?1u:0u;part.first_index+=uint32_t(mesh.index_offset/4);part.vertex_offset=int32_t(mesh.vertex_offset/sizeof(SevkWorldVertex));
+        if(part.reserved<first_batch){part.draw_first=r.ranges[part.reserved].first;part.draw_capacity=r.ranges[part.reserved].capacity;}
+        if(geometry_ids.insert(meshes[p]).second)geometry.push_back({meshes[p],mesh.ray_stamp,mesh.vertices.handle,mesh.indices.handle,mesh.vertex_offset,mesh.index_offset});}
+    for(size_t p=0;p<parts.size();p++){parts[p].draw_first=derived[p].draw_first;parts[p].draw_capacity=derived[p].draw_capacity;}
+    std::vector<uint32_t> role_words;std::vector<std::array<uint32_t,2>> role_headers;
+    for(uint32_t k=0;k<families.size();k++){auto& family=families[k];uint32_t f=first_family+k;
+        for(uint32_t lod=0;lod<=family.threshold_count;lod++)for(uint32_t role=0;role<2;role++){uint32_t at=((f*17+lod)*2+role)*2;std::array<uint32_t,2> header{r.role_used+uint32_t(role_words.size()),0};
+            for(uint32_t p=family.first_part;p<family.first_part+family.part_count;p++){auto& part=parts[p-first_part];if(part.lod==lod&&(part.flags&(role?1u:2u))){role_words.push_back(p);++header[1];}}
+            role_headers.push_back(header);(void)at;}}
+    if(uint64_t(r.role_used)+role_words.size()>r.role_capacity||!r.role_parts.mapped||!r.families.mapped||!r.parts.mapped)return false;
+    // Commit. Recording reads the batch count, the stock batches and the recording families: none may be in flight.
+    wait_scene_idle();join_opaque_membership();
+    {auto* rows=static_cast<SevkOpaqueFamily*>(r.families.mapped);std::copy(families.begin(),families.end(),rows+first_family);
+        check(vmaFlushAllocation(allocator,r.families.memory,first_family*uint64_t(sizeof(SevkOpaqueFamily)),families.size()*uint64_t(sizeof(SevkOpaqueFamily))),"flush appended resident families");}
+    {auto* rows=static_cast<SevkOpaquePart*>(r.parts.mapped);std::copy(derived.begin(),derived.end(),rows+first_part);
+        check(vmaFlushAllocation(allocator,r.parts.memory,first_part*uint64_t(sizeof(SevkOpaquePart)),derived.size()*uint64_t(sizeof(SevkOpaquePart))),"flush appended resident parts");}
+    {auto* words=static_cast<uint32_t*>(r.role_parts.mapped);size_t h=0;
+        for(uint32_t k=0;k<families.size();k++)for(uint32_t lod=0;lod<=families[k].threshold_count;lod++)for(uint32_t role=0;role<2;role++){uint32_t at=(((first_family+k)*17+lod)*2+role)*2;words[at]=role_headers[h][0];words[at+1]=role_headers[h][1];++h;}
+        std::copy(role_words.begin(),role_words.end(),words+r.role_used);
+        check(vmaFlushAllocation(allocator,r.role_parts.memory,0,r.role_parts.bytes),"flush appended resident role lists");r.role_used+=uint32_t(role_words.size());}
+    r.family_inputs.insert(r.family_inputs.end(),families.begin(),families.end());r.part_inputs.insert(r.part_inputs.end(),parts.begin(),parts.end());
+    r.gpu_part_inputs.insert(r.gpu_part_inputs.end(),derived.begin(),derived.end());r.part_count+=uint32_t(parts.size());
+    for(auto& slot:r.slots)slot.pending_parts.emplace_back(first_part,uint32_t(parts.size()));
+    r.batch_count+=uint32_t(new_batches.size());r.ranges.resize(r.batch_count,OpaqueReferenceState::Range{0,0});
+    stock.batches.insert(stock.batches.end(),new_batches.begin(),new_batches.end());stock.geometry.insert(stock.geometry.end(),geometry.begin(),geometry.end());stock.geometry_validated=false;
+    r.recording_families=gpu_opaque::recording_family_batches(r.part_inputs,uint32_t(r.family_inputs.size()));r.run_plan_valid=false;r.stock_main_order={};refresh_opaque_distance_fade();
+    r.material_ids=std::move(next_materials);r.materials_dirty={true,true};stock.materials_dirty={true,true};
+    auto& upload=resident.upload;for(uint32_t k=0;k<added.size();k++){resident.family_indices.emplace(added[k],first_family+k);upload.source.families.push_back(added[k]);}
+    upload.families.insert(upload.families.end(),families.begin(),families.end());upload.parts.insert(upload.parts.end(),parts.begin(),parts.end());upload.part_meshes.insert(upload.part_meshes.end(),meshes.begin(),meshes.end());
+    upload.source.batches.insert(upload.source.batches.end(),new_keys.begin(),new_keys.end());for(auto& batch:new_batches)upload.batches.push_back(batch.input);
+    if(gpu_retain_families)resident.registry.retain(added);
+    resident.appended_families+=added.size();return true;
+}
 // In-place membership. Removed actors become invisible tombstone slots, added actors take free slots (a slot
 // that held the same family first, so reserved capacity is unchanged), and new instance sources append into the
 // spare rows of the published source table. Only actor inputs change, through the ordinary per-slot delta path, so
@@ -207,6 +288,7 @@ void queue_gpu_scene_frame(const SevkOpaqueFrame& frame,const SevkOpaqueView* vi
     // In-place membership changes only actor inputs and needs neither. A binding patch or a family/source/group
     // topology change of a published actor still takes the original path.
     auto changed=resident.registry.changed(resident.revision);
+    if(resident.topology!=resident.registry.topology())gpu_scene_append_families(changed);
     bool placed=resident.topology!=resident.registry.topology()&&gpu_scene_place_members(changed);
     bool patch=!placed;if(placed)for(auto& actor:changed)if(!resident.family_indices.contains(actor.family)){patch=true;break;}
     if(resident.topology!=resident.registry.topology()&&patch)wait_scene_idle();

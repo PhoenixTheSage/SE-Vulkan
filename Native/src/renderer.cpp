@@ -234,6 +234,9 @@ struct OpaqueReferenceState {
     std::vector<uint64_t> versions;std::vector<SevkOpaqueView> views;
     SevkOpaqueFrame frame{};uint32_t part_count{},view_count{},view_capacity{},reference_capacity{},draw_capacity{},source_count{},last_slot{};
     uint64_t revision{};uint32_t batch_count=1;bool initialized{},frame_ready{},published{},run_region{};
+    // Room a publication leaves for families appended in place (gpu_scene_append_families); equal to the counts when
+    // it leaves none. role_used is the role-list words in use (headers for family_capacity families, then the lists).
+    uint32_t family_capacity{},part_capacity{},batch_capacity{},role_capacity{},role_used{};
     bool view_batches{},role_streams{},stock_geometry{};std::vector<std::vector<uint32_t>> recording_batches;
     // Latched recording membership (gpu_opaque_stock.inc): the job's persistent output and whether apply supplied this frame's lists.
     std::vector<std::vector<uint32_t>> latch_batches;bool batches_applied{};std::shared_ptr<sevk_jobs::Group> membership_job;
@@ -277,7 +280,7 @@ struct GpuResidentState {uint64_t publications{},frames{};gpu_scene::Registry re
     std::array<uint64_t,5> topology_counts{};
     // In-place membership (gpu_scene_place_members): published slots no registered actor occupies, source rows
     // in use (the rest of the published source table is spare), and counters.
-    std::vector<uint32_t> free_slots;uint32_t source_used{};uint64_t placed{},tombstoned{},placement_fallbacks{},repartitions{};
+    std::vector<uint32_t> free_slots;uint32_t source_used{};uint64_t placed{},tombstoned{},placement_fallbacks{},repartitions{},appended_families{};
     std::unordered_map<uint64_t,uint32_t> actor_indices;
     std::map<std::shared_ptr<const gpu_scene::Family>,uint32_t> family_indices;
     std::map<std::shared_ptr<const gpu_scene::Source>,uint32_t> source_offsets;
@@ -996,6 +999,9 @@ struct Renderer {uint32_t recipe_generation=1;
     bool gpu_range_repartition=[]{auto v=std::getenv("SE_VULKAN_GPU_OPAQUE_RANGE_REPARTITION");return !(v&&std::strcmp(v,"0")==0);}();
     static uint64_t old_range_slots(uint32_t n,bool headroom){return headroom&&n?uint64_t(n)+n/4+1:n;}
     bool gpu_in_place=[](){auto value=std::getenv("SE_VULKAN_GPU_OPAQUE_IN_PLACE");return !(value&&std::strcmp(value,"0")==0);}();
+    // SE_VULKAN_GPU_OPAQUE_APPEND_FAMILIES=0: a family new to the published topology republishes it (about 110 ms on
+    // Pertam's 6,350 actors) instead of joining in place.
+    bool gpu_append_families=[](){auto value=std::getenv("SE_VULKAN_GPU_OPAQUE_APPEND_FAMILIES");return !(value&&std::strcmp(value,"0")==0);}();
     bool gpu_owned_inputs=[](){auto value=std::getenv("SE_VULKAN_GPU_OPAQUE_OWNED_INPUTS");return value&&std::strcmp(value,"1")==0;}();
     bool opaque_conditional{};
     SevkStats stats{}; std::string error, shader_directory, cache_directory, recent_validation, last_validation_error;

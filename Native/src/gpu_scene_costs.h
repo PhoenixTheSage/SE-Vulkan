@@ -15,7 +15,9 @@ struct GpuSceneCosts {
         PlaceNoSlots,PlaceNewFamily,PlaceNoSourceRows,PlaceCapacity,PlaceRanges,
         RangeRepartition,
         // A full publication (publish_gpu_scene) end to end, its wait for an idle scene, and its one zero-fill submission.
-        PublishTotal,PublishIdle,InitFills,Count};
+        PublishTotal,PublishIdle,InitFills,
+        // New families appended to the published topology in place (gpu_scene_append_families) instead of a publication.
+        AppendFamilies,Count};
     bool enabled=[](){auto value=std::getenv("SE_VULKAN_CPU_DETAIL");return value&&std::strcmp(value,"1")==0;}();
     std::array<uint64_t,Count*2> values{};
 };

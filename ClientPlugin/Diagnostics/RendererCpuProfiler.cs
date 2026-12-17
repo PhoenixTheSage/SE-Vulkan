@@ -270,7 +270,12 @@ public static class RendererCpuProfiler
                 int at=order[sampleCount-1-i];var phaseMs=new double[totals.Length];Array.Copy(walls,at*totals.Length,phaseMs,0,phaseMs.Length);
                 slowest[i]=new SlowFrame{Frame=samples[at],PhaseWallMs=phaseMs};
             }
-            return new TailSnapshot{Enabled=true,Frames=sampleCount,DroppedSamples=dropped,GcTaggedFrames=gcTagged,Rows=rows,Slowest=slowest};
+            // Each phase's single worst frame: a stall on the build or launch lane charges the frame it ran for, which
+            // is not the frame that waited for it, so the slowest frames by total wall time miss it.
+            var phaseMax=new PhaseMaxRow[totals.Length];for(int phase=0;phase<phaseMax.Length;phase++){int best=0;
+                for(int i=1;i<sampleCount;i++)if(walls[i*totals.Length+phase]>walls[best*totals.Length+phase])best=i;
+                phaseMax[phase]=new PhaseMaxRow{Phase=((Phase)phase).ToString(),MaxMs=walls[best*totals.Length+phase],Sequence=samples[best].Sequence};}
+            return new TailSnapshot{Enabled=true,Frames=sampleCount,DroppedSamples=dropped,GcTaggedFrames=gcTagged,Rows=rows,Slowest=slowest,PhaseMax=phaseMax};
         }
         public void Reset(){lock(gate){revision++;pending=0;if(Enabled)Array.Clear(accepted,0,accepted.Length);Array.Clear(totals,0,totals.Length);frames=lastSequence=overhead=dropped=0;sampleCount=0;thread=0;
             if(Enabled){Array.Clear(messageTicks,0,MessageTypes);Array.Clear(messageCalls,0,MessageTypes);Array.Clear(messageSpikeTicks,0,MessageTypes);}messageSpikeFrames=0;Monitor.PulseAll(gate);}}
@@ -317,5 +322,6 @@ public static class RendererCpuProfiler
     public sealed class TailRow {public string Phase;public double MeanMs,P95Ms,P99Ms,MeanOnSlowest5PercentMs;}
     public sealed class MessageRow {public string Type;public double CallsPerFrame,MsPerFrame,MsPerCall,MsPerSpikeFrame;}
     public sealed class MessageSnapshot {public bool Enabled;public long Frames,SpikeFrames;public double SpikeThresholdMs;public MessageRow[] Rows;}
-    public sealed class TailSnapshot {public bool Enabled;public int Frames,GcTaggedFrames;public long DroppedSamples;public TailRow[] Rows;public SlowFrame[] Slowest;}
+    public sealed class TailSnapshot {public bool Enabled;public int Frames,GcTaggedFrames;public long DroppedSamples;public TailRow[] Rows;public SlowFrame[] Slowest;public PhaseMaxRow[] PhaseMax;}
+    public sealed class PhaseMaxRow {public string Phase;public double MaxMs;public long Sequence;}
 }

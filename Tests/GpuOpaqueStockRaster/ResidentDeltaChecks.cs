@@ -50,6 +50,16 @@ static unsafe void ResidentDeltaChecks(NativeBackend backend,Func<byte[]> draw,A
         check(backend.GetGpuTopologyCounts()[5]==publications+1,"invisible shared owner prevents exclusive binding replacement");
         actor.Input.Flags&=~1u;dormant.Input.Flags|=1u;backend.UpdateGpuActors(new[]{actor,dormant},Array.Empty<NativeGpuOpaqueAppearance>());
         check(Frame().SequenceEqual(first)&&Frame().SequenceEqual(first),"shared family retains original texture when dormant owner becomes visible");
+        // A family new to the publication joins it in place; a NEW family owns its batches, so this appends one too.
+        if(deltas&&Environment.GetEnvironmentVariable("SE_VULKAN_GPU_OPAQUE_APPEND_FAMILIES")!="0"&&Environment.GetEnvironmentVariable("SE_VULKAN_GPU_OPAQUE_IN_PLACE")!="0"){
+            publications=backend.GetGpuTopologyCounts()[5];
+            ulong d=backend.RegisterGpuModel(new[]{Part(14)},false),fd=backend.RegisterGpuFamily(Array.Empty<float>(),new[]{d});
+            dormant.Input.Flags&=~1u;backend.UpdateGpuActors(new[]{dormant},Array.Empty<NativeGpuOpaqueAppearance>());
+            var newcomer=actor;newcomer.Handle=0;newcomer.Family=fd;newcomer.Group=703;newcomer.Input.Owner=11002;newcomer.Input.Flags|=1u;newcomer.Handle=backend.RegisterGpuActor(ref newcomer,Array.Empty<NativeGpuOpaqueAppearance>());
+            for(int slot=0;slot<2;slot++){check(Frame().SequenceEqual(second),"a NEW family appended in place matches native colour in slot "+slot);check(backend.ReadbackShadow(0,256).SequenceEqual(secondDepth),"a NEW family appended in place matches native depth in slot "+slot);}
+            check(backend.GetGpuTopologyCounts()[5]==publications,"a NEW family new to the publication appends in place ("+(backend.GetGpuTopologyCounts()[5]-publications)+" publications)");
+            backend.RemoveGpuResource(2,newcomer.Handle);check(Frame().SequenceEqual(Frame()),"removing the appended family's actor settles");
+        }
     }
     backend.ClearGpuScene();
 
@@ -113,10 +123,12 @@ static unsafe void ResidentDeltaChecks(NativeBackend backend,Func<byte[]> draw,A
             publications=backend.GetGpuTopologyCounts()[5];
             var laterFamily=backend.RegisterGpuFamily(Array.Empty<float>(),new[]{backend.RegisterGpuModel(new[]{oldPart},true)});
             var later=actor;later.Handle=0;later.Input.Owner=12400;later.Family=laterFamily;later.Source=sourceB;later.Handle=backend.RegisterGpuActor(ref later,Array.Empty<NativeGpuOpaqueAppearance>());
-            check(Frame().SequenceEqual(oldSecond)&&backend.GetGpuTopologyCounts()[5]==publications+1,"another new family publishes once while the fresh family has no actors");
+            // A new family joins the publication in place (gpu_scene_append_families) unless appends are off.
+            bool appends=Environment.GetEnvironmentVariable("SE_VULKAN_GPU_OPAQUE_APPEND_FAMILIES")!="0"&&Environment.GetEnvironmentVariable("SE_VULKAN_GPU_OPAQUE_OWNED_INPUTS")=="1";ulong familyCost=appends?0ul:1ul;
+            check(Frame().SequenceEqual(oldSecond)&&backend.GetGpuTopologyCounts()[5]==publications+familyCost,"another new family "+(appends?"appends in place":"publishes once")+" while the fresh family has no actors ("+(backend.GetGpuTopologyCounts()[5]-publications)+" publications)");
             backend.RemoveGpuResource(2,later.Handle);fresh.Handle=0;fresh.Input.Owner=12401;fresh.Handle=backend.RegisterGpuActor(ref fresh,Array.Empty<NativeGpuOpaqueAppearance>());
             check(Frame().SequenceEqual(oldSecond)&&Frame().SequenceEqual(oldSecond),"a returning actor of a retained family matches OLD colour");
-            check(backend.GetGpuTopologyCounts()[5]==publications+1,"a retained family's returning actor places without a publication ("+(backend.GetGpuTopologyCounts()[5]-publications)+" publications)");
+            check(backend.GetGpuTopologyCounts()[5]==publications+familyCost,"a retained family's returning actor places without a publication ("+(backend.GetGpuTopologyCounts()[5]-publications)+" publications)");
         }
     }
     backend.ClearGpuScene();

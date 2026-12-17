@@ -150,7 +150,7 @@ public sealed partial class Plugin
         var backend=(flightRenderer==null?null:BackendField?.GetValue(flightRenderer)) as ClientPlugin.Rendering.Interop.NativeBackend;ulong[] topology=null,costs=null;
         try{topology=backend?.GetGpuTopologyCounts();costs=backend?.GetGpuCpuCosts();}catch{}
         object churn;lock(gpuChurn){churn=gpuChurn.OrderByDescending(e=>e.Value[0]+e.Value[1]).Take(25).ToDictionary(e=>e.Key,e=>new{Added=e.Value[0],Removed=e.Value[1]});gpuChurn.Clear();}
-        string[] costNames={"Snapshot","Capacity","Initialize","InitRanges","InitBuffers","InitPipeline","StockPublication","DeltaIndices","DeltaInputs","DeltaAppearance","FrameValidation","StockGeometry","RecordingMembership","OwnedBindings","PlaceNoSlots","PlaceNewFamily","PlaceNoSourceRows","PlaceCapacity","PlaceRanges","RangeRepartition","PublishTotal","PublishIdle","InitFills"};
+        string[] costNames={"Snapshot","Capacity","Initialize","InitRanges","InitBuffers","InitPipeline","StockPublication","DeltaIndices","DeltaInputs","DeltaAppearance","FrameValidation","StockGeometry","RecordingMembership","OwnedBindings","PlaceNoSlots","PlaceNewFamily","PlaceNoSourceRows","PlaceCapacity","PlaceRanges","RangeRepartition","PublishTotal","PublishIdle","InitFills","AppendFamilies"};
         flightPhaseLegs.Add(new{Leg=flightWindowLeg,totals.Frames,GpuChurn=churn,
             Publications=topology!=null&&legTopology!=null?(long)(topology[5]-legTopology[5]):-1,TopologyCounts=topology,
             PublicationCostsMs=costs!=null&&legCosts!=null?costNames.Take(Math.Min(costs.Length,legCosts.Length)/2).Select((n,i)=>(n,calls:costs[i*2]-legCosts[i*2],ms:(costs[i*2+1]-legCosts[i*2+1])/1e6)).Where(x=>x.calls!=0).ToDictionary(x=>x.n,x=>new{Calls=x.calls,Ms=Math.Round(x.ms,1)}):null,
@@ -162,9 +162,19 @@ public sealed partial class Plugin
             MeanMCycles=totals.Rows.Where(r=>r.WallMs>=.05&&r.CyclesAvailable).OrderByDescending(r=>r.WallMs).ToDictionary(r=>r.Phase,r=>Math.Round(r.CpuCycles/1e6,3)),
             MeanAllocatedKb=totals.Rows.Where(r=>r.AllocatedBytes>=1024).OrderByDescending(r=>r.AllocatedBytes).ToDictionary(r=>r.Phase,r=>Math.Round(r.AllocatedBytes/1024,1)),
             Slowest=tails.Slowest.Select(f=>new{f.Frame.Sequence,f.Frame.FrameWallMs,f.Frame.Gen0Collections,f.Frame.Gen1Collections,f.Frame.Gen2Collections,
-                Phases=f.PhaseWallMs.Select((w,i)=>(w,i)).Where(x=>x.w>=1).OrderByDescending(x=>x.w).ToDictionary(x=>names[x.i],x=>Math.Round(x.w,2))}).ToArray()});
+                Phases=f.PhaseWallMs.Select((w,i)=>(w,i)).Where(x=>x.w>=1).OrderByDescending(x=>x.w).ToDictionary(x=>names[x.i],x=>Math.Round(x.w,2))}).ToArray(),
+            PhaseMax=PhaseMaxima(tails)});
         flightWindowLeg=null;
     }
+    // Each phase's worst single frame (2 ms and up). Separate and not inlined: pinned baseline plugins predate PhaseMax.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    static object PhaseMaxima(ClientPlugin.Diagnostics.RendererCpuProfiler.TailSnapshot tails)
+    {
+        try{return PhaseMaximaRows(tails);}catch(Exception e)when(e is MissingMemberException||e is TypeLoadException){return null;}
+    }
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    static object PhaseMaximaRows(ClientPlugin.Diagnostics.RendererCpuProfiler.TailSnapshot tails)=>
+        tails.PhaseMax?.Where(r=>r.MaxMs>=2).OrderByDescending(r=>r.MaxMs).ToDictionary(r=>r.Phase,r=>new{Ms=Math.Round(r.MaxMs,2),r.Sequence});
     // Resident voxel cells per leg: native draws and stale parts against the parts managed recorded (a stale part is a
     // committed cell that did not draw). Separate and not inlined: pinned baseline plugins predate resident cells.
     long[] voxelCellsAt;

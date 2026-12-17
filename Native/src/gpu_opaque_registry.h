@@ -103,6 +103,26 @@ struct Upload {
     std::vector<uint8_t> sources,objects;std::vector<SevkOpaqueSelector> selectors;
     std::vector<SevkOpaqueAppearance> appearances;std::vector<SevkOpaqueAppearanceUpdate> appearance_updates;
 };
+// One family's immutable publication rows: its family input and its parts (colour/forward parts, then depth segments
+// and their split pieces), numbered from part_base. batch_of(key,part) gives a part's batch index and texture(id) a
+// texture's material slot. Publication (Registry::upload) and in-place family appends both build rows here.
+template<class BatchOf,class TextureOf>
+inline SevkOpaqueFamily emit_family(const Family& family,uint32_t f,uint32_t part_base,std::vector<SevkOpaquePart>& parts,std::vector<uint64_t>& part_meshes,BatchOf&& batch_of,TextureOf&& texture){
+    SevkOpaqueFamily input{};input.generation=1;input.first_part=part_base+uint32_t(parts.size());input.threshold_count=uint32_t(family.thresholds.size());std::copy(family.thresholds.begin(),family.thresholds.end(),input.thresholds);
+    auto append=[&](const Part& part,uint32_t lod,bool old,uint32_t flags,std::span<const DepthPiece> coverage,uint32_t ordinal){
+        uint32_t batch=batch_of(batch_key(part,old,f,ordinal),part);
+        SevkOpaquePart p{};p.family=f;p.lod=lod;p.first_index=part.geometry.first;p.index_count=part.geometry.count;p.material=part.material.identity;p.flags=flags;p.generation=1;p.reserved=batch;
+        for(uint32_t t=0;t<4;t++)p.textures[t]=texture(part.material.textures[t]);p.coverage_count=uint32_t(coverage.size());for(uint32_t t=0;t<coverage.size();t++)p.coverage_materials[t]=coverage[t].material;
+        parts.push_back(p);part_meshes.push_back(part.geometry.mesh);
+    };
+    uint32_t ordinal=0;for(uint32_t lod=0;lod<family.levels.size();lod++){auto& model=*family.levels[lod];uint32_t first_ordinal=ordinal;for(auto& part:model.parts){if(part.colour||part.forward)append(part,lod,model.old,2|(part.forward?0u:16u)|(part.colour?0u:32u),{},ordinal);++ordinal;}
+        for(auto& segment:model.depth)for(size_t first=0;first<segment.pieces.size();first+=32){auto pieces=std::span(segment.pieces).subspan(first,std::min(size_t(32),segment.pieces.size()-first));Part range=segment.range;range.geometry.first=pieces.front().first;range.geometry.count=pieces.back().first+pieces.back().count-range.geometry.first;
+            auto source=std::find_if(model.parts.begin(),model.parts.end(),[&](const Part& p){return p.geometry.mesh==segment.range.geometry.mesh&&p.geometry.first==segment.range.geometry.first;});if(source==model.parts.end())throw std::runtime_error("depth segment lost its source part");uint32_t depth_ordinal=first_ordinal+uint32_t(source-model.parts.begin());
+            append(range,lod,model.old,1|(pieces.size()>1?4u:0u),pieces.size()>1?pieces:std::span<const DepthPiece>{},depth_ordinal);
+            if(pieces.size()>1)for(auto& piece:pieces){Part split=range;split.geometry.first=piece.first;split.geometry.count=piece.count;split.material.identity=piece.material;append(split,lod,model.old,1|8,pieces,depth_ordinal);}
+        }
+    }input.part_count=part_base+uint32_t(parts.size())-input.first_part;return input;
+}
 class Registry {
     native_pass::Handles<std::shared_ptr<const Model>> models;
     native_pass::Handles<std::shared_ptr<const Family>> families;
@@ -224,21 +244,9 @@ public:
             output.actors.reserve(n);output.handles.reserve(n);output.selectors.reserve(n);output.objects.reserve(n*128);output.appearance_updates.reserve(n);output.appearances.reserve(appearances);}std::map<BatchKey,uint32_t> batch_indices;
         for(uint32_t i=0;i<output.source.batches.size();i++){auto& b=output.source.batches[i];batch_indices[b]=i;output.batches.push_back({0,b.old?1u:0u,b.colour,b.depth,b.forward,b.flags,0});}
         auto texture=[&](uint64_t id){auto [it,added]=textures.emplace(id,uint32_t(output.textures.size()));if(added)output.textures.push_back(id);return it->second;};
-        auto append=[&](const Part& part,uint32_t family,uint32_t lod,bool old,uint32_t flags,std::span<const DepthPiece> coverage,uint32_t ordinal){
-            auto key=batch_key(part,old,family,ordinal);uint32_t batch=batch_indices.at(key);if(!output.batches[batch].mesh)output.batches[batch].mesh=part.geometry.mesh;
-            SevkOpaquePart p{};p.family=family;p.lod=lod;p.first_index=part.geometry.first;p.index_count=part.geometry.count;p.material=part.material.identity;p.flags=flags;p.generation=1;p.reserved=batch;
-            for(uint32_t t=0;t<4;t++)p.textures[t]=texture(part.material.textures[t]);p.coverage_count=uint32_t(coverage.size());for(uint32_t t=0;t<coverage.size();t++)p.coverage_materials[t]=coverage[t].material;
-            output.parts.push_back(p);output.part_meshes.push_back(part.geometry.mesh);
-        };
-        for(uint32_t f=0;f<output.source.families.size();f++){auto& family=output.source.families[f];family_indices[family]=f;SevkOpaqueFamily input{};input.generation=1;input.first_part=uint32_t(output.parts.size());input.threshold_count=uint32_t(family->thresholds.size());std::copy(family->thresholds.begin(),family->thresholds.end(),input.thresholds);
-            uint32_t ordinal=0;for(uint32_t lod=0;lod<family->levels.size();lod++){auto& model=*family->levels[lod];uint32_t first_ordinal=ordinal;for(auto& part:model.parts){if(part.colour||part.forward)append(part,f,lod,model.old,2|(part.forward?0u:16u)|(part.colour?0u:32u),{},ordinal);++ordinal;}
-                for(auto& segment:model.depth)for(size_t first=0;first<segment.pieces.size();first+=32){auto pieces=std::span(segment.pieces).subspan(first,std::min(size_t(32),segment.pieces.size()-first));Part range=segment.range;range.geometry.first=pieces.front().first;range.geometry.count=pieces.back().first+pieces.back().count-range.geometry.first;
-                    auto source=std::find_if(model.parts.begin(),model.parts.end(),[&](const Part& p){return p.geometry.mesh==segment.range.geometry.mesh&&p.geometry.first==segment.range.geometry.first;});if(source==model.parts.end())throw std::runtime_error("depth segment lost its source part");uint32_t depth_ordinal=first_ordinal+uint32_t(source-model.parts.begin());
-                    append(range,f,lod,model.old,1|(pieces.size()>1?4u:0u),pieces.size()>1?pieces:std::span<const DepthPiece>{},depth_ordinal);
-                    if(pieces.size()>1)for(auto& piece:pieces){Part split=range;split.geometry.first=piece.first;split.geometry.count=piece.count;split.material.identity=piece.material;append(split,f,lod,model.old,1|8,pieces,depth_ordinal);}
-                }
-            }input.part_count=uint32_t(output.parts.size())-input.first_part;output.families.push_back(input);
-        }
+        auto batch_of=[&](const BatchKey& key,const Part& part){uint32_t batch=batch_indices.at(key);if(!output.batches[batch].mesh)output.batches[batch].mesh=part.geometry.mesh;return batch;};
+        for(uint32_t f=0;f<output.source.families.size();f++){auto& family=output.source.families[f];family_indices[family]=f;
+            output.families.push_back(emit_family(*family,f,0,output.parts,output.part_meshes,batch_of,texture));}
         for(auto& source:output.source.sources){source_indices[source]=uint32_t(output.sources.size()/64);output.sources.insert(output.sources.end(),source->bytes.begin(),source->bytes.end());}
         for(uint32_t i=0;i<output.source.actors.size();i++){auto& resident=output.source.actors[i];auto a=resident.input.input;a.family=family_indices.at(resident.family);a.source_first=resident.source?source_indices.at(resident.source)+resident.input.source_first:0;a.source_count=resident.input.source_count;a.appearance_count=0;
             output.actors.push_back(a);output.handles.push_back(resident.handle);output.selectors.push_back(resident.input.selector);output.objects.insert(output.objects.end(),resident.input.object.begin(),resident.input.object.end());

@@ -72,102 +72,129 @@ namespace ClientPlugin.Rendering.Content
         {
             if (string.IsNullOrWhiteSpace(path)) return null;
             string key = path + "@" + scale.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
-            VulkanModel model = null;
-            if (models.TryGetValue(key, out model)) return model;
+            if (models.TryGetValue(key, out var loaded)) return loaded;
+            ParsedModel parsed = null;
             try
             {
-                var importer = new MyModelImporter();
-                importer.ImportData(path, Tags);
-                var tags = importer.GetTagData();
-                // DX11 keeps bounds authored on a geometry stub. Its geometry
-                // asset supplies vertex data, not the stub's culling metadata.
-                BoundingBox? authoredBounds=tags.TryGetValue("BoundingBox",out var authoredBox)?(BoundingBox)authoredBox:null;
-                var lods=tags.TryGetValue("LODs",out object descriptors)?(MyLODDescriptor[])descriptors:Array.Empty<MyLODDescriptor>();
-                object geometry;
-                if (tags.TryGetValue("GeometryDataAsset", out geometry))
-                {
-                    string geometryPath = new MyLODDescriptor { Model = (string)geometry }.GetModelAbsoluteFilePath(VulkanTextureCache.ResolvePath(path));
-                    importer.ImportData(geometryPath, Tags);
-                    tags = importer.GetTagData();
-                }
-                if (!tags.ContainsKey("Vertices") || !tags.ContainsKey("MeshParts")) throw new InvalidDataException("MWM has no drawable geometry: " + path);
-                var positions = (HalfVector4[])tags["Vertices"];
-                var normals = tags.ContainsKey("Normals") ? (Byte4[])tags["Normals"] : null;
-                var uv = tags.ContainsKey("TexCoords0") ? (HalfVector2[])tags["TexCoords0"] : null;
-                var tangents = tags.ContainsKey("Tangents") ? (Byte4[])tags["Tangents"] : null;
-                var bitangents = tags.ContainsKey("Binormals") ? (Byte4[])tags["Binormals"] : tags.ContainsKey("Bitangents") ? (Byte4[])tags["Bitangents"] : null;
-                float patternScale = tags.ContainsKey("PatternScale") ? (float)tags["PatternScale"] : 1;
-                if (patternScale <= 0) patternScale = 1;
-                model = new VulkanModel { Name = path, Scale=scale,LodDescriptors=lods, Vertices = new float[checked(positions.Length * 8)], Bounds = tags.ContainsKey("BoundingBox") ? (BoundingBox)tags["BoundingBox"] : BoundingBox.CreateInvalid() };
-                model.NewPipelineDataEligible=StockNewModelDataSuitable(tags);
-                model.LodDistances=new float[lods.Length];for(int i=0;i<lods.Length;i++)model.LodDistances[i]=lods[i].Distance;
-                if(tags.TryGetValue("MeshSections",out var sections))foreach(var section in (List<MyMeshSectionInfo>)sections)model.Sections[section.Name]=section.Meshes;
-                model.Bounds = new BoundingBox(model.Bounds.Min * scale, model.Bounds.Max * scale);
-                if(authoredBounds.HasValue)model.AuthoredBounds=new BoundingBox(authoredBounds.Value.Min*scale,authoredBounds.Value.Max*scale);
-                model.BlendIndices = tags.ContainsKey("BlendIndices") ? (Vector4I[])tags["BlendIndices"] : null;
-                model.BlendWeights = tags.ContainsKey("BlendWeights") ? (Vector4[])tags["BlendWeights"] : null;
-                for (int i = 0; i < positions.Length; ++i)
-                {
-                    Vector3 p = VF_Packer.UnpackPosition(positions[i]) * scale;
-                    Vector3 n = normals != null && i < normals.Length ? VF_Packer.UnpackNormal(normals[i]) : Vector3.Up;
-                    Vector2 t = uv != null && i < uv.Length ? uv[i].ToVector2() / patternScale : Vector2.Zero;
-                    // Both stock mesh pipelines store the scaled coordinates
-                    // back into their half stream before vertex fetch.
-                    if(patternScale!=1) t=new HalfVector2(t).ToVector2();
-                    WriteVertex(model.Vertices, i, p, n, t);
-                }
-                var authoredParts=(List<MyMeshPartInfo>)tags["MeshParts"];
-                var importedParts=new Dictionary<MyMeshPartInfo,VulkanModelPart>();
-                int authoredPartIndex=0;foreach (var source in authoredParts)
-                {
-                    int sourceIndex=authoredPartIndex++;
-                    model.StockMaterialNames.Add(source.GetMaterialName()??string.Empty);
-                    if (source.m_indices.Count == 0) continue;
-                    var part = new VulkanModelPart { SourceIndex=sourceIndex,Mesh = AllocateMesh(), MaterialName = source.GetMaterialName(),Technique=source.Technique, Indices = new uint[source.m_indices.Count] };
-                    for (int i = 0; i < part.Indices.Length; ++i)
-                    {
-                        int index = source.m_indices[i];
-                        if (index < 0 || index >= positions.Length) throw new InvalidDataException("MWM index outside vertex array.");
-                        part.Indices[i] = (uint)index;
-                    }
-                    var material = source.m_MaterialDesc;
-                    if (material != null)
-                    {
-                        part.ColorTexture = ResolveTexture(path, GetTexture(material, "ColorMetalTexture") ?? GetTexture(material, "DiffuseTexture"));
-                        part.NormalTexture = ResolveTexture(path, GetTexture(material, "NormalGlossTexture") ?? GetTexture(material, "NormalTexture"));
-                        part.ExtensionTexture = ResolveTexture(path, GetTexture(material, "AddMapsTexture"));
-                        part.AlphaTexture = ResolveTexture(path, GetTexture(material, "AlphamaskTexture"));
-                        if (source.Technique == MyMeshDrawTechnique.ALPHA_MASKED || source.Technique == MyMeshDrawTechnique.ALPHA_MASKED_SINGLE_SIDED || source.Technique == MyMeshDrawTechnique.MESH_INSTANCED_GENERIC_MASKED)
-                            part.Flags |= 1;
-                        if (source.Technique == MyMeshDrawTechnique.GLASS || source.Technique == MyMeshDrawTechnique.HOLO)
-                            part.Flags |= 4; // Separate transparency path.
-                        if (source.Technique == MyMeshDrawTechnique.HOLO) part.Flags |= 8;
-                    }
-                    model.Parts.Add(part);
-                    importedParts.Add(source,part);
-                }
-                // MyMwmData sorts the complete source list by technique before
-                // building NEW preprocessed parts. Keep the authored list for
-                // OLD proxy/cache registration, including its first-use roles.
-                var newSourceParts=new List<MyMeshPartInfo>(authoredParts);
-                newSourceParts.Sort((a,b)=>((int)a.Technique).CompareTo((int)b.Technique));
-                model.NewParts=new List<VulkanModelPart>();
-                foreach(var source in newSourceParts)if(importedParts.TryGetValue(source,out var part))model.NewParts.Add(part);
-                if (backend.WorldReady)
-                {
-                    UploadWorldModel(model, tangents, bitangents, normals);
-                }
+                parsed = prefetched.TryRemove(key, out var pending) ? pending.GetAwaiter().GetResult() : Parse(path, scale);
+                var model = parsed.Model;
+                if (backend.WorldReady) UploadWorldModel(model, parsed.Tangents, parsed.Bitangents, parsed.Normals);
                 else foreach (var part in model.Parts) backend.UploadMesh(part.Mesh, model.Vertices, part.Indices);
                 models.Add(key, model);
+                if (PrefetchLodModels && backend.WorldReady && model.LodDescriptors.Length > 0) PrefetchLods(model);
                 return model;
             }
             catch (Exception error)
             {
-                Release(model);
+                Release(parsed?.Model);
                 models[key] = null;
                 LoadFailed?.Invoke(path, error);
                 return null;
             }
+        }
+        // DX11 loads every LOD with its model (MyMeshes.LoadMesh), so a LOD switch never waits for a file. Here a LOD
+        // loads on its first use, which the build thread met as a 60 ms stall when a pass came into view. A loaded
+        // root now parses its LOD files on the thread pool; the first GetLod only uploads them (native uploads stay on
+        // the threads that own them). SE_VULKAN_PREFETCH_LODS=0 loads LODs on first use.
+        static readonly bool PrefetchLodModels = Environment.GetEnvironmentVariable("SE_VULKAN_PREFETCH_LODS") != "0";
+        private sealed class ParsedModel { public VulkanModel Model; public Byte4[] Tangents, Bitangents, Normals; }
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, System.Threading.Tasks.Task<ParsedModel>> prefetched = new System.Collections.Concurrent.ConcurrentDictionary<string, System.Threading.Tasks.Task<ParsedModel>>();
+        private void PrefetchLods(VulkanModel root)
+        {
+            string rootPath = VulkanTextureCache.ResolvePath(root.Name); float scale = root.Scale;
+            foreach (var descriptor in root.LodDescriptors)
+            {
+                string path = descriptor.GetModelAbsoluteFilePath(rootPath);
+                if (string.IsNullOrWhiteSpace(path)) continue;
+                string key = path + "@" + scale.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+                if (models.ContainsKey(key) || prefetched.ContainsKey(key)) continue;
+                var task = System.Threading.Tasks.Task.Run(() => Parse(path, scale));
+                task.ContinueWith(t => _ = t.Exception, System.Threading.Tasks.TaskContinuationOptions.OnlyOnFaulted);
+                prefetched[key] = task;
+            }
+        }
+        // The CPU half of a model load (MWM import, vertices, parts): no native calls, safe on any thread.
+        private ParsedModel Parse(string path, float scale)
+        {
+            VulkanModel model;
+            var importer = new MyModelImporter();
+            importer.ImportData(path, Tags);
+            var tags = importer.GetTagData();
+            // DX11 keeps bounds authored on a geometry stub. Its geometry
+            // asset supplies vertex data, not the stub's culling metadata.
+            BoundingBox? authoredBounds=tags.TryGetValue("BoundingBox",out var authoredBox)?(BoundingBox)authoredBox:null;
+            var lods=tags.TryGetValue("LODs",out object descriptors)?(MyLODDescriptor[])descriptors:Array.Empty<MyLODDescriptor>();
+            object geometry;
+            if (tags.TryGetValue("GeometryDataAsset", out geometry))
+            {
+                string geometryPath = new MyLODDescriptor { Model = (string)geometry }.GetModelAbsoluteFilePath(VulkanTextureCache.ResolvePath(path));
+                importer.ImportData(geometryPath, Tags);
+                tags = importer.GetTagData();
+            }
+            if (!tags.ContainsKey("Vertices") || !tags.ContainsKey("MeshParts")) throw new InvalidDataException("MWM has no drawable geometry: " + path);
+            var positions = (HalfVector4[])tags["Vertices"];
+            var normals = tags.ContainsKey("Normals") ? (Byte4[])tags["Normals"] : null;
+            var uv = tags.ContainsKey("TexCoords0") ? (HalfVector2[])tags["TexCoords0"] : null;
+            var tangents = tags.ContainsKey("Tangents") ? (Byte4[])tags["Tangents"] : null;
+            var bitangents = tags.ContainsKey("Binormals") ? (Byte4[])tags["Binormals"] : tags.ContainsKey("Bitangents") ? (Byte4[])tags["Bitangents"] : null;
+            float patternScale = tags.ContainsKey("PatternScale") ? (float)tags["PatternScale"] : 1;
+            if (patternScale <= 0) patternScale = 1;
+            model = new VulkanModel { Name = path, Scale=scale,LodDescriptors=lods, Vertices = new float[checked(positions.Length * 8)], Bounds = tags.ContainsKey("BoundingBox") ? (BoundingBox)tags["BoundingBox"] : BoundingBox.CreateInvalid() };
+            model.NewPipelineDataEligible=StockNewModelDataSuitable(tags);
+            model.LodDistances=new float[lods.Length];for(int i=0;i<lods.Length;i++)model.LodDistances[i]=lods[i].Distance;
+            if(tags.TryGetValue("MeshSections",out var sections))foreach(var section in (List<MyMeshSectionInfo>)sections)model.Sections[section.Name]=section.Meshes;
+            model.Bounds = new BoundingBox(model.Bounds.Min * scale, model.Bounds.Max * scale);
+            if(authoredBounds.HasValue)model.AuthoredBounds=new BoundingBox(authoredBounds.Value.Min*scale,authoredBounds.Value.Max*scale);
+            model.BlendIndices = tags.ContainsKey("BlendIndices") ? (Vector4I[])tags["BlendIndices"] : null;
+            model.BlendWeights = tags.ContainsKey("BlendWeights") ? (Vector4[])tags["BlendWeights"] : null;
+            for (int i = 0; i < positions.Length; ++i)
+            {
+                Vector3 p = VF_Packer.UnpackPosition(positions[i]) * scale;
+                Vector3 n = normals != null && i < normals.Length ? VF_Packer.UnpackNormal(normals[i]) : Vector3.Up;
+                Vector2 t = uv != null && i < uv.Length ? uv[i].ToVector2() / patternScale : Vector2.Zero;
+                // Both stock mesh pipelines store the scaled coordinates
+                // back into their half stream before vertex fetch.
+                if(patternScale!=1) t=new HalfVector2(t).ToVector2();
+                WriteVertex(model.Vertices, i, p, n, t);
+            }
+            var authoredParts=(List<MyMeshPartInfo>)tags["MeshParts"];
+            var importedParts=new Dictionary<MyMeshPartInfo,VulkanModelPart>();
+            int authoredPartIndex=0;foreach (var source in authoredParts)
+            {
+                int sourceIndex=authoredPartIndex++;
+                model.StockMaterialNames.Add(source.GetMaterialName()??string.Empty);
+                if (source.m_indices.Count == 0) continue;
+                var part = new VulkanModelPart { SourceIndex=sourceIndex,Mesh = AllocateMesh(), MaterialName = source.GetMaterialName(),Technique=source.Technique, Indices = new uint[source.m_indices.Count] };
+                for (int i = 0; i < part.Indices.Length; ++i)
+                {
+                    int index = source.m_indices[i];
+                    if (index < 0 || index >= positions.Length) throw new InvalidDataException("MWM index outside vertex array.");
+                    part.Indices[i] = (uint)index;
+                }
+                var material = source.m_MaterialDesc;
+                if (material != null)
+                {
+                    part.ColorTexture = ResolveTexture(path, GetTexture(material, "ColorMetalTexture") ?? GetTexture(material, "DiffuseTexture"));
+                    part.NormalTexture = ResolveTexture(path, GetTexture(material, "NormalGlossTexture") ?? GetTexture(material, "NormalTexture"));
+                    part.ExtensionTexture = ResolveTexture(path, GetTexture(material, "AddMapsTexture"));
+                    part.AlphaTexture = ResolveTexture(path, GetTexture(material, "AlphamaskTexture"));
+                    if (source.Technique == MyMeshDrawTechnique.ALPHA_MASKED || source.Technique == MyMeshDrawTechnique.ALPHA_MASKED_SINGLE_SIDED || source.Technique == MyMeshDrawTechnique.MESH_INSTANCED_GENERIC_MASKED)
+                        part.Flags |= 1;
+                    if (source.Technique == MyMeshDrawTechnique.GLASS || source.Technique == MyMeshDrawTechnique.HOLO)
+                        part.Flags |= 4; // Separate transparency path.
+                    if (source.Technique == MyMeshDrawTechnique.HOLO) part.Flags |= 8;
+                }
+                model.Parts.Add(part);
+                importedParts.Add(source,part);
+            }
+            // MyMwmData sorts the complete source list by technique before
+            // building NEW preprocessed parts. Keep the authored list for
+            // OLD proxy/cache registration, including its first-use roles.
+            var newSourceParts=new List<MyMeshPartInfo>(authoredParts);
+            newSourceParts.Sort((a,b)=>((int)a.Technique).CompareTo((int)b.Technique));
+            model.NewParts=new List<VulkanModelPart>();
+            foreach(var source in newSourceParts)if(importedParts.TryGetValue(source,out var part))model.NewParts.Add(part);
+            return new ParsedModel { Model = model, Tangents = tangents, Bitangents = bitangents, Normals = normals };
         }
 
         public VulkanModel PutRuntime(string name, MyModelData data) { lock (gate) return PutRuntimeLocked(name, data); }
@@ -407,7 +434,7 @@ namespace ClientPlugin.Rendering.Content
             model.ExpandedVertexBytes=model.UploadedVertexBytes=model.IndexBytes=model.SkinVertexBytes=model.SkinIndexBytes=0;
         }
 
-        public void Clear() { lock (gate) { FlushReleases(); foreach (var model in models.Values) Release(model); models.Clear(); } }
+        public void Clear() { lock (gate) { prefetched.Clear(); FlushReleases(); foreach (var model in models.Values) Release(model); models.Clear(); } }
         // Frame split (milestone 6): a runtime model replaced during Apply may still be drawn by the frame Build is
         // assembling, so its native meshes are released at the hand-off, once that Build has joined.
         public bool DeferReleases;
