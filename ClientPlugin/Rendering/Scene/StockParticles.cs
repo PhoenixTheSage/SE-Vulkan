@@ -1,6 +1,7 @@
 using System;
 using System.Reflection;
 using System.Collections.Concurrent;
+using System.Linq.Expressions;
 using VRage;
 using VRage.Render.Particles;
 using VRage.Render.Scene;
@@ -28,6 +29,28 @@ internal static class StockParticles
     internal static object StaticCall(Type type,string name,params object[] args)=>Invoke(type,null,name,args);
     private static object Invoke(Type type,object target,string name,object[] args){try{return methods.GetOrAdd((type,name,target==null),static key=>{var (type,name,isStatic)=key;return type.GetMethod(name,BindingFlags.Public|BindingFlags.NonPublic|(isStatic?BindingFlags.Static:BindingFlags.Instance))??throw new MissingMethodException(type.FullName,name);}).Invoke(target,args);}catch(TargetInvocationException e){throw e.InnerException??e;}}
     internal static object Manager=>StaticGet(Managers,"ParticleEffectsManager");
+    // Typed accessors for the per-light update: compiled once per member, they read and write without boxing. Through
+    // FieldInfo every float, vector, matrix and the 264-byte light data struct boxed on each access, several times
+    // per light per frame (about 60 KB a frame in particle updates). SE_VULKAN_PARTICLE_TYPED_ACCESS=0 uses reflection.
+    static readonly bool TypedAccess=Environment.GetEnvironmentVariable("SE_VULKAN_PARTICLE_TYPED_ACCESS")!="0";
+    internal static T GetAs<T>(object target,string name)=>TypedAccess?Typed<T>.Getter(target.GetType(),name)(target):(T)Get(target,name);
+    internal static void SetAs<T>(object target,string name,T value){if(TypedAccess)Typed<T>.Setter(target.GetType(),name)(target,value);else Set(target,name,value);}
+    internal static T CallAs<T>(object target,string name)=>TypedAccess?Typed<T>.Caller(target.GetType(),name)(target):(T)Call(target,name);
+    static class Typed<T>
+    {
+        static readonly ConcurrentDictionary<(Type,string),Func<object,T>> getters=new ConcurrentDictionary<(Type,string),Func<object,T>>(),callers=new ConcurrentDictionary<(Type,string),Func<object,T>>();
+        static readonly ConcurrentDictionary<(Type,string),Action<object,T>> setters=new ConcurrentDictionary<(Type,string),Action<object,T>>();
+        static Expression As(Expression value,Type type)=>value.Type==type?value:Expression.Convert(value,type);
+        public static Func<object,T> Getter(Type type,string name)=>getters.GetOrAdd((type,name),static key=>{
+            var target=Expression.Parameter(typeof(object));var member=Member(key.Item1,key.Item2,false);
+            return Expression.Lambda<Func<object,T>>(As(Expression.MakeMemberAccess(Expression.Convert(target,key.Item1),member),typeof(T)),target).Compile();});
+        public static Action<object,T> Setter(Type type,string name)=>setters.GetOrAdd((type,name),static key=>{
+            var target=Expression.Parameter(typeof(object));var value=Expression.Parameter(typeof(T));var access=Expression.MakeMemberAccess(Expression.Convert(target,key.Item1),Member(key.Item1,key.Item2,false));
+            return Expression.Lambda<Action<object,T>>(Expression.Assign(access,As(value,access.Type)),target,value).Compile();});
+        public static Func<object,T> Caller(Type type,string name)=>callers.GetOrAdd((type,name),static key=>{
+            var target=Expression.Parameter(typeof(object));var method=key.Item1.GetMethod(key.Item2,BindingFlags.Public|BindingFlags.NonPublic|BindingFlags.Instance,null,System.Type.EmptyTypes,null)??throw new MissingMethodException(key.Item1.FullName,key.Item2);
+            return Expression.Lambda<Func<object,T>>(As(Expression.Call(Expression.Convert(target,key.Item1),method),typeof(T)),target).Compile();});
+    }
 }
 internal sealed class StockEffect
 {
@@ -35,15 +58,15 @@ internal sealed class StockEffect
     // taken once (every read used to box through reflection, several times per light per frame).
     private readonly object value;internal StockEffect(object value){this.value=value;}
     float? elapsed,loop,scale,multiplier;bool? stopped;uint? parent;MatrixD? world;Vector3? gravity;
-    public float GetElapsedTime()=>elapsed??=(float)StockParticles.Call(value,"GetElapsedTime");public float GetLoopTime()=>loop??=(float)StockParticles.Call(value,"GetLoopTime");public float GetScale()=>scale??=(float)StockParticles.Call(value,"GetScale");
-    public float UserBirthMultiplier=>multiplier??=(float)StockParticles.Get(value,"UserBirthMultiplier");public bool IsStopped=>stopped??=(bool)StockParticles.Get(value,"IsStopped");public uint ParentID=>parent??=(uint)StockParticles.Get(value,"ParentID");public MatrixD WorldMatrix=>world??=(MatrixD)StockParticles.Get(value,"WorldMatrix");public Vector3 Gravity=>gravity??=(Vector3)StockParticles.Get(value,"Gravity");
+    public float GetElapsedTime()=>elapsed??=StockParticles.CallAs<float>(value,"GetElapsedTime");public float GetLoopTime()=>loop??=StockParticles.CallAs<float>(value,"GetLoopTime");public float GetScale()=>scale??=StockParticles.CallAs<float>(value,"GetScale");
+    public float UserBirthMultiplier=>multiplier??=StockParticles.GetAs<float>(value,"UserBirthMultiplier");public bool IsStopped=>stopped??=StockParticles.GetAs<bool>(value,"IsStopped");public uint ParentID=>parent??=StockParticles.GetAs<uint>(value,"ParentID");public MatrixD WorldMatrix=>world??=StockParticles.GetAs<MatrixD>(value,"WorldMatrix");public Vector3 Gravity=>gravity??=StockParticles.GetAs<Vector3>(value,"Gravity");
 }
 internal sealed class StockLight
 {
     private readonly object value;internal StockLight(object value){this.value=value;}
-    private T G<T>(string n)=>(T)StockParticles.Get(value,n);private void S<T>(string n,T v)=>StockParticles.Set(value,n,v);
+    private T G<T>(string n)=>StockParticles.GetAs<T>(value,n);private void S<T>(string n,T v)=>StockParticles.SetAs(value,n,v);
     MyParticleLightData? data;StockEffect effect;
-    public MyParticleLightData m_data=>data??=G<MyParticleLightData>("m_data");public StockEffect m_effect=>effect??=new StockEffect(StockParticles.Get(value,"m_effect"));
+    public MyParticleLightData m_data=>data??=G<MyParticleLightData>("m_data");public StockEffect m_effect=>effect??=new StockEffect(StockParticles.GetAs<object>(value,"m_effect"));
     public MyActor m_light{get=>G<MyActor>("m_light");set=>S("m_light",value);}public bool Enabled=>G<bool>("Enabled");public string Name=>G<string>("Name");
 public Vector3D m_position{get=>G<Vector3D>("m_position");set=>S("m_position",value);}
 public Vector4 m_color{get=>G<Vector4>("m_color");set=>S("m_color",value);}

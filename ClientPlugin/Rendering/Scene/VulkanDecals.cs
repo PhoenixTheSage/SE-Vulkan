@@ -42,7 +42,8 @@ internal sealed class VulkanDecals
     public void Draw(Vector3D camera,double now,long gameplayFrame,int quality)
     {
         time=now;int q=Math.Max(0,Math.Min(3,quality));for(int trail=0;trail<2;++trail){int[] limits=trail==0?globals.DecalQueueSize:globals.DecalTrailsQueueSize;int limit=limits!=null&&limits.Length>q?limits[q]:trail==0?1024:2048;var eligible=decals.Values.Where(d=>d.Trail==(trail!=0)&&!d.Flags.HasFlag(MyDecalFlags.IgnoreRenderLimits)&&double.IsPositiveInfinity(d.Fade)).ToArray();for(int i=0;i<eligible.Length-limit;++i)eligible[i].Fade=time+6;}
-        foreach(var d in decals.Values.ToArray())
+        drawScratch.Clear();drawScratch.AddRange(decals.Values);
+        foreach(var d in drawScratch)
         {
             if(d.Expiry<=gameplayFrame)d.Fade=Math.Min(d.Fade,time+6);if(d.Fade<=time){decals.Remove(d.Id);continue;}
             if(d.Flags.HasFlag(MyDecalFlags.Closed))continue;
@@ -50,12 +51,27 @@ internal sealed class VulkanDecals
             double distance=Vector3D.DistanceSquared(world.Translation,camera);float factor=q==0?.11111f:q==1?.44444f:1;
             if(distance>d.Distance*factor||packets.Count>=16384){if(!d.Flags.HasFlag(MyDecalFlags.IgnoreOffScreenDeletion)&&time-d.LastSeen>40)decals.Remove(d.Id);continue;}d.LastSeen=time;
             if(!materials.TryGetValue(d.Material??string.Empty,out var list)||d.Index<0||d.Index>=list.Length)continue;var material=list[d.Index];uint role=!string.IsNullOrEmpty(material.ColorMetalTexture)?1u:0u;if(!string.IsNullOrEmpty(material.NormalmapTexture))role|=2;if(!string.IsNullOrEmpty(material.ExtensionsTexture)&&role==3)role|=4;if(d.Flags.HasFlag(MyDecalFlags.Transparent))role=8;if(role==0)continue;
-            world.Translation-=camera;var data=new byte[128];void F(int offset,float[] values)=>Buffer.BlockCopy(values,0,data,offset,values.Length*4);
-            F(0,new[]{(float)world.M11,(float)world.M21,(float)world.M31,(float)world.M41,(float)world.M12,(float)world.M22,(float)world.M32,(float)world.M42,(float)world.M13,(float)world.M23,(float)world.M33,(float)world.M43});
-            float fade=(float)Math.Min(1,(d.Fade-time)/6)*(1-MathHelper.Clamp((float)(distance/(d.Distance*factor*.9)),0,1));F(48,new[]{fade});F(64,NativeBackend.MatrixValues(MatrixD.Invert(world)));
+            world.Translation-=camera;var data=new byte[128];
+            float fade=(float)Math.Min(1,(d.Fade-time)/6)*(1-MathHelper.Clamp((float)(distance/(d.Distance*factor*.9)),0,1));WriteConstants(data,world,fade);
             packets.Add(new NativeDecalDraw{Size=176,Role=role,Constants=data,Alpha=scene.TextureCache.GetTexture(material.AlphamaskTexture,false),Color=scene.TextureCache.GetTexture(material.ColorMetalTexture),Normal=scene.TextureCache.GetTexture(material.NormalmapTexture,false),Extensions=scene.TextureCache.GetTexture(material.ExtensionsTexture,true)});Submitted++;
         }
         ownersDirty=true;
+    }
+    // Same bytes the per-decal closure and temporary float arrays wrote: transposed world rows at 0, fade at 48, the
+    // inverse world matrix row-major at 64.
+    readonly List<Decal> drawScratch=new();
+    static unsafe void WriteConstants(byte[] data,in MatrixD world,float fade)
+    {
+        MatrixD inverse=MatrixD.Invert(world);
+        fixed(byte* bytes=data){float* f=(float*)bytes;
+            f[0]=(float)world.M11;f[1]=(float)world.M21;f[2]=(float)world.M31;f[3]=(float)world.M41;
+            f[4]=(float)world.M12;f[5]=(float)world.M22;f[6]=(float)world.M32;f[7]=(float)world.M42;
+            f[8]=(float)world.M13;f[9]=(float)world.M23;f[10]=(float)world.M33;f[11]=(float)world.M43;
+            f[12]=fade;
+            f[16]=(float)inverse.M11;f[17]=(float)inverse.M12;f[18]=(float)inverse.M13;f[19]=(float)inverse.M14;
+            f[20]=(float)inverse.M21;f[21]=(float)inverse.M22;f[22]=(float)inverse.M23;f[23]=(float)inverse.M24;
+            f[24]=(float)inverse.M31;f[25]=(float)inverse.M32;f[26]=(float)inverse.M33;f[27]=(float)inverse.M34;
+            f[28]=(float)inverse.M41;f[29]=(float)inverse.M42;f[30]=(float)inverse.M43;f[31]=(float)inverse.M44;}
     }
     public void Clear(){decals.Clear();owners.Clear();ownersDirty=false;packets.Clear();latchedPackets.Clear();backend.DecalPackets.Clear();}
 }
