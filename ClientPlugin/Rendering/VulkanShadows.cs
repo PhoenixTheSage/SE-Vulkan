@@ -9,7 +9,9 @@ namespace ClientPlugin.Rendering;
 internal sealed class VulkanShadows
 {
     private float[] splits = new float[6];
-    private float[] constantScratch,rowScratch;private readonly float[] cascadeRow=new float[16];
+    private float[] constantScratch,rowScratch;
+    // Two blocks in turn: native copies the block during the call, and StockConstants stays valid for the next frame.
+    private readonly byte[][] constantBytes=new byte[2][];private int constantFlip;private readonly float[] cascadeRow=new float[16];
     public readonly MyShadowsSettings Settings=new();
     private bool debugShadows=true;
     // Frame split (milestone 4): messages write AppliedSettings during Apply; Latch copies a change into Settings, which
@@ -174,7 +176,7 @@ internal sealed class VulkanShadows
                 constants[264+c*4]=(float)scale.X;constants[265+c*4]=(float)scale.Y;constants[266+c*4]=(float)scale.Z;constants[267+c*4]=0; // Unused stock padding; Scale.W is 0/0.
             }
             constants[256]=1;for(int c=1;c<8;c++)constants[256+c]=c<=count?splits[c-1]:1e20f;constants[296]=1f/resolution;constants[297]=Settings.Data.ZBias;
-            var bytes=new byte[1200];System.Buffer.BlockCopy(constants,0,bytes,0,1200);System.Buffer.BlockCopy(System.BitConverter.GetBytes(count),0,bytes,1192,4);System.Buffer.BlockCopy(System.BitConverter.GetBytes(ValidMask),0,bytes,1196,4);StockConstants=bytes;backend.SetShadowPassConstants(bytes);
+            var bytes=constantBytes[constantFlip^=1]??=new byte[1200];System.Buffer.BlockCopy(constants,0,bytes,0,1200);System.Buffer.BlockCopy(System.BitConverter.GetBytes(count),0,bytes,1192,4);System.Buffer.BlockCopy(System.BitConverter.GetBytes(ValidMask),0,bytes,1196,4);StockConstants=bytes;backend.SetShadowPassConstants(bytes);
         }else{StockConstants=null;backend.SetShadowPassConstants(null);}
     }
 }

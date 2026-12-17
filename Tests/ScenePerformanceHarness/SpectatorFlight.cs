@@ -130,7 +130,13 @@ public sealed partial class Plugin
     static string ActorModel(object data){var model=CachedField(modelFields,data.GetType(),"Model")?.GetValue(data);return model==null?"(none)":CachedField(nameFields,model.GetType(),"Name")?.GetValue(model) as string??"(unnamed)";}
     static void Churn(object data,int which){if(!flightRecording)return;string name;try{name=ActorModel(data);}catch{name="?";}lock(gpuChurn){if(!gpuChurn.TryGetValue(name,out var c))gpuChurn[name]=c=new long[2];c[which]++;}}
     static void GpuActorAdded(object data)=>Churn(data,0);
-    static void GpuActorRemoved(object data){if(Traverse.Create(data).Field("GpuHandle").GetValue<ulong>()!=0)Churn(data,1);}
+    // A compiled read: FieldInfo.GetValue boxed the handle on every removal, which the allocation sampler counted.
+    static readonly Dictionary<Type,Func<object,ulong>> handleReaders=new();
+    static void GpuActorRemoved(object data){
+        Func<object,ulong> read;lock(handleReaders){if(!handleReaders.TryGetValue(data.GetType(),out read)){var field=AccessTools.Field(data.GetType(),"GpuHandle");
+            if(field!=null){var target=System.Linq.Expressions.Expression.Parameter(typeof(object));read=System.Linq.Expressions.Expression.Lambda<Func<object,ulong>>(System.Linq.Expressions.Expression.Field(System.Linq.Expressions.Expression.Convert(target,data.GetType()),field),target).Compile();}
+            handleReaders[data.GetType()]=read;}}
+        if(read!=null&&read(data)!=0)Churn(data,1);}
     ulong[] legTopology,legCosts;
     // Per recorded leg: the renderer's completed frames (all lanes of each frame together), so the
     // slowest frames keep a consistent phase breakdown. Needs SE_VULKAN_CPU_DETAIL=1.

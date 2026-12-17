@@ -63,7 +63,7 @@ public sealed class MyVulkanRender : IMyRender
     private Matrix cameraCullProjection, cameraFarProjection;
     internal int MaximumRefreshHz => host?.MaximumRefreshHz ?? 60;
     private MatrixD cameraWorld=MatrixD.Identity;
-    private BoundingFrustumD voxelFrustum,voxelDrawFrustum;
+    private BoundingFrustumD voxelFrustum,voxelDrawFrustum;private readonly FrustumRing voxelFrusta=new(),voxelDrawFrusta=new();
     private float voxelFar=20000;
     private bool haveCamera;
     private bool cameraSmooth;
@@ -438,6 +438,7 @@ public sealed class MyVulkanRender : IMyRender
     void PublishVisible(HashSet<uint> set){var write=SharedData.VisibleObjects.Write;foreach(uint id in set)write.Add(id);set.Clear();}
     void EndOpenUploads(){if(!uploadsOpen)return;uploadsOpen=false;using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.EndUploads))backend.EndUploads();}
     // Apply: everything that consumes the game's update frame. Returns the frame for Build, or null when nothing is drawn.
+    readonly FramePacket[] framePackets=new FramePacket[4];int framePacketIndex;
     FramePacket ApplyFrame(bool draw, ReflexFrameHooks.FrameScope reflexFrame)
     {
         host.UpdateMonitor();
@@ -491,10 +492,10 @@ public sealed class MyVulkanRender : IMyRender
             using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.ProbeAmbient))probeAmbient=scene.GatherProbeAmbient(light.AmbientLightsGatherRadius,probes.AppliedSettings);
         }
         reflexFrame?.Validate();
-        var frame=new FramePacket{ReflexOutput=backend.CurrentReflexOutput,DrawScene=drawScene,ApplyBuildOrder=applyBuildOrder,Camera=camera,CameraView=cameraView,CameraProjection=cameraProjection,ViewProjection=viewProjection,VoxelDrawFrustum=voxelDrawFrustum,
-            Light=light,TextureMultipliers=textureMultipliers,RenderConfiguration=renderConfiguration,DeviceSettings=settings,BackBuffer=BackBufferResolution,
-            PostProcessingEnabled=Sandbox.Engine.Platform.VideoMode.MyVideoSettingsManager.CurrentGraphicsSettings.PostProcessingEnabled,
-            GameplayFrame=gameplayFrame,DrawTime=CurrentDrawTime,AnimationDelta=animationDelta,ProbeAmbient=probeAmbient,HaveCamera=haveCamera,CameraSmooth=cameraSmooth,CameraWorld=cameraWorld,VoxelFrustum=voxelFrustum,VoxelFar=voxelFar,ResetParticleCamera=particleCameraReset};
+        // A packet from a ring instead of a new one per frame: Apply fills every field, and at most two frames are in flight
+        // (one in Build, one in Apply) against the ring's four.
+        var frame=framePackets[framePacketIndex=(framePacketIndex+1)&3]??=new FramePacket();
+        frame.ReflexOutput=backend.CurrentReflexOutput;frame.DrawScene=drawScene;frame.ApplyBuildOrder=applyBuildOrder;frame.Camera=camera;frame.CameraView=cameraView;frame.CameraProjection=cameraProjection;frame.ViewProjection=viewProjection;frame.VoxelDrawFrustum=voxelDrawFrustum;frame.Light=light;frame.TextureMultipliers=textureMultipliers;frame.RenderConfiguration=renderConfiguration;frame.DeviceSettings=settings;frame.BackBuffer=BackBufferResolution;frame.PostProcessingEnabled=Sandbox.Engine.Platform.VideoMode.MyVideoSettingsManager.CurrentGraphicsSettings.PostProcessingEnabled;frame.GameplayFrame=gameplayFrame;frame.DrawTime=CurrentDrawTime;frame.AnimationDelta=animationDelta;frame.ProbeAmbient=probeAmbient;frame.HaveCamera=haveCamera;frame.CameraSmooth=cameraSmooth;frame.CameraWorld=cameraWorld;frame.VoxelFrustum=voxelFrustum;frame.VoxelFar=voxelFar;frame.ResetParticleCamera=particleCameraReset;
         particleCameraReset=false;
         // The stats overlay joins this frame's sprite batch (it reads the profiler and game stats only).
         renderStats.Draw(sprites, BackBufferResolution.X);
@@ -608,8 +609,8 @@ public sealed class MyVulkanRender : IMyRender
                 using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.Scene)){if(VulkanScene.OverlapPublicationEnabled)scene.FinishNativePassPublication();else scene.PublishNativePassScene();}if(scene.NativePassSceneEnabled||backend.GpuSceneEnabled)scene.AddVisible(frameVisible);
                 JoinEffects();
                 // Stage B's inputs (Plan 3 milestone 4): the world constants from stage A's state, and the projections.
-                using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.FrameConstants))launch.WorldFrame=WorldConstants.Frame(backend.WorldFrameLayout,cameraView,projection,worldResolution.X,worldResolution.Y,frameLight,scene.BloomEmissiveness,scene.BackgroundOrientation,environment.Fog,(float)drawTime.Seconds,animationDelta,renderConfiguration,haveParticleCamera?(Vector3)(camera-previousParticleCamera):Vector3.Zero,postprocess.Settings,backend.ProbesAvailableForFrame,resolution.Fraction,frame.TextureMultipliers);
-                launch.Projection=NativeBackend.MatrixValues(reversedProjection);launch.Inverse=NativeBackend.MatrixValues(MatrixD.Invert(reversedProjection));launch.WorldQueued=true;
+                using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.FrameConstants))launch.WorldFrame=WorldConstants.Frame(backend.WorldFrameLayout,cameraView,projection,worldResolution.X,worldResolution.Y,frameLight,scene.BloomEmissiveness,scene.BackgroundOrientation,environment.Fog,(float)drawTime.Seconds,animationDelta,renderConfiguration,haveParticleCamera?(Vector3)(camera-previousParticleCamera):Vector3.Zero,postprocess.Settings,backend.ProbesAvailableForFrame,resolution.Fraction,frame.TextureMultipliers,into:launch.WorldFrame);
+                NativeBackend.MatrixValues(reversedProjection,launch.Projection??=new float[16]);NativeBackend.MatrixValues(MatrixD.Invert(reversedProjection),launch.Inverse??=new float[16]);launch.WorldQueued=true;
                 previousParticleCamera=camera;haveParticleCamera=true;
             }
             JoinEffects();
@@ -833,8 +834,8 @@ public sealed class MyVulkanRender : IMyRender
         cameraWorld = MatrixD.Invert(view);
         if (scene != null) scene.CameraWorld = cameraWorld;
         camera = position;
-        voxelFrustum = new BoundingFrustumD(view * cameraCullProjection);
-        voxelDrawFrustum = new BoundingFrustumD(view * cameraFarProjection);
+        voxelFrustum = voxelFrusta.Next(view * cameraCullProjection);
+        voxelDrawFrustum = voxelDrawFrusta.Next(view * cameraFarProjection);
         cameraView = view;
         cameraView.Translation = Vector3D.Zero;
         viewProjection = cameraView * cameraProjection;

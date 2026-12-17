@@ -35,6 +35,7 @@ public sealed class ReflectedConstantBuffer
         return descriptor;
     }
     public static byte[] Rent(ShaderMetadata metadata, string name) => Rent(checked((int)Descriptor(metadata, name).BlockSize));
+    public static int BlockSize(ShaderMetadata metadata, string name) => checked((int)Descriptor(metadata, name).BlockSize);
     // Zeroed block of a known reflected size; packets added with recycleConstants return it.
     // Locked: voxel plan-ahead rents on a worker while the render thread rents and recycles.
     public static byte[] Rent(int size)

@@ -323,6 +323,12 @@ public sealed partial class NativeBackend
         // DXC -fspv-reflect declares Google semantic extensions. The world pass rejects every OpExtension.
         return SpirvRuntimeModule.Prepare(File.ReadAllBytes(result.SpirvPath));
     }
+    // Native copies both streams into staging during the call, so the caller frees them right after.
+    public unsafe void UploadWorldMesh(ulong id,NativeWorldVertex* vertices,int vertexCount,uint* indices,int indexCount)
+    {
+        if(vertices==null || indices==null)throw new ArgumentNullException("World geometry is required.");
+        Check(WorldApi.UploadNative(context,id,(IntPtr)vertices,(uint)vertexCount,(IntPtr)indices,(uint)indexCount),context);
+    }
     public void UploadWorldMesh(ulong id,NativeWorldVertex[] vertices,uint[] indices)
     {
         if(vertices==null || indices==null)throw new ArgumentNullException("World geometry is required.");
@@ -502,15 +508,16 @@ internal sealed class WorldFunctions
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int AttachFn(IntPtr ctx,uint slot,uint format,uint kind,byte[] vs,ulong vb,byte[] ps,ulong pb);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int LightingFn(IntPtr ctx,uint kind,byte[] spv,ulong bytes);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int UploadFn(IntPtr ctx,ulong id,[In] NativeWorldVertex[] vertices,uint vc,uint[] indices,uint ic);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int UploadNativeFn(IntPtr ctx,ulong id,IntPtr vertices,uint vc,IntPtr indices,uint ic);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int QueueFn(IntPtr ctx,byte[] frame,uint bytes,float[] projection,float[] inverse,[In] NativeWorldDraw[] draws,uint count);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int CubeFn(IntPtr ctx,ulong id,uint w,uint h,uint format,uint srgb,byte[] bytes,ulong count);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int SkyboxFn(IntPtr ctx,ulong id);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int StatsFn(IntPtr ctx,ref NativeWorkStats stats);
-    internal readonly PipelineFn InitPipeline;internal readonly MotionFn InitMotion;internal readonly AttachFn InitAttach;internal readonly LightingFn InitLighting;internal readonly UploadFn Upload;internal readonly QueueFn Queue;internal readonly CubeFn Cube;internal readonly SkyboxFn Skybox;internal readonly StatsFn Stats;internal readonly NativeFunctions.ContextFn BeginUploads,EndUploads;
+    internal readonly PipelineFn InitPipeline;internal readonly MotionFn InitMotion;internal readonly AttachFn InitAttach;internal readonly LightingFn InitLighting;internal readonly UploadFn Upload;internal readonly UploadNativeFn UploadNative;internal readonly QueueFn Queue;internal readonly CubeFn Cube;internal readonly SkyboxFn Skybox;internal readonly StatsFn Stats;internal readonly NativeFunctions.ContextFn BeginUploads,EndUploads;
     internal WorldFunctions(Func<string,IntPtr> symbol)
     {
         T Get<T>(string name)where T:Delegate=>(T)Marshal.GetDelegateForFunctionPointer(symbol(name),typeof(T));
-        InitPipeline=Get<PipelineFn>("sevk_init_world_pipeline");InitMotion=Get<MotionFn>("sevk_init_object_motion");InitAttach=Get<AttachFn>("sevk_init_gbuffer_attachment");InitLighting=Get<LightingFn>("sevk_init_world_lighting");Upload=Get<UploadFn>("sevk_upload_world_mesh");Queue=Get<QueueFn>("sevk_queue_world");Cube=Get<CubeFn>("sevk_upload_world_cube");Skybox=Get<SkyboxFn>("sevk_set_world_skybox");Stats=Get<StatsFn>("sevk_get_work_stats");BeginUploads=Get<NativeFunctions.ContextFn>("sevk_begin_uploads");EndUploads=Get<NativeFunctions.ContextFn>("sevk_end_uploads");
+        InitPipeline=Get<PipelineFn>("sevk_init_world_pipeline");InitMotion=Get<MotionFn>("sevk_init_object_motion");InitAttach=Get<AttachFn>("sevk_init_gbuffer_attachment");InitLighting=Get<LightingFn>("sevk_init_world_lighting");Upload=Get<UploadFn>("sevk_upload_world_mesh");UploadNative=Get<UploadNativeFn>("sevk_upload_world_mesh");Queue=Get<QueueFn>("sevk_queue_world");Cube=Get<CubeFn>("sevk_upload_world_cube");Skybox=Get<SkyboxFn>("sevk_set_world_skybox");Stats=Get<StatsFn>("sevk_get_work_stats");BeginUploads=Get<NativeFunctions.ContextFn>("sevk_begin_uploads");EndUploads=Get<NativeFunctions.ContextFn>("sevk_end_uploads");
     }
 }
 

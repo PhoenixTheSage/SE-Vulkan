@@ -183,24 +183,26 @@ public sealed partial class VulkanScene {
     // Every GPU-owned actor is tracked in gpuOwnedActors (registration and RemoveGpuActor), so this replaces a LINQ
     // count over every build actor each frame.
     bool AnyGpuOwnedActor(){foreach(var a in gpuOwnedActors)if(a.GpuOwned&&buildActors.TryGetValue(a.Id,out var current)&&ReferenceEquals(current,a))return true;return false;}
+    // Per-frame arrays kept while their sizes hold: native reads both during the calls that take them.
+    NativeGpuOpaqueView[] gpuPackedViews=Array.Empty<NativeGpuOpaqueView>();NativePassQueryResult[] gpuQueryResults=Array.Empty<NativePassQueryResult>();
     unsafe void PublishGpuScene(){
         if(!gpuActive)return;using var profile=ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.NativePassPublication);if(!AnyGpuOwnedActor()){if(gpuTopologyDirty)ClearGpuOwnership();return;}
-        NativePassFrame frame;NativeGpuOpaqueView[] packed;
+        NativePassFrame frame;NativeGpuOpaqueView[] packed;int packedCount;
         using(ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.GpuFrameInputs)){
-        var views=BuildNativeViews(out frame);packed=new NativeGpuOpaqueView[views.Count];
+        var views=BuildNativeViews(out frame);packed=gpuPackedViews;if(packed.Length<views.Count)gpuPackedViews=packed=new NativeGpuOpaqueView[Math.Max(views.Count,packed.Length*2)];packedCount=views.Count;
         for(int i=0;i<views.Count;i++){var v=views[i];var p=new NativeGpuOpaqueView{Id=v.Id,Light=v.Light,Flags=(v.Flags&1)|((v.Kind==1)?2u:0u)|((v.Flags&2)!=0?4u:0u)|((v.Flags&4)!=0?8u:0u)|((v.Flags&8)!=0?16u:0u)|((v.Kind==2)?32u:0u)|((v.Id>=15)?128u:0u),MinimumLod=v.MinimumLod,Shift=v.Shift,VisibleShift=v.VisibleShift,MinimumSizeSquared=v.MinimumSizeSquared,MaximumDistance=v.MaximumDistance};for(int n=0;n<24;n++)p.Planes[n]=v.Planes[n];packed[i]=p;}
         }
         // Reserve every cascade/probe role and both roles for current lights.
         // Light growth republishes capacity; it never disables a selected view.
         uint capacity=(uint)Math.Min(64,15+buildLights.Spots.Count*2);
-        if((gpuTopologyDirty&&(!gpuPublished||!GpuInPlaceMembership))||packed.Length>gpuViewCapacity){using var topologyProfile=ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.GpuTopologyPublication);backend.PublishGpuScene(capacity,0,0);gpuViewCapacity=capacity;gpuPublished=true;}gpuTopologyDirty=false;
+        if((gpuTopologyDirty&&(!gpuPublished||!GpuInPlaceMembership))||packedCount>gpuViewCapacity){using var topologyProfile=ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.GpuTopologyPublication);backend.PublishGpuScene(capacity,0,0);gpuViewCapacity=capacity;gpuPublished=true;}gpuTopologyDirty=false;
         var global=actorLodSettings.Global;var input=new NativeGpuOpaqueFrame{Coefficient=frame.Coefficient,Delta=frame.Delta,Flags=((frame.GlobalFlags&1)!=0?2u:0u)|((frame.GlobalFlags&2)!=0?1u:0u),Selection=(uint)frame.Selection,Epoch=++gpuEpoch,SmoothCameraDistance=frame.SmoothDistance,Hysteresis=global.HisteresisRatio,DeadZone=global.TransitionDeadZoneConst,DeadZoneMult=global.TransitionDeadZoneDistanceMult,MaximumSeconds=global.MaxTransitionInSeconds,MinimumSeconds=global.MinTransitionInSeconds,DistanceAdd=global.ObjectDistanceAdd,DistanceMult=global.ObjectDistanceMult};for(int n=0;n<3;n++)input.Camera[n]=frame.Camera[n];
         backend.SetSpotRedraw(buildLights.SpotStatic,buildLights.SpotDynamic);
         using(ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.NativePassPrepare))
-        using(ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.GpuResidentQueue))backend.QueueGpuSceneFrame(ref input,packed);
+        using(ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.GpuResidentQueue))backend.QueueGpuSceneFrame(ref input,packed,packedCount);
         NativePassQueryResult[] results;
         using(ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.GpuRootQueries)){
-            var queries=backend.GetGpuQueries(packed);results=new NativePassQueryResult[queries.Length];
+            var queries=backend.GetGpuQueries(packed,packedCount);results=gpuQueryResults;if(results.Length!=queries.Length)gpuQueryResults=results=new NativePassQueryResult[queries.Length];
             for(int i=0;i<queries.Length;i++){var q=queries[i];ulong hidden=0;if(buildActors.TryGetValue(q.Representative,out var actor)){if((q.Views&1)!=0&&QueryGroupVisibility(q.Representative))hidden|=1;uint cascades=(uint)(q.Views>>1)&255;hidden|=(ulong)(cascades&~FilterShadowGroupCascades(actor,cascades))<<1;}results[i]=new(){Group=q.Group,HiddenViews=hidden};}
         }
         using(ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.GpuVisibilityPublication))backend.PublishGpuVisibility(results);

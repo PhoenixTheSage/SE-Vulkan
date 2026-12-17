@@ -35,10 +35,13 @@ internal sealed class VulkanDecals
     public void Observe(MyRenderMessageBase message)
     {
         ownersDirty=true;
-        if(message is MyRenderMessageRemoveRenderObject r){foreach(uint id in decals.Values.Where(d=>d.Parents.Contains(r.ID)).Select(d=>d.Id).ToArray())decals.Remove(id);}
+        if(message is MyRenderMessageRemoveRenderObject r)RemoveParent(r.ID);
         if(message is MyRenderMessageSetCharacterTransforms t){foreach(var b in t.BoneDecalUpdates)if(decals.TryGetValue(b.DecalID,out var d)){Matrix skin=default;for(int i=0;i<4;++i){float w=d.Topo.BoneWeights[i];if(w==0)break;skin+=scene.GetDecalBone(t.CharacterID,d.Topo.BoneIndices[i],t.BoneAbsoluteTransforms)*w;}d.Topo.MatrixCurrent=d.Topo.MatrixBinding*skin;}}
         if(message is MyRenderMessageUpdateRenderCubeInstanceBuffer c){foreach(var update in c.DecalsData)if(update.InstanceIndex>=0&&update.InstanceIndex<c.InstanceData.Count&&decals.TryGetValue(update.DecalId,out var d)){var cube=c.InstanceData[update.InstanceIndex];if(!cube.EnableSkinning)continue;Matrix deform=cube.ConstructDeformedCubeInstanceMatrix(ref d.Topo.BoneIndices,ref d.Topo.BoneWeights,out Matrix local);d.Topo.MatrixCurrent=d.Topo.MatrixBinding*Matrix.Invert(local)*deform;}}
     }
+    // Its own method: the filter captures the removed id, and the compiler allocated that closure at the top of Observe,
+    // which runs for every render message.
+    void RemoveParent(uint parent){foreach(uint id in decals.Values.Where(d=>d.Parents.Contains(parent)).Select(d=>d.Id).ToArray())decals.Remove(id);}
     public void Draw(Vector3D camera,double now,long gameplayFrame,int quality)
     {
         time=now;int q=Math.Max(0,Math.Min(3,quality));for(int trail=0;trail<2;++trail){int[] limits=trail==0?globals.DecalQueueSize:globals.DecalTrailsQueueSize;int limit=limits!=null&&limits.Length>q?limits[q]:trail==0?1024:2048;var eligible=decals.Values.Where(d=>d.Trail==(trail!=0)&&!d.Flags.HasFlag(MyDecalFlags.IgnoreRenderLimits)&&double.IsPositiveInfinity(d.Fade)).ToArray();for(int i=0;i<eligible.Length-limit;++i)eligible[i].Fade=time+6;}

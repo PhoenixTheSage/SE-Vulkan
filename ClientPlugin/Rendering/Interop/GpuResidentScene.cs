@@ -134,7 +134,10 @@ public sealed partial class NativeBackend {
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]delegate int GpuQueriesFn(IntPtr ctx,IntPtr views,uint count,IntPtr queries,uint capacity,out uint total);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]delegate int GpuVisibilityFn(IntPtr ctx,IntPtr results,uint count);
     GpuQueriesFn gpuQueries;GpuVisibilityFn gpuVisibility;NativeFunctions.ContextFn gpuClear;
-    public unsafe NativePassQuery[] GetGpuQueries(NativeGpuOpaqueView[] views){gpuQueries??=PassFunction<GpuQueriesFn>("sevk_gpu_scene_queries");fixed(NativeGpuOpaqueView* v=views){Check(gpuQueries(context,(IntPtr)v,(uint)views.Length,IntPtr.Zero,0,out uint total),context);var output=new NativePassQuery[total];fixed(NativePassQuery* q=output)Check(gpuQueries(context,(IntPtr)v,(uint)views.Length,(IntPtr)q,total,out total),context);return output;}}
+    public NativePassQuery[] GetGpuQueries(NativeGpuOpaqueView[] views)=>GetGpuQueries(views,views.Length);
+    public unsafe NativePassQuery[] GetGpuQueries(NativeGpuOpaqueView[] views,int viewCount){if((uint)viewCount>(uint)views.Length)throw new ArgumentOutOfRangeException(nameof(viewCount));gpuQueries??=PassFunction<GpuQueriesFn>("sevk_gpu_scene_queries");fixed(NativeGpuOpaqueView* v=views){Check(gpuQueries(context,(IntPtr)v,(uint)viewCount,IntPtr.Zero,0,out uint total),context);var output=gpuQueryArray;if(output.Length!=total)gpuQueryArray=output=new NativePassQuery[total];fixed(NativePassQuery* q=output)Check(gpuQueries(context,(IntPtr)v,(uint)viewCount,(IntPtr)q,total,out total),context);return output;}}
+    // Reused while the query count holds (the caller reads it before the next frame's call); it was a new array per frame.
+    NativePassQuery[] gpuQueryArray=Array.Empty<NativePassQuery>();
     public unsafe void PublishGpuVisibility(NativePassQueryResult[] results){gpuVisibility??=PassFunction<GpuVisibilityFn>("sevk_gpu_scene_visibility");fixed(NativePassQueryResult* r=results)Check(gpuVisibility(context,(IntPtr)r,(uint)results.Length),context);}
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]delegate int GpuTopologyFn(IntPtr ctx,[Out]ulong[] counts,uint count);
     GpuTopologyFn gpuTopology;
@@ -157,7 +160,8 @@ public sealed partial class NativeBackend {
     GpuSelectorFn gpuSelector;PassRemoveFn gpuRemove;
     public NativeGpuOpaqueSelector GetGpuSelector(ulong actor){gpuSelector??=PassFunction<GpuSelectorFn>("sevk_gpu_scene_selector");Check(gpuSelector(context,actor,out var selector),context);return selector;}
     public void RemoveGpuResource(uint kind,ulong handle){gpuRemove??=PassFunction<PassRemoveFn>("sevk_gpu_scene_remove");Check(gpuRemove(context,kind,handle),context);}
-    public unsafe void QueueGpuSceneFrame(ref NativeGpuOpaqueFrame frame,NativeGpuOpaqueView[] views){gpuResidentFrame??=PassFunction<GpuRefFrameFn>("sevk_gpu_scene_frame");fixed(NativeGpuOpaqueView* v=views)Check(gpuResidentFrame(context,ref frame,(IntPtr)v,(uint)views.Length),context);}
+    public void QueueGpuSceneFrame(ref NativeGpuOpaqueFrame frame,NativeGpuOpaqueView[] views)=>QueueGpuSceneFrame(ref frame,views,views.Length);
+    public unsafe void QueueGpuSceneFrame(ref NativeGpuOpaqueFrame frame,NativeGpuOpaqueView[] views,int viewCount){if((uint)viewCount>(uint)views.Length)throw new ArgumentOutOfRangeException(nameof(viewCount));gpuResidentFrame??=PassFunction<GpuRefFrameFn>("sevk_gpu_scene_frame");fixed(NativeGpuOpaqueView* v=views)Check(gpuResidentFrame(context,ref frame,(IntPtr)v,(uint)viewCount),context);}
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]delegate int GpuModelOrderedFn(IntPtr context,IntPtr parts,IntPtr orders,uint count,uint old,out ulong handle);
     GpuModelOrderedFn gpuModelOrdered;
     public ulong RegisterGpuModel(NativePassPart[] parts,bool old)=>RegisterGpuModel(parts,old,null);

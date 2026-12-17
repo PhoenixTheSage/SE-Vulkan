@@ -25,6 +25,7 @@ namespace ClientPlugin.Rendering.Scene
     /// </summary>
     public sealed partial class VulkanScene : MyScene, IDisposable
     {
+        private readonly FrustumRing viewFrusta=new(),lightFarFrusta=new();
         internal double MotionMessageTime { get; set; }
         private readonly Dictionary<uint, (RenderPoseHistory History, bool Local)> motion = new();
         private readonly HashSet<uint> moving = new();
@@ -554,7 +555,7 @@ namespace ClientPlugin.Rendering.Scene
                     applyLodSettings.CopyFrom(((MyRenderMessageUpdateNewLoddingSettings)message).Settings);lodSettingsChanged=true;return false;
                 case MyRenderMessageEnum.SetCameraViewMatrix:
                     var camera = (MyRenderMessageSetCameraViewMatrix)message;
-                    Next.Frustum = new BoundingFrustumD(camera.ViewMatrix * camera.ProjectionMatrix);Next.LightFarFrustum=new BoundingFrustumD(camera.ViewMatrix*camera.ProjectionFarMatrix);
+                    Next.Frustum = viewFrusta.Next(camera.ViewMatrix * camera.ProjectionMatrix);Next.LightFarFrustum=lightFarFrusta.Next(camera.ViewMatrix*camera.ProjectionFarMatrix);
                     Environment.CameraPosition = camera.CameraPosition;
                     GameCameraWorld = MatrixD.Invert(camera.ViewMatrix); GameCameraWorld.Translation = camera.CameraPosition;
                     Next.LodFov=camera.FOV;

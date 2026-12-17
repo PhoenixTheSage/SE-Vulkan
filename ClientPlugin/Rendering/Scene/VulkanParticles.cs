@@ -17,7 +17,7 @@ namespace ClientPlugin.Rendering.Scene;
 internal sealed partial class VulkanParticles : IDisposable
 {
     private readonly NativeBackend backend;private readonly VulkanScene scene;
-    private readonly MyGPUEmitterLayoutData[] emitters=new MyGPUEmitterLayoutData[1024];
+    private readonly MyGPUEmitterLayoutData[] emitters=new MyGPUEmitterLayoutData[1024];private readonly object[] gatherArguments=new object[3];
     private const ulong Atlas=0x700000001;private string[] files=Array.Empty<string>();
     private readonly Harmony hooks=new Harmony("PhoenixTheSage.SE-Vulkan.ParticleCPU");
     internal static VulkanParticles Current;
@@ -33,9 +33,9 @@ internal sealed partial class VulkanParticles : IDisposable
         VulkanDiagnostics.Set("Particle CPU bridge",SubsystemState.Ready,"Stock effect/emitter curves retained; D3D atlas upload replaced by Vulkan array upload. Installed IL fingerprints, runtime signatures and competing hook owners checked.");
         }catch{Current=null;hooks.UnpatchAll(hooks.Id);throw;}
     }
-    private static bool CloseLightPrefix(object __instance){if(Current==null)return true;Current.CloseParticleLight(new StockLight(__instance));return false;}
+    private static bool CloseLightPrefix(object __instance){if(Current==null)return true;Current.CloseParticleLight(StockLight.For(__instance));return false;}
     private static bool SkipTextureUpload()=>Current==null;
-    private static bool UpdateLightPrefix(object __instance){if(Current==null)return true;Current.UpdateStockLight(new StockLight(__instance));return false;}
+    private static bool UpdateLightPrefix(object __instance){if(Current==null)return true;Current.UpdateStockLight(StockLight.For(__instance));return false;}
     public bool Process(MyRenderMessageBase message)
     {
         if(message is MyRenderMessageCreateParticleEffect c){StockParticles.Call(StockParticles.Manager,"Create",c.ID,c.Data,c.DebugName);return true;}
@@ -56,9 +56,9 @@ internal sealed partial class VulkanParticles : IDisposable
     }
     public void Draw(Vector3D camera,float delta,MyRenderSettings settings)
     {
-        StockParticles.StaticSet(StockParticles.Render,"Settings",settings);StockParticles.StaticCall(StockParticles.Emitters,"UpdateParticleSettings");var matrices=StockParticles.Get(StockParticles.StaticGet(StockParticles.Render,"Environment"),"Matrices");StockParticles.Set(matrices,"CameraPosition",camera);
-        StockParticles.StaticCall(StockParticles.Common,"SetConstFrameTimeDelta",delta>0?Math.Min(delta,.066f):-1);StockParticles.StaticCall(StockParticles.Common,"UpdateTimers");StockParticles.Call(StockParticles.Manager,"Update");StockParticles.Call(StockParticles.Manager,"Draw");
-        var gather=new object[]{emitters,null,null};int count=(int)StockParticles.StaticCall(StockParticles.Emitters,"Gather",gather);string[] next=(string[])StockParticles.StaticCall(StockParticles.Emitters,"GetTextureArrayFileList");
+        StockParticles.StaticSetAs(StockParticles.Render,"Settings",settings);StockParticles.StaticCall(StockParticles.Emitters,"UpdateParticleSettings");var matrices=StockParticles.Get(StockParticles.StaticGet(StockParticles.Render,"Environment"),"Matrices");StockParticles.SetAs(matrices,"CameraPosition",camera);
+        StockParticles.StaticCallWith(StockParticles.Common,"SetConstFrameTimeDelta",delta>0?Math.Min(delta,.066f):-1f);StockParticles.StaticCall(StockParticles.Common,"UpdateTimers");StockParticles.Call(StockParticles.Manager,"Update");StockParticles.Call(StockParticles.Manager,"Draw");
+        var gather=gatherArguments;gather[0]=emitters;gather[1]=gather[2]=null;int count=(int)StockParticles.StaticCall(StockParticles.Emitters,"Gather",gather);string[] next=(string[])StockParticles.StaticCall(StockParticles.Emitters,"GetTextureArrayFileList");
         if(next.Length>256)throw new InvalidOperationException("Stock particle atlas exceeds its 8-bit texture index.");
         var submission=applySubmission;
         if(next.Length>0&&!files.SequenceEqual(next)){submission.AtlasSources=next.Select(f=>scene.TextureCache.GetTexture(f)).ToArray();files=next;}

@@ -11,33 +11,36 @@ public sealed partial class VulkanScene
     private readonly Dictionary<uint,List<Highlight>> highlights=new();
     private readonly HashSet<uint> overlappingHighlights=new();
     public float HighlightSepia;
+    // The update lives in its own method: its local function captures the message, and the compiler allocates that
+    // closure where the captured variable's scope begins, so here it was allocated for every render message.
     private bool ProcessHighlight(MyRenderMessageBase message)
     {
-        if(message is MyRenderMessageUpdateModelHighlight h)
-        {
-            if(!actors.ContainsKey(h.ID))return true;
-            void Update(uint id,string[] sections,int instance)
-            {
-                if(!(h.Thickness>0))
-                {
-                    if(sections==null)applyHighlights.Remove(id);
-                    else if(applyHighlights.TryGetValue(id,out var old)){old.RemoveAll(x=>Array.IndexOf(sections,x.Section)>=0);if(old.Count==0)applyHighlights.Remove(id);}
-                    return;
-                }
-                if(!h.OutlineColor.HasValue || float.IsNaN(h.Thickness) || float.IsInfinity(h.Thickness) || float.IsNaN(h.PulseTimeInSeconds) || float.IsInfinity(h.PulseTimeInSeconds))throw new ArgumentException("Invalid highlight color/thickness/pulse.");
-                if(!applyHighlights.TryGetValue(id,out var list))applyHighlights[id]=list=new();
-                foreach(string section in sections??new string[]{null})
-                {
-                    var color=h.OutlineColor.Value.ToVector4();if(list.Exists(x=>x.Section==section && x.Instance==instance && x.Color==color && x.Thickness==h.Thickness && x.Pulse==h.PulseTimeInSeconds))continue;
-                    list.Add(new Highlight{Section=section,Color=color,Thickness=h.Thickness,Pulse=h.PulseTimeInSeconds,Instance=instance});
-                }
-            }
-            highlightsChanged=true;DirtyNativePass(actors[h.ID]);Update(h.ID,h.SectionNames,h.InstanceIndex);
-            if(h.SubpartIndices!=null)foreach(uint id in h.SubpartIndices)if(actors.ContainsKey(id)){DirtyNativePass(actors[id]);Update(id,null,-1);}
-            return true;
-        }
+        if(message is MyRenderMessageUpdateModelHighlight highlight)return UpdateHighlight(highlight);
         if(message is MyRenderMessageUpdateOverlappingModelsForHighlight o){if(actors.TryGetValue(o.OverlappingModelID,out var changed))DirtyNativePass(changed);highlightsChanged=true;if(o.Enable)applyOverlappingHighlights.Add(o.OverlappingModelID);else applyOverlappingHighlights.Remove(o.OverlappingModelID);return true;}
         return false;
+    }
+    private bool UpdateHighlight(MyRenderMessageUpdateModelHighlight h)
+    {
+        if(!actors.ContainsKey(h.ID))return true;
+        void Update(uint id,string[] sections,int instance)
+        {
+            if(!(h.Thickness>0))
+            {
+                if(sections==null)applyHighlights.Remove(id);
+                else if(applyHighlights.TryGetValue(id,out var old)){old.RemoveAll(x=>Array.IndexOf(sections,x.Section)>=0);if(old.Count==0)applyHighlights.Remove(id);}
+                return;
+            }
+            if(!h.OutlineColor.HasValue || float.IsNaN(h.Thickness) || float.IsInfinity(h.Thickness) || float.IsNaN(h.PulseTimeInSeconds) || float.IsInfinity(h.PulseTimeInSeconds))throw new ArgumentException("Invalid highlight color/thickness/pulse.");
+            if(!applyHighlights.TryGetValue(id,out var list))applyHighlights[id]=list=new();
+            foreach(string section in sections??new string[]{null})
+            {
+                var color=h.OutlineColor.Value.ToVector4();if(list.Exists(x=>x.Section==section && x.Instance==instance && x.Color==color && x.Thickness==h.Thickness && x.Pulse==h.PulseTimeInSeconds))continue;
+                list.Add(new Highlight{Section=section,Color=color,Thickness=h.Thickness,Pulse=h.PulseTimeInSeconds,Instance=instance});
+            }
+        }
+        highlightsChanged=true;DirtyNativePass(actors[h.ID]);Update(h.ID,h.SectionNames,h.InstanceIndex);
+        if(h.SubpartIndices!=null)foreach(uint id in h.SubpartIndices)if(actors.ContainsKey(id)){DirtyNativePass(actors[id]);Update(id,null,-1);}
+        return true;
     }
     private bool HasHighlight(uint id)=>highlights.ContainsKey(id)||overlappingHighlights.Contains(id);
     private void SubmitHighlight(uint draw,ActorData actor,VulkanModelPart part,uint sourceStart,uint count,uint instances)

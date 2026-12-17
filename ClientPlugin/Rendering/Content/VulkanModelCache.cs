@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using ClientPlugin.Rendering.Interop;
 using VRage.Import;
 using VRageMath;
@@ -154,8 +155,7 @@ namespace ClientPlugin.Rendering.Content
                 foreach(var source in newSourceParts)if(importedParts.TryGetValue(source,out var part))model.NewParts.Add(part);
                 if (backend.WorldReady)
                 {
-                    BuildWorldVertices(model, tangents, bitangents, normals);
-                    UploadWorldParts(model);
+                    UploadWorldModel(model, tangents, bitangents, normals);
                 }
                 else foreach (var part in model.Parts) backend.UploadMesh(part.Mesh, model.Vertices, part.Indices);
                 models.Add(key, model);
@@ -185,13 +185,63 @@ namespace ClientPlugin.Rendering.Content
                 foreach (var section in data.Sections) AddRuntimePart(model, data, section.IndexStart, checked(section.TriCount * 3), section.MaterialName);
             if (backend.WorldReady)
             {
-                BuildWorldVertices(model, null, null);
-                UploadWorldParts(model);
+                UploadWorldModel(model, null, null);
             }
             models[key] = model;
             return model;
         }
 
+        // World vertex streams are built, compacted and uploaded from native memory, then freed: native copies them during
+        // the upload. They were managed arrays kept for the model's lifetime (plus a compaction list and copies per
+        // load), which flying fast promoted into gen 1. Skinned models keep a managed copy for EnsureSkinParts.
+        // SE_VULKAN_NATIVE_MODEL_STREAMS=0 keeps the managed path.
+        static readonly bool NativeModelStreams=Environment.GetEnvironmentVariable("SE_VULKAN_NATIVE_MODEL_STREAMS")!="0";
+        private unsafe void UploadWorldModel(VulkanModel model, Byte4[] tangents, Byte4[] bitangents, Byte4[] normals = null)
+        {
+            int count=model.Vertices.Length/8;bool skinned=model.BlendWeights!=null&&model.BlendWeights.Length!=0;
+            if(!NativeModelStreams){model.WorldVertices=new NativeWorldVertex[count];fixed(NativeWorldVertex* v=model.WorldVertices)BuildWorldVertices(model,tangents,bitangents,normals,v);UploadWorldParts(model);return;}
+            var source=(NativeWorldVertex*)Marshal.AllocHGlobal(checked((IntPtr)((long)Math.Max(1,count)*sizeof(NativeWorldVertex))));
+            try
+            {
+                BuildWorldVertices(model,tangents,bitangents,normals,source);
+                if(skinned){model.WorldVertices=new NativeWorldVertex[count];fixed(NativeWorldVertex* v=model.WorldVertices)Buffer.MemoryCopy(source,v,(long)count*sizeof(NativeWorldVertex),(long)count*sizeof(NativeWorldVertex));}
+                else model.WorldVertices=null;
+                UploadWorldParts(model,source,count);
+            }
+            finally{Marshal.FreeHGlobal((IntPtr)source);}
+        }
+        // Uploads one index stream over the model's vertices, compacted when enabled; returns the vertices uploaded.
+        private unsafe int UploadWorldStream(ulong mesh,NativeWorldVertex* source,int count,uint* indices,int indexCount)
+        {
+            if(!compactGeometry){backend.UploadWorldMesh(mesh,source,count,indices,indexCount);return count;}
+            var target=(NativeWorldVertex*)Marshal.AllocHGlobal(checked((IntPtr)((long)Math.Max(1,count)*sizeof(NativeWorldVertex))));
+            try{int used=WorldMeshGeometry.CompactInto(source,count,indices,indexCount,target);backend.UploadWorldMesh(mesh,target,used,indices,indexCount);return used;}
+            finally{Marshal.FreeHGlobal((IntPtr)target);}
+        }
+        private unsafe void UploadWorldParts(VulkanModel model,NativeWorldVertex* source,int count)
+        {
+            int total=0;foreach(var part in model.Parts)total=checked(total+part.Indices.Length);
+            var indices=(uint*)Marshal.AllocHGlobal(checked((IntPtr)((long)Math.Max(1,total)*4)));
+            try
+            {
+                if(backend.SharedModelGeometryEnabled && model.Parts.Count>0){
+                    int at=0;foreach(var part in model.Parts){part.IndexStart=(uint)at;fixed(uint* p=part.Indices)Buffer.MemoryCopy(p,indices+at,(long)part.Indices.Length*4,(long)part.Indices.Length*4);at+=part.Indices.Length;}
+                    model.SharedMesh=AllocateMesh();int used=UploadWorldStream(model.SharedMesh,source,count,indices,total);
+                    foreach(var part in model.Parts)backend.RegisterWorldMeshRange(part.Mesh,model.SharedMesh,part.IndexStart,(uint)part.Indices.Length);
+                    model.ExpandedVertexBytes=(long)count*80*model.Parts.Count;expandedVertexBytes+=model.ExpandedVertexBytes;
+                    model.UploadedVertexBytes=used*80L;uploadedVertexBytes+=model.UploadedVertexBytes;model.IndexBytes=total*4L;indexBytes+=model.IndexBytes;return;
+                }
+                foreach(var part in model.Parts)
+                {
+                    fixed(uint* p=part.Indices)Buffer.MemoryCopy(p,indices,(long)part.Indices.Length*4,(long)part.Indices.Length*4);
+                    int used=UploadWorldStream(part.Mesh,source,count,indices,part.Indices.Length);
+                    long expanded=count*80L,uploaded=used*80L,index=part.Indices.Length*4L;
+                    model.ExpandedVertexBytes+=expanded;expandedVertexBytes+=expanded;
+                    model.UploadedVertexBytes+=uploaded;uploadedVertexBytes+=uploaded;model.IndexBytes+=index;indexBytes+=index;
+                }
+            }
+            finally{Marshal.FreeHGlobal((IntPtr)indices);}
+        }
         private void UploadWorldParts(VulkanModel model)
         {
             if(backend.SharedModelGeometryEnabled && model.Parts.Count>0){
@@ -241,11 +291,12 @@ namespace ClientPlugin.Rendering.Content
             model.Parts.Add(part);
         }
 
-        private static void BuildWorldVertices(VulkanModel model, Byte4[] tangents, Byte4[] bitangents, Byte4[] normals = null)
+        private static unsafe void BuildWorldVertices(VulkanModel model, Byte4[] tangents, Byte4[] bitangents, Byte4[] normals, NativeWorldVertex* output)
         {
             int count = model.Vertices.Length / 8;
-            var generated = new Vector3[count]; var generatedB = new Vector3[count];
-            if (tangents == null || tangents.Length != count || bitangents == null || bitangents.Length != count)
+            bool generate = tangents == null || tangents.Length != count || bitangents == null || bitangents.Length != count;
+            Vector3[] generated = generate ? new Vector3[count] : null, generatedB = generate ? new Vector3[count] : null;
+            if (generate)
                 foreach (var part in model.Parts) for (int t = 0; t < part.Indices.Length; t += 3)
                 {
                     int a=(int)part.Indices[t],b=(int)part.Indices[t+1],c=(int)part.Indices[t+2];
@@ -254,9 +305,8 @@ namespace ClientPlugin.Rendering.Content
                     Vector3 e=P(b)-P(a),f=P(c)-P(a);Vector2 u=U(b)-U(a),v=U(c)-U(a);float determinant=u.X*v.Y-u.Y*v.X;
                     if (Math.Abs(determinant)<1e-10f) continue;
                     Vector3 tangent=(e*v.Y-f*u.Y)/determinant,bitangent=(f*u.X-e*v.X)/determinant;
-                    foreach(int i in new[]{a,b,c}){generated[i]+=tangent;generatedB[i]+=bitangent;}
+                    generated[a]+=tangent;generatedB[a]+=bitangent;generated[b]+=tangent;generatedB[b]+=bitangent;generated[c]+=tangent;generatedB[c]+=bitangent;
                 }
-            model.WorldVertices = new NativeWorldVertex[count];
             for(int i=0;i<count;++i)
             {
                 int o=i*8;Vector3 normal=new Vector3(model.Vertices[o+3],model.Vertices[o+4],model.Vertices[o+5]);
@@ -279,7 +329,7 @@ namespace ClientPlugin.Rendering.Content
                     Vector4 w=model.BlendWeights[i];Vector4I b=model.BlendIndices[i];vertex.WeightX=w.X;vertex.WeightY=w.Y;vertex.WeightZ=w.Z;vertex.WeightW=w.W;
                     vertex.BoneX=(uint)Math.Max(0,b.X);vertex.BoneY=(uint)Math.Max(0,b.Y);vertex.BoneZ=(uint)Math.Max(0,b.Z);vertex.BoneW=(uint)Math.Max(0,b.W);
                 }
-                model.WorldVertices[i]=vertex;
+                output[i]=vertex;
             }
         }
 
