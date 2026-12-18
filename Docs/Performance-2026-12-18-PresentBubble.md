@@ -112,3 +112,14 @@ save 14 us. Voxel buckets need no sort, so only a few hundred draws are compared
 The paired runs ran on a busier machine (previous commit's DLL 3.17 ms in the same hour, against
 2.55 ms that morning); bucket won three of four clean pairs and tied one. Key building (78 us,
 parallel) is next on this lap.
+
+### Fused sort keys (dropped)
+
+Building each sort key inside the four-lane materials pass, while the draw is in cache, removed
+the separate key pass (sort keys 79 -> 4 us) but grew the materials lap by the same amount
+(125 -> 207 us) in back-to-back timed runs, so the work only moved. Clean pairs showed fused
+2.95/3.03/3.04 against separate 3.07/3.08/3.08 ms, but the timed pair went the other way
+(3.25 against 3.14), so it was not kept. About 4,150 keys cost about 19 ns each, and neither
+four-lane pass beats a single thread, which suggests the caller runs most chunks before workers
+wake. The next step on this lap is building the material-independent key fields where draws,
+stock orders and owners are queued, off the recording thread.
