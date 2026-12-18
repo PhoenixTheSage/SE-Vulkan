@@ -1,9 +1,12 @@
 void prepare_csm(VkCommandBuffer cmd){
     // The stock shader consumes a layered CSM and UV-space matrices.
-    world_buffer(transparency.shadow_constants[slot_index],1200,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);auto* cs=static_cast<float*>(transparency.shadow_constants[slot_index].mapped);std::memset(cs,0,1200);
+    world_buffer(transparency.shadow_constants[slot_index],1200,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);// Built in a local block and copied once: the mapped buffer is write-combined, and the loops below read back what
+    // they wrote (about 80 us of uncached reads on the recording thread).
+    alignas(16) float local[300]{};auto* cs=local;
     for(uint32_t i=0;i<8;++i){float* m=cs+i*16;if(i<shadow_count){std::memcpy(m,shadow_matrices[i],64);for(uint32_t row=0;row<4;++row){m[row*4]=.5f*(m[row*4]+m[row*4+3]);m[row*4+1]=.5f*(-m[row*4+1]+m[row*4+3]);}}else m[0]=m[5]=m[10]=m[15]=1;std::memcpy(cs+128+i*16,m,64);for(uint32_t axis=0;axis<3;++axis){float scale=0,base=0;for(uint32_t row=0;row<3;++row){scale+=shadow_matrices[i][row*4+axis]*shadow_matrices[i][row*4+axis];base+=shadow_matrices[0][row*4+axis]*shadow_matrices[0][row*4+axis];}cs[264+i*4+axis]=(base>1e-15f?std::sqrt(scale/base):1.f)+i*.3f;cs[264+i*4+axis]*=i<4?3.f:i<5?2.f:1.f;}}
     cs[256]=0;for(uint32_t i=1;i<8;++i)cs[256+i]=i<=shadow_count?shadow_splits[i-1]:1e38f;cs[296]=1.f/shadow_resolution;cs[297]=shadow_bias;auto* integers=reinterpret_cast<uint32_t*>(cs);integers[298]=shadow_count;integers[299]=scheduled_shadows?shadow_valid_mask&shadow_image_mask:(1u<<shadow_count)-1;
     if(shadow_pass_constants_provided){std::memcpy(cs,shadow_pass_constants.data(),1200);integers[299]=scheduled_shadows?shadow_valid_mask&shadow_image_mask:(1u<<shadow_count)-1;}
+    std::memcpy(transparency.shadow_constants[slot_index].mapped,local,1200);
     for(auto* b:{&transparency.shadow_constants[slot_index]})check(vmaFlushAllocation(allocator,b->memory,0,VK_WHOLE_SIZE),"flush copied transparency data");
     // The copies were recorded on a worker into a secondary when start_csm_copies ran (C1); execute it in place.
     if(csm_copy_pending){csm_copy_pending=false;csm_job.wait();vkCmdExecuteCommands(cmd,1,&csm_commands[slot_index]);return;}

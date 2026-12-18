@@ -66,9 +66,8 @@ namespace barrier_census {
             for(uint32_t i=0;i<d->bufferMemoryBarrierCount;++i)full|=all(d->pBufferMemoryBarriers[i].srcStageMask)||all(d->pBufferMemoryBarriers[i].dstStageMask);
             for(uint32_t i=0;i<d->imageMemoryBarrierCount;++i)full|=all(d->pImageMemoryBarriers[i].srcStageMask)||all(d->pImageMemoryBarriers[i].dstStageMask);
             std::lock_guard guard(lock);Row* row=nullptr;for(auto& r:rows)if(r.name==mark){row=&r;break;}if(!row){rows.push_back({mark});row=&rows.back();}++row->calls;row->full+=full;}
-        (vkCmdPipelineBarrier2)(cmd,d);}
+        ::vkCmdPipelineBarrier2(cmd,d);}
 }
-#define vkCmdPipelineBarrier2(cmd,dependency) barrier_census::record(cmd,dependency)
 #include <vector>
 #include <future>
 #include <functional>
@@ -121,7 +120,7 @@ int default_thread_cpu(int slot){
 #define vkCmdDrawIndexedIndirectCount(...) critical_profile::api(critical_profile::CommandApi,[&]{return ::vkCmdDrawIndexedIndirectCount(__VA_ARGS__);})
 #define vkCmdDraw(...) critical_profile::api(critical_profile::CommandApi,[&]{return ::vkCmdDraw(__VA_ARGS__);})
 #define vkCmdDispatch(...) critical_profile::api(critical_profile::CommandApi,[&]{return ::vkCmdDispatch(__VA_ARGS__);})
-#define vkCmdPipelineBarrier2(...) critical_profile::api(critical_profile::BarrierApi,[&]{return ::vkCmdPipelineBarrier2(__VA_ARGS__);})
+#define vkCmdPipelineBarrier2(...) critical_profile::api(critical_profile::BarrierApi,[&]{return barrier_census::record(__VA_ARGS__);})
 #define vkUpdateDescriptorSets(...) critical_profile::api(critical_profile::DescriptorApi,[&]{return ::vkUpdateDescriptorSets(__VA_ARGS__);})
 #define vkAllocateDescriptorSets(...) critical_profile::api(critical_profile::DescriptorApi,[&]{return ::vkAllocateDescriptorSets(__VA_ARGS__);})
 #define vkFreeDescriptorSets(...) critical_profile::api(critical_profile::DescriptorApi,[&]{return ::vkFreeDescriptorSets(__VA_ARGS__);})
@@ -2468,6 +2467,8 @@ struct Renderer {uint32_t recipe_generation=1;
         if (logical_height == 0) logical_height = float(target.height);
         const double scale_x = double(target.width) / logical_width, scale_y = double(target.height) / logical_height;
         VkViewport viewport{ 0,0,float(target.width),float(target.height),0,1 }; vkCmdSetViewport(command, 0, 1, &viewport);
+        // Consecutive sprites (HUD glyphs) mostly share scissor, pipeline and texture: only a change is recorded.
+        VkRect2D bound_scissor{ {-1,-1},{0,0} }; VkPipeline bound_pipeline = VK_NULL_HANDLE; VkDescriptorSet bound_set = VK_NULL_HANDLE;
         for (uint32_t i = 0; i < count; ++i) {
             const auto& s = sprites[i]; if (s.destination[2] <= 0 || s.destination[3] <= 0) continue;
             VkRect2D scissor{ {0,0},target };
@@ -2479,10 +2480,11 @@ struct Renderer {uint32_t recipe_generation=1;
                 if (right <= left || bottom <= top) continue;
                 scissor = { {int32_t(left),int32_t(top)},{uint32_t(right-left),uint32_t(bottom-top)} };
             }
-            vkCmdSetScissor(command, 0, 1, &scissor);
-            vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, s.flags & 6 ? (s.flags & 1 ? premul_additive : premul) : (s.flags & 1 ? additive : standard));
+            if (std::memcmp(&scissor, &bound_scissor, sizeof(scissor)) != 0) { vkCmdSetScissor(command, 0, 1, &scissor); bound_scissor = scissor; }
+            VkPipeline pipeline = s.flags & 6 ? (s.flags & 1 ? premul_additive : premul) : (s.flags & 1 ? additive : standard);
+            if (pipeline != bound_pipeline) { vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline); bound_pipeline = pipeline; }
             auto& image = texture(s.texture_id);
-            vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 1, 1, &image.sprite_descriptor, 0, nullptr);
+            if (image.sprite_descriptor != bound_set) { vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 1, 1, &image.sprite_descriptor, 0, nullptr); bound_set = image.sprite_descriptor; }
             SpritePush push{}; std::memcpy(push.rect, s.destination, sizeof(push.rect)); std::memcpy(push.uv, s.uv, sizeof(push.uv)); std::memcpy(push.color, s.color, sizeof(push.color));
             push.screen[0] = logical_width; push.screen[1] = logical_height; push.angle = s.angle_radians; push.flags=s.flags; std::memcpy(push.origin, s.origin, sizeof(push.origin));
             if (display_ui && hdr_active && hdr_ui[0] > 0.f) { push.hdr_ui[0] = hdr_ui[0]; push.hdr_ui[1] = hdr_ui[1]; push.hdr_ui[2] = hdr_ui[2]; push.hdr_ui[3] = 1.f; }
