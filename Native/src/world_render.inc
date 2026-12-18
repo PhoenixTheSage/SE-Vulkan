@@ -774,24 +774,48 @@ VkDescriptorPool cascade_descriptor_pool(uint32_t cascade){
     check(vkCreateDescriptorPool(device,&info,nullptr,&pool),"create cascade descriptor pool");
     return pool;
 }
+// A cascade with many casters records in up to four chunks on separate workers, each into its own secondary, executed
+// in order inside the cascade's rendering scope, so the GPU sees the same draw order. One cascade at 1500 m/s held
+// about 1,250 voxel casters and took 445 us on one worker while the recording thread waited about 300 us for it.
+// SE_VULKAN_CASCADE_CHUNKS sets the most chunks (1 records each cascade whole); SE_VULKAN_CASCADE_CHUNK_DRAWS the
+// fewest draws a chunk takes.
+static uint32_t cascade_env(const char* name,uint32_t fallback){const char* v=std::getenv(name);return v&&*v?uint32_t(std::strtoul(v,nullptr,10)):fallback;}
+uint32_t cascade_chunk_count(uint32_t c){
+    static const uint32_t most=std::clamp(cascade_env("SE_VULKAN_CASCADE_CHUNKS",4u),1u,4u),least=std::max(1u,cascade_env("SE_VULKAN_CASCADE_CHUNK_DRAWS",256u));
+    const auto* plan=world.indirect_stats.enabled?&world.current().indirect_plans[c+1]:nullptr;
+    size_t items=plan?plan->runs.size():world.current().cascade_casters[c].size();
+    return std::clamp(uint32_t(items/least),1u,most);
+}
+std::pair<uint32_t,uint32_t> cascade_chunk_range(uint32_t c,uint32_t k,uint32_t chunks){
+    const auto* plan=world.indirect_stats.enabled?&world.current().indirect_plans[c+1]:nullptr;
+    uint64_t items=plan?plan->runs.size():world.current().cascade_casters[c].size();
+    return {uint32_t(items*k/chunks),uint32_t(items*(k+1)/chunks)};
+}
+VkCommandBuffer cascade_chunk_command(uint32_t c,uint32_t k){return k?world.cascade_chunk_commands[slot_index][c][k-1]:world.cascade_commands[slot_index][c];}
 void prepare_cascade_commands(){
     for(uint32_t c=0;c<shadow_count;++c){if(scheduled_shadows && !(shadow_update_mask&(1u<<c)))continue;auto& pool=world.cascade_pools[slot_index][c];auto& command=world.cascade_commands[slot_index][c];
         if(!pool){VkCommandPoolCreateInfo info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};info.queueFamilyIndex=queue_family;check(vkCreateCommandPool(device,&info,nullptr,&pool),"create frame-owned cascade pool");
             VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};allocation.commandPool=pool;allocation.level=VK_COMMAND_BUFFER_LEVEL_SECONDARY;allocation.commandBufferCount=1;check(vkAllocateCommandBuffers(device,&allocation,&command),"allocate cascade secondary");}
         check(vkResetCommandPool(device,pool,0),"reset completed cascade pool");
-        auto descriptors=cascade_descriptor_pool(c);check(vkResetDescriptorPool(device,descriptors,0),"reset cascade descriptor pool");}
+        auto descriptors=cascade_descriptor_pool(c);check(vkResetDescriptorPool(device,descriptors,0),"reset cascade descriptor pool");
+        world.cascade_chunks[c]=cascade_chunk_count(c);
+        for(uint32_t k=1;k<world.cascade_chunks[c];++k){auto& chunk_pool=world.cascade_chunk_pools[slot_index][c][k-1];auto& chunk=world.cascade_chunk_commands[slot_index][c][k-1];
+            if(!chunk_pool){VkCommandPoolCreateInfo info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};info.queueFamilyIndex=queue_family;check(vkCreateCommandPool(device,&info,nullptr,&chunk_pool),"create cascade chunk pool");
+                VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};allocation.commandPool=chunk_pool;allocation.level=VK_COMMAND_BUFFER_LEVEL_SECONDARY;allocation.commandBufferCount=1;check(vkAllocateCommandBuffers(device,&allocation,&chunk),"allocate cascade chunk secondary");}
+            check(vkResetCommandPool(device,chunk_pool,0),"reset completed cascade chunk pool");}}
 }
-GeometryRecordCounts record_cascade_secondary(uint32_t c){
+GeometryRecordCounts record_cascade_secondary(uint32_t c,uint32_t k=0,uint32_t chunks=1){
     critical_profile::Bind critical_lane(critical.record_worker(c));
     critical_profile::Scope critical_worker(critical_profile::CascadeWorker,true);
-    auto command=world.cascade_commands[slot_index][c];
+    auto command=cascade_chunk_command(c,k);
     VkCommandBufferInheritanceRenderingInfo rendering{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO};rendering.depthAttachmentFormat=VK_FORMAT_D32_SFLOAT;rendering.rasterizationSamples=VK_SAMPLE_COUNT_1_BIT;
     VkCommandBufferInheritanceInfo inheritance{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,&rendering};
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT|VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;begin.pInheritanceInfo=&inheritance;
     check(vkBeginCommandBuffer(command,&begin),"begin cascade secondary");world_viewport(command,shadow_resolution,shadow_resolution);
     auto descriptors=world.cascade_descriptor_pools[slot_index][c];
-    auto counts=record_world_selection(command,world.slots[slot_index],world.current().cascade_casters[c],int(c),world.indirect_stats.enabled?&world.current().indirect_plans[c+1]:nullptr,world.current().indirect_bases[c+1]);
-    counts.commands+=record_pass_view(command,world.slots[slot_index],c+1,false,nullptr,nullptr,0,descriptors);
+    const auto* plan=world.indirect_stats.enabled?&world.current().indirect_plans[c+1]:nullptr;std::span<const uint32_t> casters=world.current().cascade_casters[c];auto [first,last]=cascade_chunk_range(c,k,chunks);
+    auto counts=plan?record_world_selection(command,world.slots[slot_index],casters,int(c),plan,world.current().indirect_bases[c+1],false,-1,first,last):record_world_selection(command,world.slots[slot_index],chunks>1?casters.subspan(first,last-first):casters,int(c));
+    if(k+1==chunks)counts.commands+=record_pass_view(command,world.slots[slot_index],c+1,false,nullptr,nullptr,0,descriptors);
     check(vkEndCommandBuffer(command),"end cascade secondary");return counts;
 }
 void render_world(){
@@ -942,14 +966,17 @@ void render_world(){
     if(!scheduled_shadows)for(const auto& draw:world.current().draws){const auto& p=draw.packet;uint32_t stock_membership=p.reserved&((1u<<shadow_count)-1);if((p.flags&(512|8192)) || !stock_membership)continue;if(p.alpha)world.shadow_alpha_textures.insert(p.alpha);any_dynamic|=(p.flags&0x1000000u)!=0;if(p.pipeline>=2560)hash_caster(world_distance_fade_bits());hash_caster(p.mesh);hash_caster(p.pipeline);hash_caster(p.instance_count);hash_caster(stock_membership);hash_caster(p.alpha);hash_caster(p.flags&~0x1000000u);for(float v:p.origin)hash_caster(std::bit_cast<uint32_t>(v));}
     bool reuse_shadows=saved_shadows && !any_dynamic && caster_signature==saved_caster_signature && saved_shadow_count==shadow_count && std::memcmp(saved_shadow_matrices,shadow_matrices,sizeof(saved_shadow_matrices))==0;
     world.cascade_tasks=world.cascade_task_commands=0;
-    std::array<GeometryRecordCounts,8> cascade_counts{};std::array<sevk_jobs::Group,8> cascade_jobs;
+    std::array<sevk_jobs::Group,8> cascade_jobs;std::array<std::array<GeometryRecordCounts,4>,8> chunk_counts{};std::array<double,32> cascade_start_us{},cascade_run_us{};auto cascade_us=[](std::chrono::steady_clock::time_point from){return std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-from).count();};auto cascade_submit=std::chrono::steady_clock::now();double cascade_join_us=0,cascade_occlusion_us=0;
     uint32_t updates=scheduled_shadows?shadow_update_mask:reuse_shadows?0u:(1u<<shadow_count)-1;
     bool parallel=world.parallel_cascades && std::popcount(updates)>1;
-    if(parallel){prepare_cascade_commands();for(uint32_t c=0;c<shadow_count;++c)if(updates&(1u<<c)){sevk_jobs::shared().submit(cascade_jobs[c],sevk_jobs::Cascade,sevk_jobs::Priority::Normal,[this,c,&cascade_counts]{cascade_counts[c]=record_cascade_secondary(c);});++world.cascade_tasks;}}
+    if(parallel){prepare_cascade_commands();for(uint32_t c=0;c<shadow_count;++c)if(updates&(1u<<c)){for(uint32_t k=0;k<world.cascade_chunks[c];++k){sevk_jobs::shared().submit(cascade_jobs[c],sevk_jobs::Cascade,sevk_jobs::Priority::Normal,[this,c,k,chunks=world.cascade_chunks[c],&chunk_counts,&cascade_start_us,&cascade_run_us,cascade_submit,cascade_us]{auto started=std::chrono::steady_clock::now();cascade_start_us[c*4+k]=std::chrono::duration<double,std::micro>(started-cascade_submit).count();chunk_counts[c][k]=record_cascade_secondary(c,k,chunks);cascade_run_us[c*4+k]=cascade_us(started);});}++world.cascade_tasks;}}
     frame_mark("old main ahead start");start_old_main_ahead(slot);frame_mark("csm copies start");start_csm_copies();frame_mark("spot shadows");render_spot_shadows(cmd,slot,object_offsets,instance_offsets);work.spot_us=profile_take();cpu_lap("new main entries start");start_new_main_entries();frame_mark("cascades");
     if(updates){for(uint32_t c=0;c<shadow_count;++c){if(!(updates&(1u<<c)))continue;auto& image=shadow_images[c];shadow_barrier(cmd,image,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,VK_IMAGE_ASPECT_DEPTH_BIT,(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT),VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
         VkRenderingAttachmentInfo d{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};d.imageView=image.view;d.imageLayout=VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;d.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;d.storeOp=VK_ATTACHMENT_STORE_OP_STORE;d.clearValue.depthStencil={1,0};VkRenderingInfo r{VK_STRUCTURE_TYPE_RENDERING_INFO};r.renderArea={{0,0},{shadow_resolution,shadow_resolution}};r.layerCount=1;r.pDepthAttachment=&d;if(parallel)r.flags=VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;vkCmdBeginRendering(cmd,&r);world_viewport(cmd,shadow_resolution,shadow_resolution);
-        if(parallel){GeometryRecordCounts count;{critical_profile::Scope join(critical_profile::CascadeJoin);cascade_jobs[c].wait();count=cascade_counts[c];}merge_shadow(count);world.cascade_task_commands+=count.commands;vkCmdExecuteCommands(cmd,1,&world.cascade_commands[slot_index][c]);}else emit_cascade(c);vkCmdEndRendering(cmd);shadow_barrier(cmd,image,VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_ASPECT_DEPTH_BIT,VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT),VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);render_shadow_occlusion(cmd,slot,c);}shadow_image_mask|=updates;std::memcpy(saved_shadow_matrices,shadow_matrices,sizeof(saved_shadow_matrices));saved_shadow_count=shadow_count;saved_caster_signature=caster_signature;saved_shadows=true;}render_guest_depth_views(cmd,slot);work.shadow_us=profile_take();frame_mark("gbuffer");
+        if(parallel){GeometryRecordCounts count;{critical_profile::Scope join(critical_profile::CascadeJoin);auto joining=std::chrono::steady_clock::now();cascade_jobs[c].wait();cascade_join_us+=cascade_us(joining);}VkCommandBuffer secondaries[4]{};uint32_t chunks=world.cascade_chunks[c];for(uint32_t k=0;k<chunks;++k){count=chunk_counts[c][k];merge_shadow(count);world.cascade_task_commands+=count.commands;secondaries[k]=cascade_chunk_command(c,k);}vkCmdExecuteCommands(cmd,chunks,secondaries);}else emit_cascade(c);vkCmdEndRendering(cmd);shadow_barrier(cmd,image,VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_ASPECT_DEPTH_BIT,VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT),VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);auto occluding=std::chrono::steady_clock::now();render_shadow_occlusion(cmd,slot,c);cascade_occlusion_us+=cascade_us(occluding);}shadow_image_mask|=updates;std::memcpy(saved_shadow_matrices,shadow_matrices,sizeof(saved_shadow_matrices));saved_shadow_count=shadow_count;saved_caster_signature=caster_signature;saved_shadows=true;}auto guest_views=std::chrono::steady_clock::now();render_guest_depth_views(cmd,slot);
+    {double start_max=0,run_sum=0,run_max=0;for(uint32_t c=0;c<32;++c){start_max=std::max(start_max,cascade_start_us[c]);run_sum+=cascade_run_us[c];run_max=std::max(run_max,cascade_run_us[c]);}uint32_t chunk_total=0;for(uint32_t c=0;c<shadow_count;++c)if(parallel&&(updates&(1u<<c)))chunk_total+=world.cascade_chunks[c];record_count("cascade chunks",double(chunk_total));
+        record_count("cascade updates",double(std::popcount(updates)));record_count("cascade parallel",parallel?1.0:0.0);record_count("cascade join us",cascade_join_us);record_count("cascade occlusion us",cascade_occlusion_us);record_count("guest depth views us",cascade_us(guest_views));
+        record_count("cascade worker start max us",start_max);record_count("cascade worker run sum us",run_sum);record_count("cascade worker run max us",run_max);}work.shadow_us=profile_take();frame_mark("gbuffer");
     for(uint32_t i=0;i<4;++i){bool d=i==3;barrier(cmd,world.gbuffer[i].handle,world.initialized?VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_UNDEFINED,d?VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,d?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT,world.initialized?(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT):VK_PIPELINE_STAGE_2_NONE,world.initialized?VK_ACCESS_2_SHADER_SAMPLED_READ_BIT:0,d?VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT:VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,d?VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT:VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);}
     std::array<VkRenderingAttachmentInfo,7> colors{};for(uint32_t i=0;i<3;++i){colors[i].sType=VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;colors[i].imageView=world.gbuffer[i].view;colors[i].imageLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;colors[i].loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;colors[i].storeOp=VK_ATTACHMENT_STORE_OP_STORE;}
     colors[0].clearValue.color.float32[3]=1.f;

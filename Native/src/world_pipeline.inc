@@ -322,7 +322,7 @@ void cleanup_world() noexcept {
     if(light_tiles.layout)vkDestroyDescriptorSetLayout(device,light_tiles.layout,nullptr);
     light_tiles={};
     for(auto& slot:world.cascade_descriptor_pools)for(auto pool:slot)if(pool)vkDestroyDescriptorPool(device,pool,nullptr);
-    for(auto& slot:world.cascade_pools)for(auto pool:slot)if(pool)vkDestroyCommandPool(device,pool,nullptr);
+    for(auto& slot:world.cascade_pools)for(auto pool:slot)if(pool)vkDestroyCommandPool(device,pool,nullptr);for(auto& slot:world.cascade_chunk_pools)for(auto& cascade:slot)for(auto pool:cascade)if(pool)vkDestroyCommandPool(device,pool,nullptr);
     csm_job.join();csm_copy_pending=false;for(uint32_t s=0;s<2;++s){if(csm_pools[s])vkDestroyCommandPool(device,csm_pools[s],nullptr);csm_pools[s]=VK_NULL_HANDLE;csm_commands[s]=VK_NULL_HANDLE;}
     settle_old_main_ahead();for(uint32_t s=0;s<2;++s)for(uint32_t k=0;k<4;++k){if(world.main_pools[s][k])vkDestroyCommandPool(device,world.main_pools[s][k],nullptr);world.main_pools[s][k]=VK_NULL_HANDLE;world.main_commands[s][k].clear();if(world.old_main_pools[s][k])vkDestroyCommandPool(device,world.old_main_pools[s][k],nullptr);world.old_main_pools[s][k]=VK_NULL_HANDLE;world.old_main_commands[s][k].clear();}
     for(uint32_t s=0;s<2;++s)for(uint32_t k=0;k<8;++k){if(world.spot_pools[s][k])vkDestroyCommandPool(device,world.spot_pools[s][k],nullptr);world.spot_pools[s][k]=VK_NULL_HANDLE;world.spot_commands[s][k].clear();world.spot_used[s][k]=0;}

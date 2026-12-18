@@ -95,3 +95,12 @@ Four planet-1500 pairs on one DLL, template against shared: p50 2.71/2.74/2.75/2
 2.59/2.56/2.62/2.69 ms; fps 284/280/280/268 against 299/296/290/286. Pair 4 ran with
 record laps on, which slows both arms. Hitch counts are unchanged. The remaining
 144 µs is the per-draw bind, vertex-buffer bind, draw and three execution notes.
+
+### Cascade chunks (done)
+
+The cascades lap was the wait for one cascade's worker: join 301 us, slowest worker 445 us,
+2.2 cascades updated a frame. Large cascades now split into up to four chunks recorded in
+parallel. Join 92 us, slowest chunk 212 us, cascades lap 133 us (that timing run was
+disturbed, so absolute laps are inflated). Four planet-1500 pairs, whole against split:
+p50 2.63/2.62/2.61/2.61 against 2.53/2.59/2.57/2.52 ms. Worker time summed rose 603 to
+857 us, so chunks contend with the old-main workers for cores.
