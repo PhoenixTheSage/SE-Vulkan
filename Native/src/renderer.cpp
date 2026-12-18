@@ -475,7 +475,7 @@ struct PostStage {uint64_t generation{},executions{},last_completion{};uint32_t 
 struct ShadowUsageView {Buffer gpu,readback,screen;bool pending{};};
 struct ShadowUsageState {PostStage stage;ShadowUsageView views[2][19];uint32_t pixels[19][8]{};uint64_t completion[19]{},latest{};bool enabled{};};
 struct PostCandidate {uint64_t expected{};VkFormat format{};std::vector<std::pair<uint32_t,PostStage>> stages;};
-struct PostState {VkImageView tone_bloom{};bool grading{},display_graded{};PostImage tone_hdr{},fxaa_hdr{},chromatic_hdr{};uint64_t revision{},next_generation{},pending{};std::map<uint64_t,PostCandidate> candidates;std::vector<std::pair<uint64_t,PostStage>> retired;std::vector<PostStage> geometry,cells,gpu_new,gpu_old;PostStage oit{},stages[144]{},lighting[4]{},atmosphere[3]{},foliage[5]{},decals[10]{},particles[10]{},transparent[40]{},billboards[65]{};PostImage shadow_blur{},exposure[2]{},half{},bloom_down[11]{},bloom_up[10]{},tone{},fxaa{},chromatic{},ao{},ao_blur{};PostImage* output{};PostImage* after_tonemap{};Buffer constants[2]{},histogram{};VkSampler point{};VkPipeline compose{};VkFormat compose_format{};uint32_t width{},height{},exposure_index{};SevkPostprocessConfig config{};SevkPostprocessStats stats{sizeof(SevkPostprocessStats),SEVK_ABI_VERSION};};
+struct PostState {VkImageView tone_bloom{};bool grading{},display_graded{};PostImage tone_hdr{},fxaa_hdr{},chromatic_hdr{};uint64_t revision{},next_generation{},pending{};std::map<uint64_t,PostCandidate> candidates;std::vector<std::pair<uint64_t,PostStage>> retired;std::vector<PostStage> geometry,cells,gpu_new,gpu_old;PostStage oit{},stages[144]{},lighting[4]{},atmosphere[3]{},foliage[5]{},decals[10]{},particles[10]{},transparent[40]{},billboards[65]{};PostImage shadow_blur{},exposure[2]{},half{},bloom_down[11]{},bloom_up[10]{},tone{},fxaa{},chromatic{},ao{},ao_blur{};PostImage* output{};PostImage* after_tonemap{};Buffer constants[2]{},histogram{};VkSampler point{};VkPipeline compose{},compose_color{};VkFormat compose_format{};uint32_t width{},height{},exposure_index{};SevkPostprocessConfig config{};SevkPostprocessStats stats{sizeof(SevkPostprocessStats),SEVK_ABI_VERSION};};
 struct GpuOwnerRow {uint32_t module{},first{},capacity{},frame{};uint64_t generation{};uint32_t condition=UINT32_MAX,count_index=UINT32_MAX;};
 struct GpuOwnerSlot {Buffer ranges{},work{},readback{};std::vector<GpuOwnerRow> rows;uint64_t completion{};bool pending{};};
 struct GpuOwnerState {PostStage reduction{};GpuOwnerSlot slots[2];std::vector<std::pair<uint64_t,GpuOwnerSlot>> retired;bool enabled{};};
@@ -741,7 +741,7 @@ struct Renderer {uint32_t recipe_generation=1;
     VkFormat color_format{ VK_FORMAT_R8G8B8A8_SRGB }; VkExtent2D extent{}, output_extent{}, present_extent{}; uint32_t sprite_w{}, sprite_h{};
     std::vector<VkImage> swap_images; std::vector<VkImageView> swap_views;
     std::vector<VkSemaphore> present_semaphores; std::vector<bool> image_initialized;
-    struct PresentResult {VkResult result;uint64_t begin_ns,end_ns;};
+    struct PresentResult {VkResult result;uint64_t begin_ns,end_ns,wait_begin_ns{};};
     // Async present runs on its own stage thread; present_pending marks an unjoined result.
     sevk_jobs::Stage present_stage;PresentResult present_result{};bool present_pending{};
     // Decoupled present (SE_VULKAN_DECOUPLED_PRESENT=0 turns it off; C1). vkQueuePresentKHR holds its queue for about
@@ -961,6 +961,7 @@ struct Renderer {uint32_t recipe_generation=1;
     static uint64_t present_clock(){return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
     void accept_present(PresentResult value,bool propagate=true){
         if(capture_present_samples){present_samples.push_back({present_flow.completed_calls+1,value.end_ns,present_flow.last_completed_ns?value.end_ns-present_flow.last_completed_ns:0,value.end_ns-value.begin_ns});if(present_samples.size()>4096)present_samples.pop_front();}
+        if(record_laps.enabled&&value.wait_begin_ns){record_count("present gpu wait us",double(value.begin_ns-value.wait_begin_ns)/1000.0);record_count("present call us",double(value.end_ns-value.begin_ns)/1000.0);}
         present_flow.last_call_us=uint32_t((value.end_ns-value.begin_ns)/1000);present_flow.total_call_ns+=value.end_ns-value.begin_ns;
         if(present_flow.last_completed_ns)present_flow.total_interval_ns+=value.end_ns-present_flow.last_completed_ns;
         present_flow.last_completed_ns=value.end_ns;present_flow.completed_calls++;present_flow.result=uint32_t(value.result);
@@ -2693,7 +2694,7 @@ struct Renderer {uint32_t recipe_generation=1;
         bool async_frame=async_submit_active();VkResult result=VK_SUCCESS;
         record_count("async frame submit active",async_frame?1.0:0.0);
         std::vector<VkSemaphoreSubmitInfo> async_waits(waits.begin(),waits.begin()+wait_count),async_signals(signals.begin(),signals.begin()+submit.signalSemaphoreInfoCount);
-        tail("tail copy wait us");if(async_frame){raise_submit_error();if(!target_ready)submit_frame_async(slot.command,std::move(async_waits),std::move(async_signals),{},true);}else{if(!frame_decoupled&&(!overlap_present()||present_overlap_mode<2))join_present();result = reflex_submit(queue,submit,reflex_output);}tail("tail submit us");if(tl_pipelined){tl_us[2]+=tl_since(acquired_at);++tl_frames;}tl_submit[slot_index]=std::chrono::steady_clock::now();tl_post_at=tl_submit[slot_index];
+        tail("tail copy wait us");if(async_frame){raise_submit_error();if(!target_ready)submit_frame_async(slot.command,std::move(async_waits),std::move(async_signals),{},true);}else{if(!frame_decoupled&&(!overlap_present()||present_overlap_mode<2))join_present();tail("tail present join us");result = reflex_submit(queue,submit,reflex_output);}tail("tail submit us");if(tl_pipelined){tl_us[2]+=tl_since(acquired_at);++tl_frames;}tl_submit[slot_index]=std::chrono::steady_clock::now();tl_post_at=tl_submit[slot_index];
         performance.submit_us=perf_take();
         check_gpu(result, "submit rendered frame"); if(upload_wait)upload_fence=0; if(!async_frame)++accepted_direct_frames; ++stats.submitted_frames;critical_finish.submitted=true;
         if(capture_requested) {capture_completion=slot.completion;capture_valid=true;capture_requested=false;}
@@ -2743,9 +2744,9 @@ struct Renderer {uint32_t recipe_generation=1;
             // keeps the present call short; the image still presents once rendering completes.
             uint64_t present_after=present_after_gpu?slot.completion:0;
             auto submit_present=[this,present_queue=queue,chain=swapchain,index=image_index,semaphore=present_semaphores[image_index],present_after,dev=device,line=timeline,reflex_output](){
-                if(present_after){VkSemaphoreWaitInfo w{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};w.semaphoreCount=1;w.pSemaphores=&line;w.pValues=&present_after;vkWaitSemaphores(dev,&w,UINT64_MAX);}
+                uint64_t wait_begin=present_clock();if(present_after){VkSemaphoreWaitInfo w{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};w.semaphoreCount=1;w.pSemaphores=&line;w.pValues=&present_after;vkWaitSemaphores(dev,&w,UINT64_MAX);}
                 VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};present.waitSemaphoreCount=1;present.pWaitSemaphores=&semaphore;present.swapchainCount=1;present.pSwapchains=&chain;present.pImageIndices=&index;
-                uint64_t begin=present_clock();VkResult status=reflex_present(present_queue,present,reflex_output);return PresentResult{status,begin,present_clock()};
+                uint64_t begin=present_clock();VkResult status=reflex_present(present_queue,present,reflex_output);return PresentResult{status,begin,present_clock(),wait_begin};
             };
             if(async_present){if(present_pending)join_present();present_pending=true;present_stage.start([this,submit_present]{present_result=submit_present();});}else accept_present(submit_present());
         } else if(!swapchain) offscreen_initialized = true;

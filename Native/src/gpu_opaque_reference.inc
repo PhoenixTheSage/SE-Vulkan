@@ -343,7 +343,10 @@ void prepare_opaque_reference(VkCommandBuffer cmd,uint32_t run_count=0){
     // Selectors are GPU-owned; dependency includes the previous submitted frame.
     opaque_reference_dependency(cmd,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_2_HOST_BIT,VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT|VK_ACCESS_2_HOST_WRITE_BIT,
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,VK_ACCESS_2_SHADER_STORAGE_READ_BIT|VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-    vkCmdFillBuffer(cmd,slot.groups.handle,0,slot.groups.bytes,0);vkCmdFillBuffer(cmd,slot.counts.handle,0,slot.counts.bytes,0);
+    // Only the groups the cull indexes (part_count x views x 2 slices; capacity keeps headroom for growth) are cleared.
+    // SE_VULKAN_GPU_OPAQUE_SKIP_MASK (diagnostic only, wrong output): bit n skips stage n's dispatch, bit 31 the clears.
+    static const uint32_t skip_mask=[]{auto v=std::getenv("SE_VULKAN_GPU_OPAQUE_SKIP_MASK");return v?uint32_t(std::strtoul(v,nullptr,0)):0u;}();
+    if(!(skip_mask&0x80000000u))if(VkDeviceSize used=std::min<VkDeviceSize>(slot.groups.bytes,uint64_t(s.part_count)*s.view_count*2ull*12))vkCmdFillBuffer(cmd,slot.groups.handle,0,used,0);if(!(skip_mask&0x80000000u))vkCmdFillBuffer(cmd,slot.counts.handle,0,slot.counts.bytes,0);
     opaque_reference_dependency(cmd,VK_PIPELINE_STAGE_2_TRANSFER_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_STORAGE_READ_BIT|VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,s.compute);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,s.layout,0,1,&slot.set,0,nullptr);
     auto control=opaque_reference_control();
@@ -364,7 +367,7 @@ void prepare_opaque_reference(VkCommandBuffer cmd,uint32_t run_count=0){
             // stages are virtual boundaries and aggregate to zero duration.
             if(s.compute_timing)vkCmdWriteTimestamp2(cmd,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,s.compute_timing,timing_at++);continue;}
         control.stage=stage;vkCmdPushConstants(cmd,s.layout,VK_SHADER_STAGE_COMPUTE_BIT|VK_SHADER_STAGE_VERTEX_BIT,0,sizeof(control),&control);
-        uint32_t threads=(stage==9||stage==2)?uint32_t(s.actors.size())*s.view_count:stage==8?s.view_count:stage==5?1:stage==4?blocks:(stage==1||stage==6||stage==3||stage==7)?groups:uint32_t(s.actors.size());uint32_t workgroups=(threads+63)/64,x=std::min(workgroups,65535u),y=(workgroups+x-1)/x;vkCmdDispatch(cmd,x,y,1);
+        uint32_t threads=(stage==9||stage==2)?uint32_t(s.actors.size())*s.view_count:stage==8?s.view_count:stage==5?1:stage==4?blocks:(stage==1||stage==6||stage==3||stage==7)?groups:uint32_t(s.actors.size());uint32_t workgroups=(threads+63)/64,x=std::min(workgroups,65535u),y=(workgroups+x-1)/x;if(!(skip_mask&(1u<<stage)))vkCmdDispatch(cmd,x,y,1);
         ++dispatches;
         opaque_reference_dependency(cmd,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_STORAGE_READ_BIT|VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);if(s.compute_timing)vkCmdWriteTimestamp2(cmd,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,s.compute_timing,timing_at++);}if(s.compute_timing)s.compute_timing_valid[slot_index]=true;
     // Stage 3's existing compute->compute dependency makes its arguments/counts

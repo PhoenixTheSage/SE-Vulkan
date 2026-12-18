@@ -88,8 +88,10 @@ void render_spot_shadows(VkCommandBuffer cmd,WorldSlot& slot,const std::vector<u
     // both the frozen static map and its dynamic overlay.
     // The caster-eligible draws are filtered once per frame (all of them, and the dynamic ones for overlay-only
     // refreshes), in draw order; each light then runs the sphere test before the exclusion lookup.
-    std::vector<uint32_t> eligible,eligible_dynamic;eligible.reserve(world.current().order.size());
-    for(uint32_t j:world.current().order){uint32_t flags=world.current().draws[j].packet.flags;if(flags&(512|8192|0x2000000u))continue;eligible.push_back(j);if(flags&0x1000000u)eligible_dynamic.push_back(j);}
+    // With no enabled spot light no caster list is read, so the filter and the grid are skipped.
+    bool any_spot=false;for(const auto& config:spots.config)if(config.flags&1){any_spot=true;break;}
+    std::vector<uint32_t> eligible,eligible_dynamic;if(any_spot)eligible.reserve(world.current().order.size());
+    if(any_spot)for(uint32_t j:world.current().order){uint32_t flags=world.current().draws[j].packet.flags;if(flags&(512|8192|0x2000000u))continue;eligible.push_back(j);if(flags&0x1000000u)eligible_dynamic.push_back(j);}
     bool exclusions=!spots.exclusions.empty();
     // SE_VULKAN_SPOT_GRID=1: eligible casters are bucketed once per frame in a 32 m grid (by origin, radius up to
     // one cell; larger, unbounded or non-finite draws stay in an always-visited list). A light visits the cells

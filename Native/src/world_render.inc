@@ -414,7 +414,7 @@ void old_main_entries_all(const std::array<std::vector<OldMainEntry>*,4>& out){
     const auto& selection=world.current().main_selection;const auto* plan=world.indirect_stats.enabled?&world.current().indirect_plans[0]:nullptr;
     auto managed=[&](uint32_t draw,uint32_t index){const auto& d=world.current().draws[draw];uint32_t phase=world_main_phase(d.packet.pipeline,d.packet.flags);if(phase<4)out[phase]->push_back({d.old_order,0,index});};
     if(plan){for(uint32_t i=0;i<plan->runs.size();i++)managed(selection[plan->runs[i].selection_start],i);}else for(uint32_t i=0;i<selection.size();i++)managed(selection[i],i);
-    std::array<size_t,4> managed_count{};for(uint32_t p=0;p<4;++p)managed_count[p]=out[p]->size();
+    std::array<size_t,4> managed_count{};for(uint32_t p=0;p<4;++p)managed_count[p]=out[p]->size();cpu_lap("old main entries stock");
     auto& r=opaque_reference;
     if(opaque_stock.ready&&r.frame_ready){uint32_t view=gpu_resident.published?gpu_resident.view_map[0]:0;if(view<r.view_count&&(r.views[view].flags&1)){
         uint32_t count=r.view_batches?uint32_t(r.recording_batches.at(view).size()):uint32_t(opaque_stock.batches.size());
@@ -422,7 +422,7 @@ void old_main_entries_all(const std::array<std::vector<OldMainEntry>*,4>& out){
             uint32_t phase=main_geometry_phase(true,world_cutout(input.main_pipeline),world_cutout(input.main_pipeline)?world_decal_technique_order(input.main_pipeline):0u);if(phase>=4)continue;
             out[phase]->push_back({gpu_resident.published?gpu_resident.upload.source.batches.at(b).old_order:SevkOldPartOrder{},1,b});}
     }}
-    for(uint32_t p=0;p<4;++p){auto& entries=*out[p];auto middle=entries.begin()+ptrdiff_t(managed_count[p]);
+    cpu_lap("old main entries merge");for(uint32_t p=0;p<4;++p){auto& entries=*out[p];auto middle=entries.begin()+ptrdiff_t(managed_count[p]);
         if(!std::is_sorted(entries.begin(),middle,old_entry_less)){++old_main_merge_fallbacks;std::stable_sort(entries.begin(),entries.end(),old_entry_less);continue;}
         std::stable_sort(middle,entries.end(),old_entry_less);std::inplace_merge(entries.begin(),middle,entries.end(),old_entry_less);}
     static const bool verify=env_flag("SE_VULKAN_OLD_MAIN_MERGE_CHECK",false);
@@ -506,7 +506,7 @@ void start_old_main_ahead(WorldSlot& slot){
     // The selection the G-buffer would build; start_new_main_entries and the G-buffer keep it.
     if(!world.indirect_stats.enabled){auto& selection=world.current().main_selection;selection.clear();for(uint32_t i:world.current().order)if(!(world.current().draws[i].packet.flags&(4096|8192)))selection.push_back(i);}
     main_selection_ahead=true;VkDescriptorSet stock_set=VK_NULL_HANDLE;uint32_t started=0;
-    old_main_entries_all({&old_main_ahead[0].entries,&old_main_ahead[1].entries,&old_main_ahead[2].entries,&old_main_ahead[3].entries});
+    cpu_lap("old main ahead entries");old_main_entries_all({&old_main_ahead[0].entries,&old_main_ahead[1].entries,&old_main_ahead[2].entries,&old_main_ahead[3].entries});cpu_lap("old main ahead submit");
     for(uint32_t phase=0;phase<4;++phase){auto& ahead=old_main_ahead[phase];ahead.workers=old_main_worker_count(ahead.entries,true);if(ahead.workers<2)continue;
         bool stock=std::any_of(ahead.entries.begin(),ahead.entries.end(),[](const OldMainEntry& e){return e.kind!=0;});if(stock&&!stock_set)stock_set=opaque_stock_view_set(slot,false);
         uint32_t use=world.old_main_uses++;for(uint32_t k=0;k<ahead.workers;++k)ahead.secondaries[k]=old_main_secondary(k,use);
@@ -946,7 +946,7 @@ void render_world(){
     uint32_t updates=scheduled_shadows?shadow_update_mask:reuse_shadows?0u:(1u<<shadow_count)-1;
     bool parallel=world.parallel_cascades && std::popcount(updates)>1;
     if(parallel){prepare_cascade_commands();for(uint32_t c=0;c<shadow_count;++c)if(updates&(1u<<c)){sevk_jobs::shared().submit(cascade_jobs[c],sevk_jobs::Cascade,sevk_jobs::Priority::Normal,[this,c,&cascade_counts]{cascade_counts[c]=record_cascade_secondary(c);});++world.cascade_tasks;}}
-    frame_mark("old main ahead start");start_old_main_ahead(slot);frame_mark("csm copies start");start_csm_copies();frame_mark("spot shadows");render_spot_shadows(cmd,slot,object_offsets,instance_offsets);work.spot_us=profile_take();start_new_main_entries();frame_mark("cascades");
+    frame_mark("old main ahead start");start_old_main_ahead(slot);frame_mark("csm copies start");start_csm_copies();frame_mark("spot shadows");render_spot_shadows(cmd,slot,object_offsets,instance_offsets);work.spot_us=profile_take();cpu_lap("new main entries start");start_new_main_entries();frame_mark("cascades");
     if(updates){for(uint32_t c=0;c<shadow_count;++c){if(!(updates&(1u<<c)))continue;auto& image=shadow_images[c];shadow_barrier(cmd,image,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,VK_IMAGE_ASPECT_DEPTH_BIT,(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT),VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
         VkRenderingAttachmentInfo d{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};d.imageView=image.view;d.imageLayout=VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;d.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;d.storeOp=VK_ATTACHMENT_STORE_OP_STORE;d.clearValue.depthStencil={1,0};VkRenderingInfo r{VK_STRUCTURE_TYPE_RENDERING_INFO};r.renderArea={{0,0},{shadow_resolution,shadow_resolution}};r.layerCount=1;r.pDepthAttachment=&d;if(parallel)r.flags=VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;vkCmdBeginRendering(cmd,&r);world_viewport(cmd,shadow_resolution,shadow_resolution);
         if(parallel){GeometryRecordCounts count;{critical_profile::Scope join(critical_profile::CascadeJoin);cascade_jobs[c].wait();count=cascade_counts[c];}merge_shadow(count);world.cascade_task_commands+=count.commands;vkCmdExecuteCommands(cmd,1,&world.cascade_commands[slot_index][c]);}else emit_cascade(c);vkCmdEndRendering(cmd);shadow_barrier(cmd,image,VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_ASPECT_DEPTH_BIT,VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT),VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);render_shadow_occlusion(cmd,slot,c);}shadow_image_mask|=updates;std::memcpy(saved_shadow_matrices,shadow_matrices,sizeof(saved_shadow_matrices));saved_shadow_count=shadow_count;saved_caster_signature=caster_signature;saved_shadows=true;}render_guest_depth_views(cmd,slot);work.shadow_us=profile_take();frame_mark("gbuffer");
@@ -1008,6 +1008,10 @@ void compose_world(){
     if(world.compose_format!=color_format){wait(next_completion);vkDestroyPipeline(device,world.compose,nullptr);world.compose={};auto shader=world_file_shader("world_compose_ps");
         try{world.compose=world_graphics(world.fullscreen,"__vertex_shader",shader,"main",world.light_pipeline_layout,{{0,24,VK_VERTEX_INPUT_RATE_VERTEX}},world.fullscreen_attributes,&color_format,1,true,false,false,true);world.compose_format=color_format;vkDestroyShaderModule(device,shader,nullptr);}catch(...){vkDestroyShaderModule(device,shader,nullptr);throw;}}
     auto& slot=world.slots[slot_index];float dimensions[]{float(world.width),float(world.height),float(extent.width),float(extent.height),hdr_active?1.f:0.f,0,0,0};std::memcpy(slot.dimensions.mapped,dimensions,32);check(vmaFlushAllocation(allocator,slot.dimensions.memory,0,32),"flush composition dimensions");
-    frame_mark("world compose");auto set=world_light_set(slot);if(display_state.compose)world_write_image(set,152,display_state.compose);world_fullscreen(slots[slot_index].command,post.output?post.compose:world.compose,set,world.light_pipeline_layout);
+    // Colour-only compose (SE_VULKAN_COMPOSE_COLOR_ONLY=0 always writes depth): the resampled scene depth is read only by
+    // frame meshes, depth-tested debug lines and output billboards; without them the compose skips the depth write.
+    static const bool colour_only=env_flag("SE_VULKAN_COMPOSE_COLOR_ONLY",true);
+    bool compose_depth=!colour_only||!post.compose_color||!frame_meshes.empty()||!frame_lines[0].empty()||(world.current().queued&&has_output_billboards());
+    frame_mark("world compose");auto set=world_light_set(slot);if(display_state.compose)world_write_image(set,152,display_state.compose);world_fullscreen(slots[slot_index].command,post.output?(compose_depth?post.compose:post.compose_color):world.compose,set,world.light_pipeline_layout);
     vkCmdBindDescriptorSets(slots[slot_index].command,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline_layout,0,1,&slots[slot_index].descriptor,0,nullptr);vkCmdBindDescriptorSets(slots[slot_index].command,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline_layout,2,1,&shadow_descriptor,0,nullptr);
 }
