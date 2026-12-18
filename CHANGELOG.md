@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The shadow cascades render straight into the layers of the CSM array the stock transparency shaders sample, as DX11 does, instead of into separate images copied there every frame (`SE_VULKAN_CSM_ALIAS=0` restores the copies). Each cascade image is a non-owning layer view of the array, and its barriers cover only its layer. Planet-hold GPU frame 1.387 → 1.325 ms; three paired Pertam planet-hold runs: median frame 1.72/1.92/1.71 → 1.64/1.66/1.65 ms. Diagnostic: `SE_VULKAN_BARRIER_CENSUS=1` counts pipeline barriers, and those that wait on or block all commands, per frame mark in the GPU pass report.
 - Cut the planet-hold GPU frame 1.463 → 1.387 ms (DX11 about 1.03 ms). Three paired Pertam planet-hold runs per step: median frame 1.77/1.77/1.77 → 1.74/1.72/1.73 ms with lean bloom, then 1.74/1.74/1.74 → 1.71/1.71/1.69 ms with lean HBAO. Each can be switched off:
   - Bloom (`SE_VULKAN_POST_LEAN_BLOOM=0`): one barrier discards every bloom target into attachment layout, and each pass then publishes only to fragment and compute reads, instead of two full ALL_COMMANDS barriers around each of about ten small passes. Bloom 0.099 → 0.053 ms (DX11 0.042 ms).
   - HBAO (`SE_VULKAN_HBAO_LEAN=0`): the same for HBAO's intermediates, which only HBAO reads; one barrier also carries the G-buffer inputs' memory dependency. The final AO target keeps its full transitions for its readers. HBAO 0.197 → 0.171 ms (DX11 0.153 ms).

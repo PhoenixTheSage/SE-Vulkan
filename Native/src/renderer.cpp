@@ -50,6 +50,25 @@
 #include <unordered_map>
 // Environment switch: unset keeps fallback; "0" is off, anything else on.
 static bool env_flag(const char* name,bool fallback){const char* v=std::getenv(name);return v?std::strcmp(v,"0")!=0:fallback;}
+#include <mutex>
+#include <string>
+#include <vector>
+// SE_VULKAN_BARRIER_CENSUS=1 (diagnostic): counts pipeline barrier calls, and those that wait on or block all commands,
+// per frame mark of the recording thread; secondaries recorded on workers count under "(worker)". Written to the GPU pass report.
+namespace barrier_census {
+    inline const bool enabled=env_flag("SE_VULKAN_BARRIER_CENSUS",false);
+    inline thread_local const char* mark="(worker)";
+    struct Row {std::string name;uint64_t calls{},full{};};
+    inline std::mutex lock;inline std::vector<Row> rows;inline uint64_t frames{};
+    inline void record(VkCommandBuffer cmd,const VkDependencyInfo* d){
+        if(enabled){bool full=false;auto all=[](VkPipelineStageFlags2 s){return (s&(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT|VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT))!=0;};
+            for(uint32_t i=0;i<d->memoryBarrierCount;++i)full|=all(d->pMemoryBarriers[i].srcStageMask)||all(d->pMemoryBarriers[i].dstStageMask);
+            for(uint32_t i=0;i<d->bufferMemoryBarrierCount;++i)full|=all(d->pBufferMemoryBarriers[i].srcStageMask)||all(d->pBufferMemoryBarriers[i].dstStageMask);
+            for(uint32_t i=0;i<d->imageMemoryBarrierCount;++i)full|=all(d->pImageMemoryBarriers[i].srcStageMask)||all(d->pImageMemoryBarriers[i].dstStageMask);
+            std::lock_guard guard(lock);Row* row=nullptr;for(auto& r:rows)if(r.name==mark){row=&r;break;}if(!row){rows.push_back({mark});row=&rows.back();}++row->calls;row->full+=full;}
+        (vkCmdPipelineBarrier2)(cmd,d);}
+}
+#define vkCmdPipelineBarrier2(cmd,dependency) barrier_census::record(cmd,dependency)
 #include <vector>
 #include <future>
 #include <functional>
@@ -172,7 +191,8 @@ VkInstance create_instance(const std::vector<const char*>& extensions, bool vali
 struct Buffer { VkBuffer handle{}; VmaAllocation memory{}; void* mapped{}; VkDeviceSize bytes{}; VkBufferUsageFlags usage{}; };
 thread_local const Buffer* active_buffer_destroy{};
 thread_local std::source_location active_buffer_destroy_source;
-struct Image { VkImage handle{}; VmaAllocation memory{}; VkImageView view{}; };
+// alias: a non-owning single-layer view of another image (the cascades on the CSM array); only its view is destroyed.
+struct Image { VkImage handle{}; VmaAllocation memory{}; VkImageView view{}; uint32_t layer{}; bool alias{}; };
 struct Texture { Image image{}; VkDescriptorSet descriptor{}, sprite_descriptor{}; VkImageView attachment{}; std::array<VkImageView,2> detail_views{}; uint32_t stream_width{},stream_height{},stream_format{}; uint32_t offscreen_width{},offscreen_height{},offscreen_levels{};
     // Set by upload_texture: the image's format, extent and mips, and for a 4x4 one-mip BC7 texture its one block
     // (voxel arrays copy compressed layers and repeat missing-channel patterns, as DX11's file array textures do).
@@ -537,7 +557,7 @@ struct Renderer {uint32_t recipe_generation=1;
     std::array<uint64_t,11> opaque_compute_times{};std::array<uint64_t,3> opaque_compute_sizes{};
     SevkResolutionStats resolution_stats{sizeof(SevkResolutionStats),SEVK_ABI_VERSION};
     std::vector<std::pair<uint64_t,VkImageView>> retired_views;
-    void retire_image(Image& image){if(image.handle){Texture t{};t.image=image;retired.push_back({next_completion,t,{}});image={};}}
+    void retire_image(Image& image){if(image.alias){retire_view(image.view);image={};return;}if(image.handle){Texture t{};t.image=image;retired.push_back({next_completion,t,{}});image={};}}
     void retire_view(VkImageView& view){if(view){retired_views.push_back({next_completion,view});view={};}}
     void sample_timing(uint32_t index){if(!timing_pool || !timing_valid[index])return;uint64_t values[4]{};
         auto result=vkGetQueryPoolResults(device,timing_pool,index*2,2,sizeof(values),values,16,VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
@@ -881,7 +901,7 @@ struct Renderer {uint32_t recipe_generation=1;
         if(retired_groups.empty()&&retired_streams.empty())return;
         sevk_jobs::shared().submit(retire_job,sevk_jobs::Upload,sevk_jobs::Priority::Normal,[this]{retired_groups.clear();retired_streams.clear();});}
     uint64_t spot_managed_static{},spot_fade_static{};
-    VkCommandPool csm_pools[2]{};VkCommandBuffer csm_commands[2]{};sevk_jobs::Group csm_job;bool csm_copy_pending{};
+    VkCommandPool csm_pools[2]{};VkCommandBuffer csm_commands[2]{};sevk_jobs::Group csm_job;bool csm_copy_pending{},csm_alias{};
     // Recording and its job workers read the snapshot; scene calls (WorldState::tl_scene_side) read live state.
     bool rec_view_active()const{return rec_view.valid&&!WorldState::tl_scene_side;}
     // True inside a scene call made while an early-released recording runs.
@@ -1091,7 +1111,7 @@ struct Renderer {uint32_t recipe_generation=1;
         r.at=now;r.cycles_at=cycles;r.open=name;if(std::strcmp(name,"frame end")==0){r.open=nullptr;if(timing_reports_active)++r.frames;}}
     // Workers recording secondaries (parallel NEW main) must not write marks into the primary command buffer.
     static inline thread_local bool tl_suppress_marks=false;
-    void frame_mark(const char* name){if(tl_suppress_marks)return;auto cmd=slots[slot_index].command;gpu_mark(cmd,name,next_completion+1);gpu_pass_mark(cmd,name);cpu_lap(name);
+    void frame_mark(const char* name){if(tl_suppress_marks)return;if(barrier_census::enabled){barrier_census::mark=name;if(std::strcmp(name,"frame begin")==0){std::lock_guard guard(barrier_census::lock);++barrier_census::frames;}}auto cmd=slots[slot_index].command;gpu_mark(cmd,name,next_completion+1);gpu_pass_mark(cmd,name);cpu_lap(name);
         if(profile_markers && vkCmdBeginDebugUtilsLabelEXT && vkCmdEndDebugUtilsLabelEXT){
             if(profile_label_open)vkCmdEndDebugUtilsLabelEXT(cmd);
             VkDebugUtilsLabelEXT label{VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT};label.pLabelName=name;
@@ -1170,6 +1190,7 @@ struct Renderer {uint32_t recipe_generation=1;
         b = {};
     }
     void destroy_image(Image& image) {
+        if (image.alias) { if (image.view) vkDestroyImageView(device, image.view, nullptr); image = {}; return; }
         if (image.view) vkDestroyImageView(device, image.view, nullptr);
         if (image.handle) vmaDestroyImage(allocator, image.handle, image.memory);
         image = {};
@@ -1339,6 +1360,17 @@ struct Renderer {uint32_t recipe_generation=1;
         b.dstStageMask = destination; b.dstAccessMask = destination_access; b.oldLayout = old_layout; b.newLayout = new_layout;
         b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.image = image;
         b.subresourceRange = { aspect, 0, mip_count, 0, layers };
+        VkDependencyInfo dependency{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO }; dependency.imageMemoryBarrierCount = 1; dependency.pImageMemoryBarriers = &b;
+        vkCmdPipelineBarrier2(cmd, &dependency);
+    }
+    // A cascade image may be one layer of the CSM array (alias): its barriers cover only that layer.
+    static void shadow_barrier(VkCommandBuffer cmd, const Image& image, VkImageLayout old_layout, VkImageLayout new_layout,
+        VkImageAspectFlags aspect, VkPipelineStageFlags2 source, VkAccessFlags2 source_access,
+        VkPipelineStageFlags2 destination, VkAccessFlags2 destination_access) {
+        VkImageMemoryBarrier2 b{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 }; b.srcStageMask = source; b.srcAccessMask = source_access;
+        b.dstStageMask = destination; b.dstAccessMask = destination_access; b.oldLayout = old_layout; b.newLayout = new_layout;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.image = image.handle;
+        b.subresourceRange = { aspect, 0, 1, image.layer, 1 };
         VkDependencyInfo dependency{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO }; dependency.imageMemoryBarrierCount = 1; dependency.pImageMemoryBarriers = &b;
         vkCmdPipelineBarrier2(cmd, &dependency);
     }
@@ -1840,7 +1872,7 @@ struct Renderer {uint32_t recipe_generation=1;
         vkCmdBindDescriptorSets(slot.command,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline_layout,0,1,&slot.descriptor,0,nullptr);
         for(uint32_t cascade=0;cascade<std::min(4u,shadow_count);++cascade) {
             auto& image=shadow_images[cascade];
-            barrier(slot.command,image.handle,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,VK_IMAGE_ASPECT_DEPTH_BIT,
+            shadow_barrier(slot.command,image,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,VK_IMAGE_ASPECT_DEPTH_BIT,
                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                 VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
             VkRenderingAttachmentInfo attachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};attachment.imageView=image.view;attachment.imageLayout=VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
@@ -1849,7 +1881,7 @@ struct Renderer {uint32_t recipe_generation=1;
             vkCmdBeginRendering(slot.command,&rendering);
             for(const auto& draw:frame_meshes) if((draw.flags&(2|4|8|256|512))==0) emit_mesh(draw,static_cast<int>(cascade));
             vkCmdEndRendering(slot.command);
-            barrier(slot.command,image.handle,VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_ASPECT_DEPTH_BIT,
+            shadow_barrier(slot.command,image,VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_ASPECT_DEPTH_BIT,
                 VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         }
@@ -3224,6 +3256,8 @@ void SEVK_CALL sevk_destroy(void* context) { if (active_context == context) acti
         // SE_VULKAN_GPU_OPAQUE_TIMING=1: the resident compute's stages in dispatch order (stage id, mean us per sampled frame).
         if(const auto& t=r->opaque_compute_times;t[0]){static constexpr uint32_t order[10]{0,9,8,7,1,4,5,6,2,3};const auto& z=r->opaque_compute_sizes;std::fprintf(f,"\"OpaqueCompute\":{\"Frames\":%llu,\"Actors\":%llu,\"Parts\":%llu,\"Views\":%llu,\"StageUs\":{",(unsigned long long)t[0],(unsigned long long)z[0],(unsigned long long)z[1],(unsigned long long)z[2]);
             for(uint32_t i=0;i<10;++i)std::fprintf(f,"%s\"%u\":%.2f",i?",":"",order[i],double(t[i+1])/1000.0/double(t[0]));std::fprintf(f,"}},");}
+        if(barrier_census::enabled){std::lock_guard guard(barrier_census::lock);double bf=double(std::max<uint64_t>(1,barrier_census::frames));std::fprintf(f,"\"Barriers\":[");
+            for(size_t i=0;i<barrier_census::rows.size();++i){const auto& b=barrier_census::rows[i];std::fprintf(f,"%s{\"Mark\":\"%s\",\"Calls\":%.2f,\"Full\":%.2f}",i?",":"",b.name.c_str(),double(b.calls)/bf,double(b.full)/bf);}std::fprintf(f,"],");}
         std::fprintf(f,"\"Frames\":%llu,\"FrameMs\":%.4f,\"Scope\":\"Primary command buffer; interval from each frame mark to the next, per sampled frame. Overlapping work is attributed to the earlier mark.\",\"Passes\":[",(unsigned long long)g.frames,g.frame_ms/frames);
         for(size_t i=0;i<g.passes.size();++i)std::fprintf(f,"%s{\"Name\":\"%s\",\"Ms\":%.4f,\"Frames\":%llu}",i?",":"",g.passes[i].first.c_str(),g.passes[i].second.first/frames,(unsigned long long)g.passes[i].second.second);
         std::fprintf(f,"]}\n");std::fclose(f);}

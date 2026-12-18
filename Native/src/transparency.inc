@@ -7,7 +7,7 @@ void prepare_csm(VkCommandBuffer cmd){
     for(auto* b:{&transparency.shadow_constants[slot_index]})check(vmaFlushAllocation(allocator,b->memory,0,VK_WHOLE_SIZE),"flush copied transparency data");
     // The copies were recorded on a worker into a secondary when start_csm_copies ran (C1); execute it in place.
     if(csm_copy_pending){csm_copy_pending=false;csm_job.wait();vkCmdExecuteCommands(cmd,1,&csm_commands[slot_index]);return;}
-    if(scheduled_shadows && !shadow_update_mask)return;
+    if(csm_alias || (scheduled_shadows && !shadow_update_mask))return;
     record_csm_copies(cmd);
 }
 // The cascade-to-CSM copies, unchanged in content and order. vkCmdCopyImage of the depth cascades costs the driver
@@ -32,7 +32,7 @@ void record_csm_copies(VkCommandBuffer cmd){
 }
 void start_csm_copies(){
     csm_job.join();csm_copy_pending=false; // an aborted frame can leave one behind
-    if(scheduled_shadows && !shadow_update_mask)return;
+    if(csm_alias || (scheduled_shadows && !shadow_update_mask))return;
     auto& pool=csm_pools[slot_index];
     if(!pool){VkCommandPoolCreateInfo info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};info.queueFamilyIndex=queue_family;check(vkCreateCommandPool(device,&info,nullptr,&pool),"create frame-owned CSM pool");}
     // This slot's previous frame has completed, as for the spot and main pools.

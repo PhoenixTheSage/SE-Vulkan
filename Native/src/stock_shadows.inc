@@ -1,10 +1,18 @@
 void prepare_shadow_targets(VkCommandBuffer cmd){
     if(shadow_resolution==requested_shadow_resolution)return;
     shadow_resolution=requested_shadow_resolution;
-    for(auto& image:shadow_images){retire_image(image);image=make_image(shadow_resolution,shadow_resolution,VK_FORMAT_D32_SFLOAT,VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,VK_IMAGE_ASPECT_DEPTH_BIT);}
-    retire_image(transparency.csm);transparency.csm=make_image(shadow_resolution,shadow_resolution,VK_FORMAT_D32_SFLOAT,VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,VK_IMAGE_ASPECT_DEPTH_BIT,1,8,true);
+    // CSM alias (SE_VULKAN_CSM_ALIAS=0 restores the copies): the cascades render straight into the layers of the CSM array
+    // the stock transparency shaders sample, as DX11 does, instead of into separate images copied there every frame.
+    static const bool alias=env_flag("SE_VULKAN_CSM_ALIAS",true);csm_alias=alias;
+    for(auto& image:shadow_images)retire_image(image);retire_image(transparency.csm);
+    const VkImageUsageFlags cascade_usage=VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT;
+    transparency.csm=make_image(shadow_resolution,shadow_resolution,VK_FORMAT_D32_SFLOAT,alias?cascade_usage:VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,VK_IMAGE_ASPECT_DEPTH_BIT,1,8,true);
+    for(uint32_t i=0;i<shadow_images.size();++i){auto& image=shadow_images[i];
+        if(!alias){image=make_image(shadow_resolution,shadow_resolution,VK_FORMAT_D32_SFLOAT,cascade_usage,VK_IMAGE_ASPECT_DEPTH_BIT);continue;}
+        VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};view.image=transparency.csm.handle;view.viewType=VK_IMAGE_VIEW_TYPE_2D;view.format=VK_FORMAT_D32_SFLOAT;view.subresourceRange={VK_IMAGE_ASPECT_DEPTH_BIT,0,1,i,1};
+        image={transparency.csm.handle,{},{},i,true};check(vkCreateImageView(device,&view,nullptr,&image.view),"create CSM cascade layer view");}
     auto clear=[&](Image& image,uint32_t layers){barrier(cmd,image.handle,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_ASPECT_DEPTH_BIT,VK_PIPELINE_STAGE_2_NONE,0,VK_PIPELINE_STAGE_2_TRANSFER_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,1,layers);VkClearDepthStencilValue value{1,0};VkImageSubresourceRange range{VK_IMAGE_ASPECT_DEPTH_BIT,0,1,0,layers};vkCmdClearDepthStencilImage(cmd,image.handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&value,1,&range);barrier(cmd,image.handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_ASPECT_DEPTH_BIT,VK_PIPELINE_STAGE_2_TRANSFER_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,1,layers);};
-    for(auto& image:shadow_images)clear(image,1);clear(transparency.csm,8);saved_shadows=false;shadow_image_mask=0;recycle_cached_materials();
+    if(!alias)for(auto& image:shadow_images)clear(image,1);clear(transparency.csm,8);saved_shadows=false;shadow_image_mask=0;recycle_cached_materials();
     world.atlas_transients.push_back({next_completion,{shadow_descriptor},{}});shadow_descriptor=allocate_set(shadow_layout);
     std::array<VkDescriptorImageInfo,4> images{};for(uint32_t i=0;i<4;++i)images[i]={{},shadow_images[i].view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};VkDescriptorImageInfo sample{shadow_sampler,{},VK_IMAGE_LAYOUT_UNDEFINED};VkWriteDescriptorSet writes[2]{};for(auto& w:writes){w.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;w.dstSet=shadow_descriptor;w.descriptorCount=1;}writes[0].dstBinding=0;writes[0].descriptorCount=4;writes[0].descriptorType=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;writes[0].pImageInfo=images.data();writes[1].dstBinding=1;writes[1].descriptorType=VK_DESCRIPTOR_TYPE_SAMPLER;writes[1].pImageInfo=&sample;vkUpdateDescriptorSets(device,2,writes,0,nullptr);
 }
