@@ -393,7 +393,7 @@ public sealed class MyVulkanRender : IMyRender
     {
         bool nativeGate=StageGateEnabled&&lastLaunchCaptured&&frame.DrawScene&&backend.WorldReady&&scene.BuildCaptureEnabled;
         if(!nativeGate)using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.StageGate))WaitStageQueued();
-        var record=StageA(frame);JoinLaunch();
+        var record=StageA(frame);DebugSpin(DebugSpinA);JoinLaunch();
         record.Launched=true;lastLaunchCaptured=record.Captured;lock(stageHandoff)launchedStages++;
         var laps=FrameProfiler.Current;FrameProfiler.Detach();
         var cpuSequence=RendererCpuProfiler.ReserveWorker();
@@ -510,6 +510,12 @@ public sealed class MyVulkanRender : IMyRender
     }
     // Build: the frame from its packet and the scene's latched inputs, through the native frame slot and sprites.
     void BuildFrame(FramePacket frame)=>LaunchFrame(StageA(frame));
+    // Critical-path probes (diagnostic): SE_VULKAN_DEBUG_SPIN_A_US busy-waits at the end of stage A, _B_US in stage B
+    // right after its upload batch closes (where it has waited out the previous recording). A stage on the frame's
+    // critical path passes the delay straight into the frame time; one with slack absorbs it.
+    static long SpinTicks(string name)=>long.TryParse(System.Environment.GetEnvironmentVariable(name),out long us)&&us>0?us*System.Diagnostics.Stopwatch.Frequency/1000000:0;
+    static readonly long DebugSpinA=SpinTicks("SE_VULKAN_DEBUG_SPIN_A_US"),DebugSpinB=SpinTicks("SE_VULKAN_DEBUG_SPIN_B_US");
+    static void DebugSpin(long ticks){if(ticks==0)return;long end=System.Diagnostics.Stopwatch.GetTimestamp()+ticks;while(System.Diagnostics.Stopwatch.GetTimestamp()<end){}}
     // Stage A ("scene"): through publication and the world constants; returns stage B's record.
     static readonly bool ProfileNativeStages=System.Environment.GetEnvironmentVariable("SE_VULKAN_CRITICAL_PROFILE")=="1";
     LaunchRecord StageA(FramePacket frame)
@@ -664,7 +670,7 @@ public sealed class MyVulkanRender : IMyRender
         finally{
             reportingLaunch=null;ReportQueued(launch);
             // Two stages: the batch stage A opened (lazily, on its first upload) closes here.
-            if(BuildStages){using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.EndUploads))backend.EndUploads();uploadsOpen=false;}
+            if(BuildStages){using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.EndUploads))backend.EndUploads();uploadsOpen=false;DebugSpin(DebugSpinB);}
             else EndOpenUploads();}
         backend.SetHdrQuality(launch.HqTarget);
         if(launch.WorldQueued)

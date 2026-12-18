@@ -17,7 +17,11 @@ struct GpuSceneCosts {
         // A full publication (publish_gpu_scene) end to end, its wait for an idle scene, and its one zero-fill submission.
         PublishTotal,PublishIdle,InitFills,
         // New families appended to the published topology in place (gpu_scene_append_families) instead of a publication.
-        AppendFamilies,Count};
+        AppendFamilies,
+        // queue_gpu_scene_frame's whole body, to set against the export's managed wall time (lock, gates, deferred calls).
+        QueueBody,
+        // Its parts: the changed-actor list, the per-actor staging and apply, and a count (no time) of changed actors.
+        QueueChanged,QueueApply,QueueChangedActors,Count};
     bool enabled=[](){auto value=std::getenv("SE_VULKAN_CPU_DETAIL");return value&&std::strcmp(value,"1")==0;}();
     std::array<uint64_t,Count*2> values{};
 };

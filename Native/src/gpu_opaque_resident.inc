@@ -108,7 +108,7 @@ bool gpu_scene_patch_bindings(const std::vector<gpu_scene::ResidentActor>& chang
             uint32_t at;if(found!=next_materials.end())at=uint32_t(found-next_materials.begin());else{auto free=std::find(references.begin()+1,references.end(),0u);if(free==references.end())return false;at=uint32_t(free-references.begin());next_materials[at]=texture;}
             ++references[at];binding.indices[n]=at;}bindings.push_back(binding);}
     for(auto& slot:r.slots)slot.pending_parts.reserve(slot.pending_parts.size()+patches.size());
-    resident.family_indices=std::move(next_indices);r.material_ids=std::move(next_materials);r.materials_dirty={true,true};opaque_stock.materials_dirty={true,true};
+    resident.family_indices=std::move(next_indices);r.material_ids=std::move(next_materials);r.materials_checked=UINT64_MAX;r.materials_dirty={true,true};opaque_stock.materials_dirty={true,true};
     for(auto& binding:bindings)for(uint32_t n=0;n<4;n++){r.part_inputs[binding.part].textures[n]=binding.indices[n];r.gpu_part_inputs[binding.part].textures[n]=binding.indices[n];resident.upload.parts[binding.part].textures[n]=binding.indices[n];}
     std::set<const gpu_scene::Family*> superseded;
     for(auto& patch:patches){superseded.insert(resident.upload.source.families[patch.family].get());resident.upload.source.families[patch.family]=patch.replacement;for(auto& slot:r.slots)slot.pending_parts.emplace_back(patch.first,patch.count);}
@@ -213,7 +213,7 @@ bool gpu_scene_append_families(const std::vector<gpu_scene::ResidentActor>& chan
     r.batch_count+=uint32_t(new_batches.size());r.ranges.resize(r.batch_count,OpaqueReferenceState::Range{0,0});
     stock.batches.insert(stock.batches.end(),new_batches.begin(),new_batches.end());stock.geometry.insert(stock.geometry.end(),geometry.begin(),geometry.end());stock.geometry_validated=false;
     r.recording_families=gpu_opaque::recording_family_batches(r.part_inputs,uint32_t(r.family_inputs.size()));r.run_plan_valid=false;r.stock_main_order={};refresh_opaque_distance_fade();
-    r.material_ids=std::move(next_materials);r.materials_dirty={true,true};stock.materials_dirty={true,true};
+    r.material_ids=std::move(next_materials);r.materials_checked=UINT64_MAX;r.materials_dirty={true,true};stock.materials_dirty={true,true};
     auto& upload=resident.upload;for(uint32_t k=0;k<added.size();k++){resident.family_indices.emplace(added[k],first_family+k);upload.source.families.push_back(added[k]);}
     upload.families.insert(upload.families.end(),families.begin(),families.end());upload.parts.insert(upload.parts.end(),parts.begin(),parts.end());upload.part_meshes.insert(upload.part_meshes.end(),meshes.begin(),meshes.end());
     upload.source.batches.insert(upload.source.batches.end(),new_keys.begin(),new_keys.end());for(auto& batch:new_batches)upload.batches.push_back(batch.input);
@@ -278,7 +278,7 @@ void gpu_scene_rebind_root(uint32_t index,const gpu_scene::ResidentActor& actor)
     if(next){auto& members=resident.group_actors[next];if(members.empty())resident.queries.push_back({next,0,actor.input.input.owner,0});members.push_back(index);}
 }
 void queue_gpu_scene_frame(const SevkOpaqueFrame& frame,const SevkOpaqueView* views,uint32_t count){
-    critical_profile::Scope profile(critical_profile::PassPrepare,true);
+    critical_profile::Scope profile(critical_profile::PassPrepare,true);GpuSceneCostScope body(gpu_scene_costs,GpuSceneCosts::QueueBody);
     auto& resident=gpu_resident;++resident.frames;if(!resident.published)throw std::runtime_error("resident topology has not been published");
     // Two build stages: stage A(N+1) can queue before stage B(N) has latched frame N in begin_frame; wait for it.
     if(build_stages&&scene_lock&&opaque_reference.next_ready){auto at=std::chrono::steady_clock::now();gpu_scene_wait("latch",[&]{return !opaque_reference.next_ready;});
@@ -287,23 +287,29 @@ void queue_gpu_scene_frame(const SevkOpaqueFrame& frame,const SevkOpaqueView* vi
     // they wait for it to end.
     // In-place membership changes only actor inputs and needs neither. A binding patch or a family/source/group
     // topology change of a published actor still takes the original path.
-    auto changed=resident.registry.changed(resident.revision);
-    if(resident.topology!=resident.registry.topology())gpu_scene_append_families(changed);
-    bool placed=resident.topology!=resident.registry.topology()&&gpu_scene_place_members(changed);
-    bool patch=!placed;if(placed)for(auto& actor:changed)if(!resident.family_indices.contains(actor.family)){patch=true;break;}
+    // With the topology unchanged (moving grids: a few hundred recomposed child poses a frame) the loop reads the
+    // registry's records in place; copying each one (about 0.25 us with its appearances) cost about 80 us on Pertam.
+    // A topology change takes whole copies: the paths below re-resolve or republish from them.
+    decltype(gpu_resident.registry.changed(0)) copies;std::vector<const gpu_scene::ResidentActor*> changed;
+    {GpuSceneCostScope cost(gpu_scene_costs,GpuSceneCosts::QueueChanged);if(resident.topology==resident.registry.topology())changed=resident.registry.changed_refs(resident.revision);else copies=resident.registry.changed(resident.revision);}
+    if(resident.topology!=resident.registry.topology())gpu_scene_append_families(copies);
+    bool placed=resident.topology!=resident.registry.topology()&&gpu_scene_place_members(copies);
+    bool patch=!placed;if(placed)for(auto& actor:copies)if(!resident.family_indices.contains(actor.family)){patch=true;break;}
     if(resident.topology!=resident.registry.topology()&&patch)wait_scene_idle();
-    if(resident.topology!=resident.registry.topology()&&(!gpu_resident_deltas||!gpu_scene_can_rebind(changed))){publish_gpu_scene(opaque_reference.view_capacity,0,0);changed=resident.registry.changed(resident.revision);}
-    if(!changed.empty()){
+    if(resident.topology!=resident.registry.topology()&&(!gpu_resident_deltas||!gpu_scene_can_rebind(copies))){publish_gpu_scene(opaque_reference.view_capacity,0,0);copies=resident.registry.changed(resident.revision);}
+    if(!copies.empty()){changed.reserve(copies.size());for(auto& actor:copies)changed.push_back(&actor);}
+    if(gpu_scene_costs.enabled)gpu_scene_costs.values[GpuSceneCosts::QueueChangedActors*2]+=changed.size();
+    if(!changed.empty()){GpuSceneCostScope apply(gpu_scene_costs,GpuSceneCosts::QueueApply);
         std::unordered_map<uint64_t,uint32_t> indices;{GpuSceneCostScope cost(gpu_scene_costs,GpuSceneCosts::DeltaIndices);if(!gpu_resident_deltas)for(uint32_t i=0;i<resident.upload.handles.size();i++)indices.emplace(resident.upload.handles[i],i);}
         std::vector<uint32_t> ids;std::vector<SevkOpaqueActor> actors;std::vector<uint8_t> objects;std::vector<SevkOpaqueAppearance> appearances;std::vector<SevkOpaqueAppearanceUpdate> appearance_updates;
         ids.reserve(changed.size());actors.reserve(changed.size());objects.reserve(changed.size()*128);
-        for(auto& actor:changed){uint32_t index=gpu_resident_deltas?resident.actor_indices.at(actor.handle):indices.at(actor.handle);auto input=actor.input.input;
+        for(const auto* entry:changed){const auto& actor=*entry;uint32_t index=gpu_resident_deltas?resident.actor_indices.at(actor.handle):indices.at(actor.handle);auto input=actor.input.input;
             input.family=gpu_resident_deltas?resident.family_indices.at(actor.family):resident.upload.actors[index].family;
             input.source_first=gpu_resident_deltas?(actor.source?resident.source_offsets.at(actor.source)+actor.input.source_first:0):resident.upload.actors[index].source_first- resident.upload.source.actors[index].input.source_first+actor.input.source_first;
             input.source_count=actor.input.source_count;ids.push_back(index);actors.push_back(input);objects.insert(objects.end(),actor.input.object.begin(),actor.input.object.end());if(actor.appearance_revision>resident.revision)appearance_updates.push_back({index,uint32_t(appearances.size()),uint32_t(actor.input.appearances.size()),0});
             actors.back().depth_revision=uint32_t(actor.revision);actors.back().hidden_views[0]=opaque_reference.actors[index].hidden_views[0];actors.back().hidden_views[1]=opaque_reference.actors[index].hidden_views[1];if(actor.appearance_revision>resident.revision)for(auto& a:actor.input.appearances){SevkOpaqueAppearance entry{a.material,a.visible,{uint32_t(a.colour[0])|(uint32_t(a.colour[1])<<16),uint32_t(a.colour[2])|(uint32_t(a.colour[3])<<16)},{}};std::copy(a.old_colour.begin(),a.old_colour.end(),entry.old_colour);appearances.push_back(entry);}}
         update_opaque_reference_actors(ids.data(),actors.data(),uint32_t(ids.size()),objects.data(),uint32_t(objects.size()),gpu_resident_deltas);update_opaque_reference_appearances(appearance_updates.data(),uint32_t(appearance_updates.size()),appearances.data(),uint32_t(appearances.size()));
-        if(gpu_resident_deltas)for(uint32_t i=0;i<changed.size();i++){gpu_scene_rebind_root(ids[i],changed[i]);resident.upload.source.actors[ids[i]]=std::move(changed[i]);resident.upload.actors[ids[i]]=actors[i];}
+        if(gpu_resident_deltas)for(uint32_t i=0;i<changed.size();i++){gpu_scene_rebind_root(ids[i],*changed[i]);resident.upload.source.actors[ids[i]]=*changed[i];resident.upload.actors[ids[i]]=actors[i];}
         resident.topology=resident.registry.topology();resident.topology_counts=resident.registry.topology_counts();resident.revision=resident.registry.revision();resident.registry.acknowledge(resident.revision);
     }resident.next_view_map.fill(UINT32_MAX);for(uint32_t i=0;i<count;i++){if(views[i].id>=64||resident.next_view_map[views[i].id]!=UINT32_MAX)throw std::runtime_error("duplicate resident view identity");resident.next_view_map[views[i].id]=i;}queue_opaque_reference_frame(frame,views,count);
 }

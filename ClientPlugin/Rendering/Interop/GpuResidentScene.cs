@@ -147,10 +147,11 @@ public sealed partial class NativeBackend {
     public ulong[] GetGpuCpuCosts(){
         if(gpuCpuCostsMissing)return null;
         if(gpuCpuCosts==null){try{gpuCpuCosts=PassFunction<GpuTopologyFn>("sevk_gpu_scene_cpu_costs");}catch(EntryPointNotFoundException){gpuCpuCostsMissing=true;return null;}}
-        // 46: with the publication total, idle wait and fill timers; older native libraries take 40.
-        if(gpuCpuCostsCount==0)gpuCpuCostsCount=46;var values=new ulong[gpuCpuCostsCount];
-        int result=gpuCpuCosts(context,values,(uint)values.Length);
-        if(result!=0&&gpuCpuCostsCount==46){gpuCpuCostsCount=40;values=new ulong[40];result=gpuCpuCosts(context,values,40);}
+        // Newest native libraries take the most slots: 56 adds the queue body and its parts, 50 the family append, 46 the
+        // publication total, idle wait and fill timers, 40 the rest. Each refusal falls back to the next smaller count.
+        int[] counts={56,50,46,40};if(gpuCpuCostsCount==0)gpuCpuCostsCount=counts[0];
+        var values=new ulong[gpuCpuCostsCount];int result=gpuCpuCosts(context,values,(uint)values.Length);
+        for(int i=System.Array.IndexOf(counts,gpuCpuCostsCount)+1;result!=0&&i>0&&i<counts.Length;i++){gpuCpuCostsCount=counts[i];values=new ulong[counts[i]];result=gpuCpuCosts(context,values,(uint)counts[i]);}
         Check(result,context);return values;
     }
     public ulong[] GetGpuComputeTimes(){gpuComputeTimes??=PassFunction<GpuTopologyFn>("sevk_gpu_scene_compute_times");var values=new ulong[11];Check(gpuComputeTimes(context,values,11),context);return values;}

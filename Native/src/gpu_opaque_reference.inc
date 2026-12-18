@@ -102,7 +102,7 @@ void init_opaque_reference(const SevkOpaqueReferenceConfig& c,bool shared_geomet
         s.role_streams=std::getenv("SE_VULKAN_GPU_OPAQUE_ROLE_STREAMS")&&std::string(std::getenv("SE_VULKAN_GPU_OPAQUE_ROLE_STREAMS"))=="1";
         s.actors.assign(c.actors,c.actors+c.actor_count);s.part_inputs.assign(c.parts,c.parts+c.part_count);s.batch_count=std::max(1u,c.reserved);s.family_inputs.assign(c.families,c.families+c.family_count);
         if(c.source_count)s.source_inputs.assign(c.source_instances,c.source_instances+c.source_count*64ull);++opaque_source_epoch;
-        s.material_ids.resize(gpu_opaque::texture_capacity);for(uint32_t t=0;t<c.material_count;t++)s.material_ids[t]=c.material_textures[t];
+        s.materials_checked=UINT64_MAX;s.material_ids.resize(gpu_opaque::texture_capacity);for(uint32_t t=0;t<c.material_count;t++)s.material_ids[t]=c.material_textures[t];
         s.part_count=c.part_count;s.view_count=s.view_capacity=c.view_count;s.reference_capacity=c.reference_capacity;s.draw_capacity=c.draw_capacity;s.source_count=c.source_count;
         // A publication with spare slots also leaves room for families appended in place (gpu_scene_append_families).
         s.family_capacity=c.family_count;s.part_capacity=c.part_count;s.batch_capacity=s.batch_count;
@@ -252,7 +252,9 @@ void update_opaque_reference_actor(uint32_t index,const SevkOpaqueActor& actor){
 void queue_opaque_reference_frame(const SevkOpaqueFrame& frame,const SevkOpaqueView* views,uint32_t count){
     GpuSceneCostScope cost(gpu_scene_costs,GpuSceneCosts::FrameValidation);
     auto& s=opaque_reference;if(own_frame_open()||!s.initialized||!views||(!count||count>s.view_capacity)||!frame.epoch||(frame.flags&~3u))throw std::runtime_error("invalid opaque frame");
-    for(uint64_t id:s.material_ids)if(textures.find(id)==textures.end())throw std::runtime_error("opaque material resource missing; ownership requires re-registration/fallback");
+    // Every material slot (texture capacity, mostly empty) was looked up each frame: about 50 us on Pertam. A material
+    // can only go missing when a texture is removed or the ids change, so validate after either.
+    if(s.materials_checked!=texture_removals){for(uint64_t id:s.material_ids)if(textures.find(id)==textures.end())throw std::runtime_error("opaque material resource missing; ownership requires re-registration/fallback");s.materials_checked=texture_removals;}
     for(auto value:frame.camera)if(!std::isfinite(value)||std::abs(value)>1e12)throw std::runtime_error("opaque camera outside admitted precision domain");
     if(!std::isfinite(frame.smooth_camera_distance)||frame.smooth_camera_distance<0)throw std::runtime_error("opaque jump distance");
     const float values[]{frame.delta,frame.coefficient,frame.distance_add,frame.distance_mult,frame.hysteresis,frame.dead_zone,frame.dead_zone_mult,frame.maximum_seconds,frame.minimum_seconds};

@@ -150,12 +150,12 @@ public sealed partial class Plugin
         var backend=(flightRenderer==null?null:BackendField?.GetValue(flightRenderer)) as ClientPlugin.Rendering.Interop.NativeBackend;ulong[] topology=null,costs=null;
         try{topology=backend?.GetGpuTopologyCounts();costs=backend?.GetGpuCpuCosts();}catch{}
         object churn;lock(gpuChurn){churn=gpuChurn.OrderByDescending(e=>e.Value[0]+e.Value[1]).Take(25).ToDictionary(e=>e.Key,e=>new{Added=e.Value[0],Removed=e.Value[1]});gpuChurn.Clear();}
-        string[] costNames={"Snapshot","Capacity","Initialize","InitRanges","InitBuffers","InitPipeline","StockPublication","DeltaIndices","DeltaInputs","DeltaAppearance","FrameValidation","StockGeometry","RecordingMembership","OwnedBindings","PlaceNoSlots","PlaceNewFamily","PlaceNoSourceRows","PlaceCapacity","PlaceRanges","RangeRepartition","PublishTotal","PublishIdle","InitFills","AppendFamilies"};
+        string[] costNames={"Snapshot","Capacity","Initialize","InitRanges","InitBuffers","InitPipeline","StockPublication","DeltaIndices","DeltaInputs","DeltaAppearance","FrameValidation","StockGeometry","RecordingMembership","OwnedBindings","PlaceNoSlots","PlaceNewFamily","PlaceNoSourceRows","PlaceCapacity","PlaceRanges","RangeRepartition","PublishTotal","PublishIdle","InitFills","AppendFamilies","QueueBody","QueueChanged","QueueApply","QueueChangedActors"};
         flightPhaseLegs.Add(new{Leg=flightWindowLeg,totals.Frames,GpuChurn=churn,
             Publications=topology!=null&&legTopology!=null?(long)(topology[5]-legTopology[5]):-1,TopologyCounts=topology,
             PublicationCostsMs=costs!=null&&legCosts!=null?costNames.Take(Math.Min(costs.Length,legCosts.Length)/2).Select((n,i)=>(n,calls:costs[i*2]-legCosts[i*2],ms:(costs[i*2+1]-legCosts[i*2+1])/1e6)).Where(x=>x.calls!=0).ToDictionary(x=>x.n,x=>new{Calls=x.calls,Ms=Math.Round(x.ms,1)}):null,
             VoxelCells=VoxelCellsLeg(),
-            VoxelCalls=totals.Rows.Where(r=>(r.Phase.StartsWith("Voxel")||r.Phase.EndsWith("DirtyActors"))&&r.Calls>0).ToDictionary(r=>r.Phase,r=>Math.Round(r.Calls,1)),
+            VoxelCalls=totals.Rows.Where(r=>(r.Phase.StartsWith("Voxel")||r.Phase.EndsWith("DirtyActors")||r.Phase=="GpuPrepareInstances"||r.Phase=="GpuRootSkipped"||r.Phase=="GpuActorUpdates")&&r.Calls>0).ToDictionary(r=>r.Phase,r=>Math.Round(r.Calls,1)),
             MeanWallMs=totals.Rows.Where(r=>r.WallMs>=.005).OrderByDescending(r=>r.WallMs).ToDictionary(r=>r.Phase,r=>Math.Round(r.WallMs,3)),
             // Thread cycles (millions) and managed allocation (KB) per frame for the same phases: a phase far
             // above its cycles at the box's clock is mostly waiting.

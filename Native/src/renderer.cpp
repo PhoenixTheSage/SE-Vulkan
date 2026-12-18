@@ -237,6 +237,8 @@ struct OpaqueReferenceState {
     // Room a publication leaves for families appended in place (gpu_scene_append_families); equal to the counts when
     // it leaves none. role_used is the role-list words in use (headers for family_capacity families, then the lists).
     uint32_t family_capacity{},part_capacity{},batch_capacity{},role_capacity{},role_used{};
+    // The texture-removal count at which every material id was last found resident; UINT64_MAX after material_ids changes.
+    uint64_t materials_checked{UINT64_MAX};
     bool view_batches{},role_streams{},stock_geometry{};std::vector<std::vector<uint32_t>> recording_batches;
     // Latched recording membership (gpu_opaque_stock.inc): the job's persistent output and whether apply supplied this frame's lists.
     std::vector<std::vector<uint32_t>> latch_batches;bool batches_applied{};std::shared_ptr<sevk_jobs::Group> membership_job;
@@ -282,8 +284,10 @@ struct GpuResidentState {uint64_t publications{},frames{};gpu_scene::Registry re
     // in use (the rest of the published source table is spare), and counters.
     std::vector<uint32_t> free_slots;uint32_t source_used{};uint64_t placed{},tombstoned{},placement_fallbacks{},repartitions{},appended_families{};
     std::unordered_map<uint64_t,uint32_t> actor_indices;
-    std::map<std::shared_ptr<const gpu_scene::Family>,uint32_t> family_indices;
-    std::map<std::shared_ptr<const gpu_scene::Source>,uint32_t> source_offsets;
+    // Hash maps: every moved actor looks up both each frame (a few hundred on Pertam), and an ordered map's walk over
+    // scattered nodes cost more than the rest of its staging. Neither is iterated.
+    std::unordered_map<std::shared_ptr<const gpu_scene::Family>,uint32_t> family_indices;
+    std::unordered_map<std::shared_ptr<const gpu_scene::Source>,uint32_t> source_offsets;
 };
 struct VoxelMaterial { Buffer constants; uint64_t arrays[3]{},random{}; };
 struct WorldRecipe;
@@ -982,6 +986,7 @@ struct Renderer {uint32_t recipe_generation=1;
     bool last_image_valid{}; uint32_t last_image_index{};
     Buffer capture{}; bool capture_requested{}, capture_valid{}; uint64_t capture_completion{};
     std::unordered_map<uint64_t, Texture> textures;
+    uint64_t texture_removals{}; // raised on every texture removal: resident material validation re-runs after one
     std::unordered_map<uint64_t, Mesh> meshes;
     std::vector<Retired> retired;
     SevkGpuOpaqueCapabilities opaque_caps{sizeof(SevkGpuOpaqueCapabilities),SEVK_ABI_VERSION};
@@ -1256,6 +1261,8 @@ struct Renderer {uint32_t recipe_generation=1;
         record_stage.start([this,predicted,checked,output]{
             sevk_reflex::OutputScope reflex_scope(this,output);
             auto entered=std::chrono::steady_clock::now();launch_lap_us[0]+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(entered-tl_launch).count());
+            // Critical-path probe (diagnostic): SE_VULKAN_DEBUG_SPIN_RECORD_US busy-waits at the start of each recording.
+            if(static const long long spin=[]{const char* v=std::getenv("SE_VULKAN_DEBUG_SPIN_RECORD_US");return v?std::atoll(v):0ll;}();spin>0){auto until=std::chrono::steady_clock::now()+std::chrono::microseconds(spin);while(std::chrono::steady_clock::now()<until){}}
             std::unique_lock lock(api_mutex);record_pending=false;record_running=true;launch_lap_us[1]+=tl_since(entered);
             tl_recording_thread=true;sevk_jobs::tl_pacing_stage=true;record_lock=&lock;if(early_release)world.recording_submission=int32_t(world.active_submission);
             try{end_frame();tl_post(3);++pipelined_frames;if(checked&&(shadow_image_mask&((1u<<shadow_count)-1))!=predicted)++pipelined_mask_mismatches;}
@@ -2718,7 +2725,7 @@ struct Renderer {uint32_t recipe_generation=1;
         if (recording) throw std::runtime_error("resource removal must precede begin_frame");
         if (!id || kind > 7) throw std::runtime_error("invalid resource kind/id");
         invalidate_world_recipes(kind,id,kind==3);
-        if (kind == 0) { {std::lock_guard s(stream_mutex);pending_streams.erase(id);} auto it = textures.find(id); if (it != textures.end()) { retired.push_back({ next_completion,it->second,{} }); textures.erase(it); recycle_cached_texture(id); } }
+        if (kind == 0) { {std::lock_guard s(stream_mutex);pending_streams.erase(id);} auto it = textures.find(id); if (it != textures.end()) { retired.push_back({ next_completion,it->second,{} }); textures.erase(it); ++texture_removals; recycle_cached_texture(id); } }
         else if(kind == 1) { auto it = meshes.find(id); if (it != meshes.end()) { retired.push_back({ next_completion,{},it->second }); meshes.erase(it); } }
         else if(kind==2) { auto it = stock.meshes.find(id); if (it != stock.meshes.end()) { retired.push_back({ next_completion,{},it->second }); stock.meshes.erase(it); } }
         else if(kind==3) { auto it=world.meshes.find(id);if(it!=world.meshes.end()){retired.push_back({next_completion,{},it->second});world.meshes.erase(it);++world_mesh_revision;} }
