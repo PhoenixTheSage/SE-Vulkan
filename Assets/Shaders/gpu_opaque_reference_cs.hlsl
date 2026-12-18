@@ -86,8 +86,10 @@ void main(uint3 id:SV_DispatchThreadID,uint3 block:SV_GroupID,uint lane:SV_Group
         Selector s=selectors[actor];if(selected_any)s=advance(a,f,s);selectors[actor]=s;
         // Internal part metadata marks stock distance-fade depth shaders.
         // OLD LOD selection is shared by all views; scan the selected family once.
-        bool fade_caster=false;
-        if(a.flags&2)for(uint p=f.first_part;p<f.first_part+f.part_count;p++){
+        // Only spot views (flag 128) read fade_caster, and the scan runs one thread over its family's every part, so
+        // frames without a spot view skip it (internal frame flag 64, SE_VULKAN_GPU_OPAQUE_FADE_SCAN=1, always scans).
+        bool fade_caster=false,spot_views=(control.frame.flags&64)!=0;for(uint sv=0;sv<control.view_count;sv++)spot_views=spot_views||(views[sv].flags&128)!=0;
+        if(spot_views&&(a.flags&2))for(uint p=f.first_part;p<f.first_part+f.part_count;p++){
             Part part=parts[p];if((part.flags&1)&&part.padding&&(part.lod==s.current||(s.transition>0&&part.lod==s.other))){fade_caster=true;break;}}
 
         for(uint v=0;v<control.view_count;v++){

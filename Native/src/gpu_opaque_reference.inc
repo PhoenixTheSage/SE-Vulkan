@@ -358,6 +358,7 @@ void prepare_opaque_reference(VkCommandBuffer cmd,uint32_t run_count=0){
     // superblock offsets themselves, so the full pass over every group that only added them is skipped.
     static const bool fold_offsets=env_flag("SE_VULKAN_GPU_OPAQUE_FOLD_OFFSETS",true);
     if(fold_offsets)control.frame.flags|=32;
+    static const bool fade_scan=env_flag("SE_VULKAN_GPU_OPAQUE_FADE_SCAN",false);if(fade_scan)control.frame.flags|=64;
     uint32_t groups=s.part_count*s.view_count*2,blocks=(groups+63)/64;opaque_compute_sizes={s.actors.size(),s.part_count,s.view_count};
     uint32_t timing_at=slot_index*11;if(s.compute_timing){vkCmdResetQueryPool(cmd,s.compute_timing,timing_at,11);vkCmdWriteTimestamp2(cmd,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,s.compute_timing,timing_at++);}
     uint32_t dispatches=0;
