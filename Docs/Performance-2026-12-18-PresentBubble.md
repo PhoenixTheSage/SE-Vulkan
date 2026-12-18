@@ -53,3 +53,35 @@ plumbing, resize/fullscreen/overlay paths and Reflex integration. Not started;
 it is the largest remaining planet-hold item after voxel G-buffer shading.
 
 DX11 note: nothing to do on the DX11 side; it is the reference.
+
+## Gap #2: planet-1500 against DX11 (same day, same pinned artifacts)
+
+Two interleaved pairs, `SE_VULKAN_FLIGHT_LEGS=planet-1500`:
+
+| | Vulkan | DX11 |
+|---|---|---|
+| p50 | 2.71 / 2.69 ms | 2.28 / 2.33 ms |
+| Mean fps | 285 / 286 | 238 / 234 |
+| Frames > 50 ms | 2 / 2 | 67 / 77 |
+| Frames > 100 ms | 1 / 1 | 21 / 21 |
+| p99 | 20.1 / 19.2 ms | 72.0 / 72.1 ms |
+
+Vulkan wins throughput and hitches by a wide margin; only the median trails, by ~0.4 ms,
+which is about the planet-hold steady-state gap. Unlike planet hold, the 1500 m/s median is
+recording-bound: with `SE_VULKAN_RECORD_TIMING` alone (GPU pass timing forces old-main
+voxel recording inline, so don't combine them) the recording laps total ~2.44 ms per frame
+against a ~1.45 ms GPU frame, and the present call grows to ~350 us.
+
+Largest laps (us per frame): cascades 323 (waiting on the cascade workers), foliage 283
+(410 draws: a descriptor set allocated, template-copied and written per draw, ~690 ns each),
+prepare sort 214 (keys change every frame, so sort reuse misses), prepare geometry 117,
+prepare materials 110, gbuffer counters 102, acquire 99, transparency 93.
+
+Next cuts, in order of expected value:
+
+1. Foliage: stop building a descriptor set per draw. Share one set per (kind, color, normal)
+   and move the per-draw object constants to a dynamic offset or push constant (needs the
+   reflected stock layout's binding 2 to become dynamic), or record foliage on a worker.
+2. Cascades: start the cascade workers earlier or give the recording thread other work
+   while it waits.
+3. Prepare sort: incremental reuse when only voxel cells change.
