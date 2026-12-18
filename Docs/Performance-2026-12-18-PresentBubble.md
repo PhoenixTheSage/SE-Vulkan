@@ -104,3 +104,11 @@ parallel. Join 92 us, slowest chunk 212 us, cascades lap 133 us (that timing run
 disturbed, so absolute laps are inflated). Four planet-1500 pairs, whole against split:
 p50 2.63/2.62/2.61/2.61 against 2.53/2.59/2.57/2.52 ms. Worker time summed rose 603 to
 857 us, so chunks contend with the old-main workers for cores.
+
+### Bucket draw sort (done)
+
+Sort lap split at 1500 m/s (4,150 draws): keys 78 us, reuse compare 11 us, sort 131 us,
+save 14 us. Voxel buckets need no sort, so only a few hundred draws are compared: sort 49 us.
+The paired runs ran on a busier machine (previous commit's DLL 3.17 ms in the same hour, against
+2.55 ms that morning); bucket won three of four clean pairs and tied one. Key building (78 us,
+parallel) is next on this lap.

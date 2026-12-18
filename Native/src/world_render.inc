@@ -888,7 +888,7 @@ void render_world(){
             for(auto& list:missing)for(uint32_t i:list){auto& draw=draws[i];draw.material=materials[i]=draw.recipe?world_recipe_material(slot,draw):world_material(slot,draw);}}
         else for(uint32_t i=0;i<n;++i){auto& draw=draws[i];draw.material=materials[i]=draw.recipe?world_recipe_material(slot,draw):world_material(slot,draw);}}
     cpu_lap("prepare pass gpu");prepare_pass_gpu(slot);
-    performance.descriptors_us=perf_prepare_take();cpu_lap("prepare sort");
+    performance.descriptors_us=perf_prepare_take();cpu_lap("prepare sort");auto sort_stamp=std::chrono::steady_clock::now();auto sort_take=[&sort_stamp]{auto now=std::chrono::steady_clock::now();double us=std::chrono::duration<double,std::micro>(now-sort_stamp).count();sort_stamp=now;return us;};
     auto& order=world.current().order;order.resize(world.current().draws.size());for(uint32_t n=0;n<order.size();++n)order[n]=n;
     // Compact per-draw copies of every comparator input. The comparator is the
     // same function of them, so std::sort yields the same order without
@@ -907,7 +907,7 @@ void render_world(){
     // key equals this slot's previous frame (materials are per slot), its order is reused.
     static thread_local std::array<std::vector<SortKey>,2> previous_keys;static thread_local std::array<std::vector<uint32_t>,2> previous_order;
     static const bool sort_reuse=env_flag("SE_VULKAN_SORT_REUSE",true);
-    bool reused=sort_reuse&&previous_keys[slot_index]==keys&&previous_order[slot_index].size()==order.size();
+    double keys_us=sort_take();bool reused=sort_reuse&&previous_keys[slot_index]==keys&&previous_order[slot_index].size()==order.size();double compare_us=sort_take();
     // Reads key_store, not the thread_local keys: the parallel sort runs it on workers.
     auto draw_less=[&key_store](uint32_t a,uint32_t b){
         const auto& A=key_store[a];const auto& B=key_store[b];
@@ -928,8 +928,41 @@ void render_world(){
     // Parallel sort (SE_VULKAN_PARALLEL_SORT=0 sorts on this thread): every branch of draw_less ends in the draw index,
     // so it is a strict total order and four sorted quarters merged give exactly std::sort's order. Flying fast the
     // keys change every frame (no reuse) and the full sort cost the recording thread about 0.2 ms.
+    // Bucket sort (SE_VULKAN_BUCKET_SORT=0 uses the comparison sort below): draws whose draw_less order is decided by
+    // (phase, old-key validity, pipeline) are scattered into those buckets in index order, which is already
+    // draw_less's order inside voxel pipeline buckets (pipeline, then index). Only the other buckets (stock keys, NEW
+    // groups, mesh decals, models by mesh and material) are sorted with draw_less itself. All mesh decals of a phase
+    // share one bucket, placed by their lowest pipeline; when a non-decal pipeline of that phase falls between its
+    // decal pipelines, draw_less is not bucketable and the comparison sort runs instead. At 1500 m/s about 4,150
+    // draws, mostly voxel cells, took about 0.13 ms to sort on four workers. SE_VULKAN_SORT_VERIFY=1 checks the
+    // result against std::sort and throws on a mismatch.
+    static const bool bucket_sort=env_flag("SE_VULKAN_BUCKET_SORT",true),sort_verify=env_flag("SE_VULKAN_SORT_VERIFY",false);
+    auto bucket_order=[&]()->bool{
+        const uint32_t n=uint32_t(order.size());constexpr uint32_t phases=64;
+        std::array<uint32_t,phases> decal_low,decal_high;decal_low.fill(UINT32_MAX);decal_high.fill(0);
+        auto generic=[&](const SortKey& k){return k.phase!=4&&!(k.phase<4&&k.old_valid);};
+        for(uint32_t i=0;i<n;++i){const auto& k=key_store[i];if(k.phase>=phases)return false;if(generic(k)&&k.mesh_decal){decal_low[k.phase]=std::min(decal_low[k.phase],k.pipeline);decal_high[k.phase]=std::max(decal_high[k.phase],k.pipeline);}}
+        for(uint32_t i=0;i<n;++i){const auto& k=key_store[i];if(generic(k)&&!k.mesh_decal&&k.pipeline>decal_low[k.phase]&&k.pipeline<decal_high[k.phase])return false;}
+        static thread_local std::vector<uint64_t> bucket_of,distinct;static thread_local std::vector<uint32_t> starts;bucket_of.resize(n);distinct.clear();
+        uint64_t last=UINT64_MAX;
+        for(uint32_t i=0;i<n;++i){const auto& k=key_store[i];uint64_t b;
+            if(!generic(k))b=(uint64_t(k.phase)<<34)|(uint64_t(k.phase<4?1u:0u)<<33);
+            else b=(uint64_t(k.phase)<<34)|(uint64_t(k.mesh_decal?decal_low[k.phase]:k.pipeline)<<1)|(k.mesh_decal||!k.voxel?1u:0u);
+            bucket_of[i]=b;if(b!=last){distinct.push_back(b);last=b;}}
+        std::sort(distinct.begin(),distinct.end());distinct.erase(std::unique(distinct.begin(),distinct.end()),distinct.end());
+        starts.assign(distinct.size()+1,0);
+        auto index_of=[&](uint64_t b){return uint32_t(std::lower_bound(distinct.begin(),distinct.end(),b)-distinct.begin());};
+        last=UINT64_MAX;uint32_t at=0;
+        for(uint32_t i=0;i<n;++i){if(bucket_of[i]!=last){last=bucket_of[i];at=index_of(last);}bucket_of[i]=(uint64_t(at)<<32)|i;++starts[at+1];}
+        for(size_t b=0;b<distinct.size();++b)starts[b+1]+=starts[b];
+        {static thread_local std::vector<uint32_t> cursor;cursor.assign(starts.begin(),starts.end()-1);for(uint32_t i=0;i<n;++i)order[cursor[uint32_t(bucket_of[i]>>32)]++]=i;}
+        for(size_t b=0;b<distinct.size();++b){if(starts[b+1]-starts[b]<2)continue;bool trivial=!(distinct[b]>>33&1)&&(distinct[b]>>34)!=4&&!(distinct[b]&1);if(!trivial)std::sort(order.begin()+starts[b],order.begin()+starts[b+1],draw_less);}
+        return true;
+    };
     static const bool parallel_sort=env_flag("SE_VULKAN_PARALLEL_SORT",true);
+    bool bucketed=false;
     if(reused){order=previous_order[slot_index];++world.sort_reuses;}
+    else if(bucket_sort&&(bucketed=bucket_order())){}
     else if(parallel_sort&&parallel_prepare&&order.size()>=2048){
         const uint32_t n=uint32_t(order.size());std::array<uint32_t,5> at{};for(uint32_t k=0;k<=4;++k)at[k]=uint32_t(uint64_t(n)*k/4);
         auto first=order.begin();
@@ -938,7 +971,9 @@ void render_world(){
         std::inplace_merge(first,first+at[2],first+n,draw_less);
     }
     else std::sort(order.begin(),order.end(),draw_less);
-    if(sort_reuse&&!reused){previous_keys[slot_index]=keys;previous_order[slot_index]=order;}
+    if(sort_verify&&bucketed){std::vector<uint32_t> check(order.size());for(uint32_t i=0;i<check.size();++i)check[i]=i;std::sort(check.begin(),check.end(),draw_less);if(check!=order){++world.sort_verify_mismatches;throw std::runtime_error("bucket sort order differs from std::sort");}}
+    double sorted_us=sort_take();if(sort_reuse&&!reused){previous_keys[slot_index]=keys;previous_order[slot_index]=order;}
+    record_count("sort draws",double(order.size()));record_count("sort keys us",keys_us);record_count("sort compare us",compare_us);record_count("sort sort us",sorted_us);record_count("sort save us",sort_take());record_count("sort reused",reused?1.0:0.0);record_count("sort bucketed",bucketed?1.0:0.0);
     cpu_lap("prepare upload join");upload_job.wait();
     check(vmaFlushAllocation(allocator,slot.instances.memory,0,VK_WHOLE_SIZE),"flush batched world uniforms/instances");if(!world.retained_objects)check(vmaFlushAllocation(allocator,slot.objects.memory,0,VK_WHOLE_SIZE),"flush legacy world objects");
     cpu_lap("prepare cascade casters");for(auto& casters:world.current().cascade_casters)casters.clear();

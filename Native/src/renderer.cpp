@@ -405,7 +405,7 @@ struct WorldState {ModelState models;
     std::deque<WorldRecipe> recipes;std::vector<uint32_t> free_recipes;std::unordered_map<RecipeDependency,RecipeBucket,RecipeDependencyHash> recipe_dependencies;uint32_t recipe_live{},recipe_registered{},recipe_retired{};
     bool parallel_cascades{};
     bool parallel_queue{};
-    VkCommandPool cascade_pools[2][8]{};VkCommandBuffer cascade_commands[2][8]{};VkCommandPool cascade_chunk_pools[2][8][3]{};VkCommandBuffer cascade_chunk_commands[2][8][3]{};uint32_t cascade_chunks[8]{};
+    uint64_t sort_verify_mismatches{};VkCommandPool cascade_pools[2][8]{};VkCommandBuffer cascade_commands[2][8]{};VkCommandPool cascade_chunk_pools[2][8][3]{};VkCommandBuffer cascade_chunk_commands[2][8][3]{};uint32_t cascade_chunks[8]{};
     VkDescriptorPool cascade_descriptor_pools[2][8]{};
     // Spot-shadow scope contents recorded by worker k into its own pool.
     // Stable main order: pass-owned actors' group orders, kept across frames and updated only when an
