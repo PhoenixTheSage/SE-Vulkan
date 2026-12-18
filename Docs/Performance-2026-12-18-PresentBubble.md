@@ -85,3 +85,13 @@ Next cuts, in order of expected value:
 2. Cascades: start the cascade workers earlier or give the recording thread other work
    while it waits.
 3. Prepare sort: incremental reuse when only voxel cells change.
+
+### Foliage shared sets (done)
+
+Binding 2 of the stock and generation foliage layouts is now a dynamic uniform buffer, and
+draws sharing (kind, color, normal) bind one set at their own object offset. About 400 draws
+now build about 4 sets a frame. The foliage recording lap fell from 287 to 144 µs a frame.
+Four planet-1500 pairs on one DLL, template against shared: p50 2.71/2.74/2.75/2.85 against
+2.59/2.56/2.62/2.69 ms; fps 284/280/280/268 against 299/296/290/286. Pair 4 ran with
+record laps on, which slows both arms. Hitch counts are unchanged. The remaining
+144 µs is the per-draw bind, vertex-buffer bind, draw and three execution notes.

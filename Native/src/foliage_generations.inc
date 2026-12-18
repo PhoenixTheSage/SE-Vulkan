@@ -30,6 +30,7 @@ PostStage build_foliage_generation(uint32_t pixel_id,const SevkPostprocessModule
                 }else{
                     signatures.emplace(b.binding,signature);
                     if(reserved&&!reflect_catalog_resource(result,b))throw std::runtime_error("foliage catalog resource unsupported");
+                    if(b.binding==2&&type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)type=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; // per-draw object constants
                     result.bindings.push_back({b.binding,type});bindings.push_back({b.binding,type,1,VkShaderStageFlags(stages[k]),nullptr});
                 }
             }
