@@ -225,11 +225,27 @@ VkDescriptorSet post_set(WorldSlot& slot,uint32_t id,PostImage& dst,const std::a
         else if(type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE){VkDescriptorImageInfo image{{},dst.image.view,VK_IMAGE_LAYOUT_GENERAL};VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};w.dstSet=set;w.dstBinding=binding;w.descriptorCount=1;w.descriptorType=type;w.pImageInfo=&image;vkUpdateDescriptorSets(device,1,&w,0,nullptr);}}
     return set;
 }
-void post_pass(VkCommandBuffer cmd,WorldSlot& slot,uint32_t id,PostImage& dst,std::array<VkImageView,6> images={}){
-    post_note_execution(id);auto& stage=post.stages[id];post_transition(cmd,dst,stage.compute?VK_IMAGE_LAYOUT_GENERAL:VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);auto set=post_set(slot,id,dst,images);
+// lean (the bloom chain, SE_VULKAN_POST_LEAN_BLOOM): a fragment pass whose target post_arm_targets already moved to
+// the attachment layout skips its leading barrier, and its result reaches only the fragment and compute shaders that
+// sample it (the next bloom pass, tonemap, a display program), instead of two full ALL_COMMANDS memory barriers.
+void post_pass(VkCommandBuffer cmd,WorldSlot& slot,uint32_t id,PostImage& dst,std::array<VkImageView,6> images={},bool lean=false){
+    post_note_execution(id);auto& stage=post.stages[id];lean=lean&&!stage.compute;
+    if(!(lean&&dst.armed&&dst.layout==VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL))post_transition(cmd,dst,stage.compute?VK_IMAGE_LAYOUT_GENERAL:VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);dst.armed=false;auto set=post_set(slot,id,dst,images);
     if(stage.compute){vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,id>=15&&id<=30&&dst.format==VK_FORMAT_R16G16B16A16_SFLOAT&&stage.other_hdr?stage.other_hdr:stage.pipeline);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,stage.pipeline_layout,0,1,&set,0,nullptr);vkCmdDispatch(cmd,(dst.width+7)/8,(dst.height+7)/8,1);}
     else{VkRenderingAttachmentInfo a{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};a.imageView=dst.image.view;a.imageLayout=dst.layout;a.loadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE;a.storeOp=VK_ATTACHMENT_STORE_OP_STORE;VkRenderingInfo r{VK_STRUCTURE_TYPE_RENDERING_INFO};r.renderArea={{0,0},{dst.width,dst.height}};r.layerCount=1;r.colorAttachmentCount=1;r.pColorAttachments=&a;vkCmdBeginRendering(cmd,&r);vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,id==13&&dst.format==VK_FORMAT_R16G16B16A16_SFLOAT&&stage.other_hdr?stage.other_hdr:stage.pipeline);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,stage.pipeline_layout,0,1,&set,0,nullptr);VkDeviceSize zero=0;vkCmdBindVertexBuffers(cmd,0,1,&world.quad.handle,&zero);world_viewport(cmd,dst.width,dst.height);vkCmdDraw(cmd,3,1,0,0);vkCmdEndRendering(cmd);}
-    post_transition(cmd,dst,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if(lean){barrier(cmd,dst.image.handle,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_ASPECT_COLOR_BIT,VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);dst.layout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;}
+    else post_transition(cmd,dst,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+}
+// One barrier moves every target of a pass chain to the attachment layout. Each pass overwrites its whole target
+// (DONT_CARE load), so the old contents are discarded; the barrier only waits for earlier readers.
+void post_arm_targets(VkCommandBuffer cmd,std::initializer_list<PostImage*> images,const std::vector<PostImage*>& more={}){
+    std::vector<VkImageMemoryBarrier2> barriers;barriers.reserve(images.size()+more.size());
+    auto add=[&](PostImage* image){VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};b.srcStageMask=VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;b.dstStageMask=VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        b.dstAccessMask=VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;b.oldLayout=VK_IMAGE_LAYOUT_UNDEFINED;b.newLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;b.image=image->image.handle;b.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};barriers.push_back(b);image->layout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;image->armed=true;};
+    for(auto* image:images)add(image);for(auto* image:more)add(image);
+    VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};dependency.imageMemoryBarrierCount=uint32_t(barriers.size());dependency.pImageMemoryBarriers=barriers.data();vkCmdPipelineBarrier2(cmd,&dependency);
 }
 void post_buffer_barrier(VkCommandBuffer cmd,VkPipelineStageFlags2 src,VkAccessFlags2 access,VkPipelineStageFlags2 dst,VkAccessFlags2 target){VkBufferMemoryBarrier2 b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};b.srcStageMask=src;b.srcAccessMask=access;b.dstStageMask=dst;b.dstAccessMask=target;b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;b.buffer=post.histogram.handle;b.size=VK_WHOLE_SIZE;VkDependencyInfo info{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};info.bufferMemoryBarrierCount=1;info.pBufferMemoryBarriers=&b;vkCmdPipelineBarrier2(cmd,&info);}
 void prepare_postprocess(VkCommandBuffer cmd,WorldSlot& slot){
@@ -281,11 +297,18 @@ void render_postprocess(VkCommandBuffer cmd,WorldSlot& slot){
         uint32_t id=flags&1024?4:3;post_note_execution(id);auto& s=post.stages[id];auto set=post_set(slot,id,post.half,{post.half.image.view,world.gbuffer[3].view});vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,s.pipeline);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,s.pipeline_layout,0,1,&set,0,nullptr);vkCmdDispatch(cmd,(post.half.width+15)/16,(post.half.height+15)/16,1);++post.stats.histogram_dispatches;post_buffer_barrier(cmd,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
         auto& next=post.exposure[post.exposure_index^1];post_pass(cmd,slot,2,next,{VK_NULL_HANDLE,exposure.image.view});post.exposure_index^=1;
     }else post_pass(cmd,slot,0,exposure);++post.stats.exposure_passes;exposure_record(cmd,post.exposure[post.exposure_index]);
-    VkImageView bloom{};
+    VkImageView bloom{};frame_mark("bloom");
     if(flags&4){uint32_t width=(flags&8)?extent.width:std::max(1u,extent.width/2),height=(flags&8)?extent.height:std::max(1u,extent.height/2);uint32_t levels=uint32_t(std::clamp(int(std::log2(height))-8+int(post.config.bloom_size),1,10));
-        post_image(post.bloom_down[0],width,height,world.hdr_format);post_pass(cmd,slot,flags&16?6:5,post.bloom_down[0],{world.hdr.view,{},{},post.exposure[post.exposure_index].image.view});++post.stats.bloom_passes;
-        for(uint32_t i=1;i<=levels;++i){width=std::max(1u,width/2);height=std::max(1u,height/2);post_image(post.bloom_down[i],width,height,world.hdr_format);post_pass(cmd,slot,7,post.bloom_down[i],{post.bloom_down[i-1].image.view});++post.stats.bloom_passes;}
-        auto* low=&post.bloom_down[levels];for(int i=int(levels)-1;i>=1;--i){post_image(post.bloom_up[i],post.bloom_down[i].width,post.bloom_down[i].height,world.hdr_format);post_pass(cmd,slot,8,post.bloom_up[i],{low->image.view,post.bloom_down[i].image.view});low=&post.bloom_up[i];++post.stats.bloom_passes;}bloom=low->image.view;
+        // Lean bloom (SE_VULKAN_POST_LEAN_BLOOM=0 keeps two full barriers per pass): every target is sized first and
+        // armed with one barrier; each pass then publishes only to the shaders that sample it.
+        static const bool lean=env_flag("SE_VULKAN_POST_LEAN_BLOOM",true);
+        post_image(post.bloom_down[0],width,height,world.hdr_format);
+        for(uint32_t i=1;i<=levels;++i){width=std::max(1u,width/2);height=std::max(1u,height/2);post_image(post.bloom_down[i],width,height,world.hdr_format);}
+        for(int i=int(levels)-1;i>=1;--i)post_image(post.bloom_up[i],post.bloom_down[i].width,post.bloom_down[i].height,world.hdr_format);
+        if(lean){std::vector<PostImage*> targets;for(uint32_t i=0;i<=levels;++i)targets.push_back(&post.bloom_down[i]);for(uint32_t i=1;i<levels;++i)targets.push_back(&post.bloom_up[i]);post_arm_targets(cmd,{},targets);}
+        post_pass(cmd,slot,flags&16?6:5,post.bloom_down[0],{world.hdr.view,{},{},post.exposure[post.exposure_index].image.view},lean);++post.stats.bloom_passes;
+        for(uint32_t i=1;i<=levels;++i){post_pass(cmd,slot,7,post.bloom_down[i],{post.bloom_down[i-1].image.view},lean);++post.stats.bloom_passes;}
+        auto* low=&post.bloom_down[levels];for(int i=int(levels)-1;i>=1;--i){post_pass(cmd,slot,8,post.bloom_up[i],{low->image.view,post.bloom_down[i].image.view},lean);low=&post.bloom_up[i];++post.stats.bloom_passes;}bloom=low->image.view;
     }else{post_image(post.bloom_down[0],1,1,world.hdr_format);post_clear(cmd,post.bloom_down[0],0);bloom=post.bloom_down[0].image.view;}
     post.tone_bloom=bloom;
     if(display_tenant()){
@@ -295,12 +318,12 @@ void render_postprocess(VkCommandBuffer cmd,WorldSlot& slot){
         post.output=&post.tone_hdr;post.after_tonemap=post.output;post.display_graded=true;post.grading=true;
         try{guest_replay(cmd,8);}catch(...){post.grading=false;throw;}post.grading=false;++post.stats.tone_dispatches;
     }else{
-        uint32_t tone=9+((flags&32)?1:0)+((flags&2048)?2:0);
+        uint32_t tone=9+((flags&32)?1:0)+((flags&2048)?2:0);frame_mark("tonemap");
         post_pass(cmd,slot,tone,post.tone,{world.hdr.view,post.exposure[post.exposure_index].image.view,bloom,textures.at(post.config.dirt).image.view});++post.stats.tone_dispatches;post.output=&post.tone;post.after_tonemap=post.output;
     }
     guest_replay(cmd,5);ngx_from_tonemap(cmd);fsr_from_tonemap(cmd);
-    render_billboards(cmd,slot,3);
-    bool graded=post.output->format==VK_FORMAT_R16G16B16A16_SFLOAT;
+    frame_mark("post billboards");render_billboards(cmd,slot,3);
+    frame_mark("fxaa");bool graded=post.output->format==VK_FORMAT_R16G16B16A16_SFLOAT;
     if((flags&32) && (!graded||post.stages[13].other_hdr)){auto& target=graded?post.fxaa_hdr:post.fxaa;if(graded)post_image(post.fxaa_hdr,extent.width,extent.height,VK_FORMAT_R16G16B16A16_SFLOAT);
         post_pass(cmd,slot,13,target,{post.output->image.view});post.output=&target;++post.stats.fxaa_passes;}
     frame_mark("highlights");render_highlights(cmd,slot);frame_mark("postprocess tail");

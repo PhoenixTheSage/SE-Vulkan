@@ -450,7 +450,7 @@ struct ParticleState {ParticleStage stages[10]{};Buffer particle{},dead{},alive[
 struct FlareState {VkDescriptorSetLayout layout{};VkPipelineLayout pipeline_layout{};VkPipeline pipeline{};Buffer queries[2]{},results[2]{},constants[2]{},readback[2]{};std::vector<SevkFlareQuery> packet;std::vector<SevkFlareRasterQuery> raster_packet;std::vector<SevkFlareResult> completed;float projection[16]{};uint32_t counts[2]{};bool valid[2]{};} ;
 struct DecalBatch {uint32_t role{};uint64_t textures[4]{};std::vector<uint32_t> draws;};
 struct DecalState {VkPipeline pipelines[9]{};VkDescriptorSetLayout layout{};VkPipelineLayout pipeline_layout{};Buffer constants[2]{},indices{};Image normals{};uint32_t width{},height{};bool initialized{};std::vector<SevkDecalDraw> draws;std::vector<DecalBatch> batches;};
-struct PostImage {Image image;uint32_t width{},height{};VkImageLayout layout{};VkFormat format{};};
+struct PostImage {Image image;uint32_t width{},height{};VkImageLayout layout{};VkFormat format{};bool armed{};};
 struct NativeCatalogResource {uint32_t binding{},dim{},arrayed{},depth{},number{};VkDescriptorType type{};bool owner_input{};};
 struct PostStage {uint64_t generation{},executions{},last_completion{};uint32_t last_frame{};VkDescriptorSetLayout layout{};VkPipelineLayout pipeline_layout{};VkPipeline pipeline{},other_hdr{};std::vector<std::pair<uint32_t,VkDescriptorType>> bindings;std::vector<NativeCatalogResource> catalog;uint32_t storage_format{};bool compute{},probe_full_view{},track_geometry{true};WorldPipeline geometry{};std::vector<VkPipeline> pipelines;std::vector<VkShaderModule> modules;std::vector<VkVertexInputAttributeDescription> attributes;};
 struct ShadowUsageView {Buffer gpu,readback,screen;bool pending{};};
@@ -534,7 +534,7 @@ struct Renderer {uint32_t recipe_generation=1;
     bool hdr_display_forced{}; // diagnostics: display tenancy without an HDR swapchain
     bool tearing_denied{},tearing_armed{};
     uint32_t display_flags{};bool hdr_active{},hdr_denied{},fg_denied{},swap_transfer{},null_descriptors{};uint32_t hdr_probe_frames{};
-    std::array<uint64_t,11> opaque_compute_times{};
+    std::array<uint64_t,11> opaque_compute_times{};std::array<uint64_t,3> opaque_compute_sizes{};
     SevkResolutionStats resolution_stats{sizeof(SevkResolutionStats),SEVK_ABI_VERSION};
     std::vector<std::pair<uint64_t,VkImageView>> retired_views;
     void retire_image(Image& image){if(image.handle){Texture t{};t.image=image;retired.push_back({next_completion,t,{}});image={};}}
@@ -3221,6 +3221,9 @@ void SEVK_CALL sevk_destroy(void* context) { if (active_context == context) acti
     // plus native pass packing joins that blocked, split into render thread and recording worker.
     if(!r->gpu_pass.path.empty())if(FILE* f=std::fopen(r->gpu_pass.path.c_str(),"w")){const auto& g=r->gpu_pass;double frames=double(std::max<uint64_t>(1,g.frames));
         {double sf=double(std::max<uint64_t>(1,g.stat_frames));std::fprintf(f,"{\"MainGeometryStats\":{\"Frames\":%llu,\"VertexInvocations\":%.0f,\"ClippingPrimitives\":%.0f,\"FragmentInvocations\":%.0f},",(unsigned long long)g.stat_frames,g.stat_sums[0]/sf,g.stat_sums[1]/sf,g.stat_sums[2]/sf);}
+        // SE_VULKAN_GPU_OPAQUE_TIMING=1: the resident compute's stages in dispatch order (stage id, mean us per sampled frame).
+        if(const auto& t=r->opaque_compute_times;t[0]){static constexpr uint32_t order[10]{0,9,8,7,1,4,5,6,2,3};const auto& z=r->opaque_compute_sizes;std::fprintf(f,"\"OpaqueCompute\":{\"Frames\":%llu,\"Actors\":%llu,\"Parts\":%llu,\"Views\":%llu,\"StageUs\":{",(unsigned long long)t[0],(unsigned long long)z[0],(unsigned long long)z[1],(unsigned long long)z[2]);
+            for(uint32_t i=0;i<10;++i)std::fprintf(f,"%s\"%u\":%.2f",i?",":"",order[i],double(t[i+1])/1000.0/double(t[0]));std::fprintf(f,"}},");}
         std::fprintf(f,"\"Frames\":%llu,\"FrameMs\":%.4f,\"Scope\":\"Primary command buffer; interval from each frame mark to the next, per sampled frame. Overlapping work is attributed to the earlier mark.\",\"Passes\":[",(unsigned long long)g.frames,g.frame_ms/frames);
         for(size_t i=0;i<g.passes.size();++i)std::fprintf(f,"%s{\"Name\":\"%s\",\"Ms\":%.4f,\"Frames\":%llu}",i?",":"",g.passes[i].first.c_str(),g.passes[i].second.first/frames,(unsigned long long)g.passes[i].second.second);
         std::fprintf(f,"]}\n");std::fclose(f);}

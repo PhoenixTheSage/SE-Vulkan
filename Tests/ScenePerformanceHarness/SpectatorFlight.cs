@@ -219,14 +219,86 @@ public sealed partial class Plugin
         if(!dx11GpuHooked){dx11GpuHooked=true;
             try{var type=AppDomain.CurrentDomain.GetAssemblies().Select(a=>a.GetType("VRage.Render11.Profiler.MyGpuProfiler",false)).FirstOrDefault(x=>x!=null);
                 var ev=type?.GetEvent("OnBlockEnd",BindingFlags.Public|BindingFlags.NonPublic|BindingFlags.Static);
-                ev?.GetAddMethod(true)?.Invoke(null,new object[]{new Action<VRage.Library.Utils.MyTimeSpan,float,string,string>(Dx11GpuBlock)});}
+                ev?.GetAddMethod(true)?.Invoke(null,new object[]{new Action<VRage.Library.Utils.MyTimeSpan,float,string,string>(Dx11GpuBlock)});
+                if(Dx11PassTiming)PatchDx11Passes();}
             catch(Exception error){File.WriteAllText(Path.Combine(reports,"dx11-gpu-error.txt"),error.ToString());}}
-        if(dx11GpuLeg!=leg.Name||++dx11GpuTicks%500==0){dx11GpuLeg=leg.Name;lock(dx11Gpu)File.WriteAllText(Path.Combine(reports,"dx11-gpu.json"),JsonSerializer.Serialize(dx11Gpu.ToDictionary(e=>e.Key,e=>new{Frames=e.Value[0],MeanMs=Math.Round(e.Value[1]/Math.Max(1,e.Value[0]),4)}),sweepJson));}
+        if(dx11GpuLeg!=leg.Name||++dx11GpuTicks%500==0){dx11GpuLeg=leg.Name;lock(dx11Gpu)File.WriteAllText(Path.Combine(reports,"dx11-gpu.json"),JsonSerializer.Serialize(dx11Gpu.ToDictionary(e=>e.Key,e=>new{Frames=e.Value[0],MeanMs=Math.Round(e.Value[1]/Math.Max(1,e.Value[0]),4),
+            Passes=dx11Passes.TryGetValue(e.Key,out var passes)?passes.OrderByDescending(p=>p.Value[1]).ToDictionary(p=>p.Key,p=>new{Calls=Math.Round(p.Value[0]/Math.Max(1,e.Value[0]),2),Ms=Math.Round(p.Value[1]/Math.Max(1,e.Value[0]),4)}):null}),sweepJson));}
     }
     static void Dx11GpuBlock(VRage.Library.Utils.MyTimeSpan time,float value,string member,string file)
     {
+        if(member.StartsWith("SEVK|",StringComparison.Ordinal)){string pass=member.Substring(5),at=flightPhase;
+            lock(dx11Gpu){if(!dx11Passes.TryGetValue(at,out var passes))dx11Passes[at]=passes=new();if(!passes.TryGetValue(pass,out var p))passes[pass]=p=new double[2];p[0]++;p[1]+=time.Milliseconds;}return;}
         if(member!="FullDraw")return;string leg=flightPhase;
         lock(dx11Gpu){if(!dx11Gpu.TryGetValue(leg,out var c))dx11Gpu[leg]=c=new double[2];c[0]++;c[1]+=time.Milliseconds;}
+    }
+    // SE_VULKAN_FLIGHT_DX11_PASSES=1 (DX11 runs, diagnostic): SE's own per-pass GPU blocks are compiled out of release
+    // builds (IC_BeginBlock is empty); only the "Always" blocks report. This wraps DX11's main passes in Always blocks
+    // on the context that records them (the immediate context, or the deferred context passed as the first argument),
+    // so dx11-gpu.json reports each pass's GPU time per frame beside Vulkan's frame marks. Deferred contexts' blocks
+    // join the frame where the immediate context executes them, inside the consuming pass's own block. Adds a few dozen
+    // timestamp queries a frame, so plain DX11 baselines leave it off.
+    static readonly bool Dx11PassTiming=Environment.GetEnvironmentVariable("SE_VULKAN_FLIGHT_DX11_PASSES")=="1";
+    static readonly Dictionary<string,Dictionary<string,double[]>> dx11Passes=new();
+    static Action<object,string,string,string> dx11BeginBlock;static Action<object,float,string,string> dx11EndBlock;static Func<object> dx11Immediate;
+    interface IDx11Pass{int Id{get;}}
+    static readonly string[] dx11PassNames={"DrawGameScene","GeometryOld","GeometryNew","ScreenDecals","Foliage","Occlusion","GBufferResolve","EnvProbes","ShadowResolve","HBAO","Lights","Transparent",
+        "EyeAdaptation","Bloom","ToneMapping","Highlight","BillboardsLDR","FXAA","BillboardsPostPP","Sprites","Present"};
+    struct D0:IDx11Pass{public int Id=>0;} struct D1:IDx11Pass{public int Id=>1;} struct D2:IDx11Pass{public int Id=>2;} struct D3:IDx11Pass{public int Id=>3;} struct D4:IDx11Pass{public int Id=>4;}
+    struct D5:IDx11Pass{public int Id=>5;} struct D6:IDx11Pass{public int Id=>6;} struct D7:IDx11Pass{public int Id=>7;} struct D8:IDx11Pass{public int Id=>8;} struct D9:IDx11Pass{public int Id=>9;}
+    struct D10:IDx11Pass{public int Id=>10;} struct D11:IDx11Pass{public int Id=>11;} struct D12:IDx11Pass{public int Id=>12;} struct D13:IDx11Pass{public int Id=>13;} struct D14:IDx11Pass{public int Id=>14;}
+    struct D15:IDx11Pass{public int Id=>15;} struct D16:IDx11Pass{public int Id=>16;} struct D17:IDx11Pass{public int Id=>17;} struct D18:IDx11Pass{public int Id=>18;} struct D19:IDx11Pass{public int Id=>19;}
+    struct D20:IDx11Pass{public int Id=>20;}
+    static readonly Type[] dx11PassTags={typeof(D0),typeof(D1),typeof(D2),typeof(D3),typeof(D4),typeof(D5),typeof(D6),typeof(D7),typeof(D8),typeof(D9),typeof(D10),typeof(D11),typeof(D12),typeof(D13),typeof(D14),
+        typeof(D15),typeof(D16),typeof(D17),typeof(D18),typeof(D19),typeof(D20)};
+    static class Dx11Immediate<T> where T:struct,IDx11Pass
+    {
+        static readonly string Member="SEVK|"+dx11PassNames[default(T).Id];
+        public static void Begin()=>dx11BeginBlock(dx11Immediate(),"SEVK",Member,"");
+        public static void End()=>dx11EndBlock(dx11Immediate(),0f,Member,"");
+    }
+    static class Dx11OnContext<T> where T:struct,IDx11Pass
+    {
+        static readonly string Member="SEVK|"+dx11PassNames[default(T).Id];
+        public static void Begin(object __0)=>dx11BeginBlock(__0??dx11Immediate(),"SEVK",Member,"");
+        public static void End(object __0)=>dx11EndBlock(__0??dx11Immediate(),0f,Member,"");
+    }
+    void PatchDx11Passes()
+    {
+        try{
+            var context=AccessTools.TypeByName("VRage.Render11.RenderContext.MyRenderContext");var render=AccessTools.TypeByName("VRageRender.MyRender11");
+            var rc=System.Linq.Expressions.Expression.Parameter(typeof(object));var tag=System.Linq.Expressions.Expression.Parameter(typeof(string));var member=System.Linq.Expressions.Expression.Parameter(typeof(string));
+            var file=System.Linq.Expressions.Expression.Parameter(typeof(string));var value=System.Linq.Expressions.Expression.Parameter(typeof(float));var typed=System.Linq.Expressions.Expression.Convert(rc,context);
+            dx11BeginBlock=System.Linq.Expressions.Expression.Lambda<Action<object,string,string,string>>(System.Linq.Expressions.Expression.Call(typed,AccessTools.Method(context,"BeginProfilingBlockAlways"),tag,member,file),rc,tag,member,file).Compile();
+            dx11EndBlock=System.Linq.Expressions.Expression.Lambda<Action<object,float,string,string>>(System.Linq.Expressions.Expression.Call(typed,AccessTools.Method(context,"EndProfilingBlockAlways"),value,member,file),rc,value,member,file).Compile();
+            dx11Immediate=System.Linq.Expressions.Expression.Lambda<Func<object>>(System.Linq.Expressions.Expression.Convert(System.Linq.Expressions.Expression.Property(null,AccessTools.Property(render,"RC")),typeof(object))).Compile();
+            var missing=new List<string>();
+            void Patch(int id,string type,string method,bool onContext){MethodInfo target;try{target=AccessTools.Method(AccessTools.TypeByName(type),method);}catch(AmbiguousMatchException){missing.Add(type+"."+method+" (overloaded)");return;}if(target==null){missing.Add(type+"."+method);return;}
+                if(onContext&&(target.GetParameters().Length==0||target.GetParameters()[0].ParameterType!=context)){missing.Add(type+"."+method+" (no context argument)");return;}
+                var hook=(onContext?typeof(Dx11OnContext<>):typeof(Dx11Immediate<>)).MakeGenericType(dx11PassTags[id]);
+                harmony.Patch(target,prefix:new HarmonyMethod(hook.GetMethod("Begin")),postfix:new HarmonyMethod(hook.GetMethod("End")));}
+            Patch(0,"VRageRender.MyRender11","DrawGameScene",false);
+            Patch(1,"VRageRender.MyGeometryRendererOld","DoneFrame",false);
+            Patch(2,"VRage.Render11.GeometryStage2.Rendering.MyGeometryRenderer","DoneFrame",false);
+            Patch(3,"VRageRender.MyScreenDecals","ConsumeDrawDeferred",false);
+            Patch(4,"VRageRender.MyFoliageRenderingPass","Consume",false);
+            Patch(5,"VRage.Render11.Culling.Occlusion.MyOcclusionTask","Consume",false);
+            Patch(6,"VRage.Render11.GBufferResolve.MyGBufferResolver","ConsumeWork",false);
+            Patch(7,"VRage.Render11.LightingStage.EnvironmentProbe.MyEnvironmentProbe","FinalizeEnvProbes",true);
+            Patch(8,"VRageRender.MyShadowCascades","PostProcess",true);
+            Patch(9,"VRageRender.MyHBAO","Run",true);
+            Patch(10,"VRage.Render11.LightingStage.MyLightsRendering","Render",true);
+            Patch(11,"VRageRender.MyTransparentRendering","ConsumeWork",false);
+            Patch(12,"VRageRender.MyEyeAdaptation","Run",true);
+            Patch(13,"VRageRender.MyModernBloom","Run",true);
+            Patch(14,"VRageRender.MyToneMapping","Run",false);
+            Patch(15,"VRageRender.MyHighlight","Run",true);
+            Patch(16,"VRageRender.MyBillboardRenderer","RenderLDR",true);
+            Patch(17,"VRageRender.MyFXAA","Run",true);
+            Patch(18,"VRageRender.MyBillboardRenderer","RenderPostPP",true);
+            Patch(19,"VRageRender.MyRender11","ConsumeMainSprites",false);
+            if(missing.Count!=0)File.WriteAllText(Path.Combine(reports,"dx11-passes-missing.txt"),string.Join(Environment.NewLine,missing));
+        }catch(Exception error){File.WriteAllText(Path.Combine(reports,"dx11-passes-error.txt"),error.ToString());}
     }
     // SE_VULKAN_FLIGHT_SHOTS=1: one full-frame screenshot 2 s into every hold leg, on either backend, so the two
     // backends' views of a leg can be compared (Reports/LegShots/<leg>.png).

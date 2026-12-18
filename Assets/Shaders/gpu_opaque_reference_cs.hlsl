@@ -45,8 +45,16 @@ uint2 selected_parts(Actor a,Family f,View v,int lod){
     return uint2(role_parts[at],role_parts[at+1]);
 }
 uint selected_part(uint2 range,uint index){return (control.frame.flags&4)?role_parts[range.x+index]:range.x+index;}
+// A group's first reference. Stage 1 writes block-local offsets; with internal frame flag 32
+// (SE_VULKAN_GPU_OPAQUE_FOLD_OFFSETS, default on) the readers add the block and superblock offsets that stage 6 used
+// to fold into every group in its own pass. scan_scratch is final after stage 5.
+uint group_first(uint g){
+    if(!(control.frame.flags&32))return groups[g*3+1];
+    uint blocks=(control.part_count*control.view_count*2+63)/64,b=g/64;
+    return groups[g*3+1]+scan_scratch[b]+scan_scratch[blocks+b/64];
+}
 void scatter_reference(uint actor,Actor a,View view,uint v,Part part,uint p,uint slice,float alpha){
-uint g=group_index(p,v,slice),at;InterlockedAdd(groups[g*3+2],1,at);at+=groups[g*3+1];
+uint g=group_index(p,v,slice),at;InterlockedAdd(groups[g*3+2],1,at);at+=group_first(g);
 Reference r=(Reference)0;r.actor=actor;r.view=v;r.material=part.material;r.alpha=alpha;
 float3 relative=(float3)(a.translation-control.frame.camera);
 for(uint row=0;row<3;row++){for(uint col=0;col<3;col++)r.rows[row*4+col]=a.basis[row*3+col];r.rows[row*4+3]=relative[row];}
@@ -127,10 +135,11 @@ void main(uint3 id:SV_DispatchThreadID,uint3 block:SV_GroupID,uint lane:SV_Group
             if(control.frame.flags&16){uint view=(actor/2)%control.view_count;
                 // Filter before allocating prefix spans. Every lane still
                 // participates in the shared scan, including the partial tail.
-                if((views[view].flags&128)&&!effective_spot_predicate(view,false))count=0;
-                groups[actor*3]=count;}}
+                // Most groups are empty: only a filtered group is written back.
+                if(count&&(views[view].flags&128)&&!effective_spot_predicate(view,false)){count=0;groups[actor*3]=0;}}}
         uint inclusive=scan_inclusive(count,lane);
-        if(actor<total_groups)groups[actor*3+1]=inclusive-count;
+        // Only a group with references has readers for its offset (scatter and emission); the buffer starts zeroed.
+        if(actor<total_groups&&count)groups[actor*3+1]=inclusive-count;
         if(lane==63&&block_index<blocks)scan_scratch[block_index]=inclusive;
         return;
     }
@@ -189,7 +198,7 @@ void main(uint3 id:SV_DispatchThreadID,uint3 block:SV_GroupID,uint lane:SV_Group
         if((control.frame.flags&16)&&actor<control.view_count*2&&!(actor&1)){
             uint view=actor/2;if(views[view].flags&128){uint value=effective_spot_predicate(view,true),unused;InterlockedOr(counts[control.view_count*control.batch+1+view],value,unused);}}
         if(counts[control.view_count*control.batch])return;
-        uint count=groups[actor*3],first=groups[actor*3+1];if(!count)return;
+        uint count=groups[actor*3];if(!count)return;uint first=group_first(actor);
         uint p=actor/(control.view_count*2),v=(actor/2)%control.view_count;Part part=parts[p];
         bool old=(actors[references[first].actor].flags&2)!=0;uint n=old?count:1,at;
         uint batch_view=part.reserved*control.view_count+v;

@@ -351,11 +351,15 @@ void prepare_opaque_reference(VkCommandBuffer cmd,uint32_t run_count=0){
     if(fused_retained)control.frame.flags|=16; // Internal filtering/materialization; caller flags remain limited to 0..3.
     bool view_masks=std::getenv("SE_VULKAN_GPU_OPAQUE_VIEW_MASKS")&&std::strcmp(std::getenv("SE_VULKAN_GPU_OPAQUE_VIEW_MASKS"),"1")==0;
     if(view_masks)control.frame.flags|=8;
-    uint32_t groups=s.part_count*s.view_count*2,blocks=(groups+63)/64;
+    // Folded offsets (SE_VULKAN_GPU_OPAQUE_FOLD_OFFSETS=0 runs stage 6): scatter and emission add the block and
+    // superblock offsets themselves, so the full pass over every group that only added them is skipped.
+    static const bool fold_offsets=env_flag("SE_VULKAN_GPU_OPAQUE_FOLD_OFFSETS",true);
+    if(fold_offsets)control.frame.flags|=32;
+    uint32_t groups=s.part_count*s.view_count*2,blocks=(groups+63)/64;opaque_compute_sizes={s.actors.size(),s.part_count,s.view_count};
     uint32_t timing_at=slot_index*11;if(s.compute_timing){vkCmdResetQueryPool(cmd,s.compute_timing,timing_at,11);vkCmdWriteTimestamp2(cmd,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,s.compute_timing,timing_at++);}
     uint32_t dispatches=0;
     for(uint32_t stage:{0u,9u,8u,7u,1u,4u,5u,6u,2u,3u}){
-        if(fused_retained&&(stage==8||stage==7)){
+        if((fused_retained&&(stage==8||stage==7))||(fold_offsets&&stage==6)){
             // Keep all 11 query availabilities/schema positions. Removed
             // stages are virtual boundaries and aggregate to zero duration.
             if(s.compute_timing)vkCmdWriteTimestamp2(cmd,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,s.compute_timing,timing_at++);continue;}
