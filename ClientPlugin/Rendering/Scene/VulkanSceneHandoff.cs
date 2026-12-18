@@ -26,6 +26,8 @@ public sealed partial class VulkanScene
     readonly List<(uint Id,ActorData Data)> actorLog=new();
     // Apply-side dirty marks, folded into the Build sets by LatchFrame.
     HashSet<ActorData> applyPassDirty=new(),applyCellDirty=new(),applyCellPoseDirty=new(),applyGpuDirty=new();readonly HashSet<ActorData> applyGroupDirty=new();
+    // Root-carried descendants (pose only): Build commits them only when the GPU root pose does not cover them.
+    readonly HashSet<ActorData> applyGpuCarried=new();
     // Folds an Apply dirty set into Build's and leaves the Apply set empty. Apply sets only ever Add and Clear, so when
     // Build's set is empty, swapping gives the same contents and iteration order as UnionWith, without the copy.
     static void FoldDirty(ref HashSet<ActorData> build,ref HashSet<ActorData> apply)
@@ -55,6 +57,7 @@ public sealed partial class VulkanScene
             actor.PassBindingDirty|=(bits&DirtyPassBinding)!=0;actor.PassAppearanceDirty|=(bits&DirtyPassAppearance)!=0;
         }
         FoldDirty(ref gpuDirty,ref applyGpuDirty);
+        foreach(var actor in applyGpuCarried)if(!gpuDirty.Contains(actor)&&!GpuRootCarries(actor))gpuDirty.Add(actor);applyGpuCarried.Clear();
         foreach(var data in applyGroupDirty)DirtyGroupNow(data);applyGroupDirty.Clear();
         if(applyMembershipDirty){groupMembershipDirty=true;applyMembershipDirty=false;}
         visibilityRevision+=applyVisibilityRevision;applyVisibilityRevision=0;

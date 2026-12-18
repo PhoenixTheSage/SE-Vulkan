@@ -82,8 +82,11 @@ public sealed partial class VulkanScene
     private long nativePassCommits,nativePassRegistrations,nativePassFallbacks;
     public object GetNativePassSceneStats()=>new{Enabled=NativePassSceneEnabled,Active=nativePassActive,Actors=actors.Values.Count(x=>x.PassOwned),Families=nativePassFamilies.Count,Commits=nativePassCommits,Registrations=nativePassRegistrations,Fallbacks=nativePassFallbacks};
 
-    private void DirtyNativePass(ActorData actor,bool bindings=false,bool appearance=true,[System.Runtime.CompilerServices.CallerMemberName]string caller="",[System.Runtime.CompilerServices.CallerLineNumber]int line=0){
+    // carriedPose: a root-carried descendant (see AcceptTransformNotification); Build decides whether its GPU commit is needed.
+    private void DirtyNativePass(ActorData actor,bool bindings=false,bool appearance=true,bool carriedPose=false,[System.Runtime.CompilerServices.CallerMemberName]string caller="",[System.Runtime.CompilerServices.CallerLineNumber]int line=0){
         if(DebugDirtyCallers)DirtyCallerCensus(caller,line);
+        if(carriedPose&&!bindings&&!appearance){if(!building){applyPassDirty.Add(actor);applyCellPoseDirty.Add(actor);applyGpuCarried.Add(actor);return;}
+            nativePassDirty.Add(actor);cellPoseDirty.Add(actor);if(!GpuRootCarries(actor))gpuDirty.Add(actor);return;}
         if(!building){applyPassDirty.Add(actor);if(bindings||appearance)applyCellDirty.Add(actor);else applyCellPoseDirty.Add(actor);applyGpuDirty.Add(actor);
             actor.ApplyDirtyBits|=(byte)((bindings?DirtyGpuBinding|DirtyPassBinding:0)|(appearance||bindings?DirtyGpuAppearance:0)|(appearance?DirtyPassAppearance:0));return;}
         nativePassDirty.Add(actor);if(bindings||appearance)cellDirty.Add(actor);else cellPoseDirty.Add(actor);gpuDirty.Add(actor);actor.GpuBindingDirty|=bindings;actor.GpuAppearanceDirty|=appearance||bindings;actor.PassBindingDirty|=bindings;actor.PassAppearanceDirty|=appearance;}

@@ -1186,7 +1186,7 @@ namespace ClientPlugin.Rendering.Scene
                 InvalidateOcclusion("Removal");
                 MarkMembershipDirty();
                 if(actor.A.HaveShadowPose)removedShadowRegions.Add((actor.A.ShadowCenter,actor.A.ShadowRadius));
-                spatialDirty.Remove(actor);shadowDirty.Remove(actor);skinnedActors.Remove(actor);dirtyTransforms.Remove(actor.Actor);
+                spatialDirty.Remove(actor);shadowDirty.Remove(actor);skinnedActors.Remove(actor);dirtyTransforms.Remove(actor.Actor);carriedTransforms.Remove(actor.Actor);
                 foreach(var child in actor.Actor.Children)MarkTransforms(child);
                 actors.Remove(id); LogActor(id,null); actor.Actor.Destruct();
             }
@@ -1206,7 +1206,7 @@ namespace ClientPlugin.Rendering.Scene
             SyncBuildActors();
             packedActorBounds.Clear();
             denseGpuVisibility.Clear();
-            applyPassDirty.Clear();applyCellDirty.Clear();applyCellPoseDirty.Clear();applyGpuDirty.Clear();applyGroupDirty.Clear();applyMembershipDirty=false;
+            applyPassDirty.Clear();applyCellDirty.Clear();applyCellPoseDirty.Clear();applyGpuDirty.Clear();applyGpuCarried.Clear();applyGroupDirty.Clear();applyMembershipDirty=false;
             foreach (var light in new List<VulkanLightComponent>(lights)) light.Owner?.Destruct();
             instances.Clear();applyInstances.Clear();instancesChanged.Clear(); lights.Clear(); visible.Clear();
             highlights.Clear();overlappingHighlights.Clear();applyHighlights.Clear();applyOverlappingHighlights.Clear();highlightsChanged=false;pendingSkybox=null;
@@ -1218,7 +1218,7 @@ namespace ClientPlugin.Rendering.Scene
             base.Clear(); ManualCullTree.Clear();
             ClearShadowGroupOcclusion();
             occlusionGroups.Clear();dirtyOcclusionGroups.Clear();groupQueryOwners.Clear();groupMembershipDirty=true;
-            actorIndex.Clear();dirtyTransforms.Clear();spatialDirty.Clear();shadowDirty.Clear();skinnedActors.Clear();staticGroups.Clear();removedShadowRegions.Clear();candidates.Clear();shadowWork.Clear();
+            actorIndex.Clear();dirtyTransforms.Clear();carriedTransforms.Clear();applyGpuCarried.Clear();spatialDirty.Clear();shadowDirty.Clear();skinnedActors.Clear();staticGroups.Clear();removedShadowRegions.Clear();candidates.Clear();shadowWork.Clear();
             while(transformNotifications.TryDequeue(out _)){}
             while(actorStateNotifications.TryDequeue(out _)){}
             Next.Frustum=Next.LightFarFrustum=null;frustum=null;lightQuery.Clear();ambientLightQuery.Clear();lightPointGroups.Clear();lightQueryGroups.Clear();lightGroupContained.Clear();
@@ -1270,7 +1270,7 @@ namespace ClientPlugin.Rendering.Scene
             while(transformNotifications.TryDequeue(out var notification))AcceptTransformNotification(notification);
             transformUpdated.Clear();
             foreach (var actor in dirtyTransforms) UpdateTransform(actor, transformUpdated);
-            TransformUpdates+=transformUpdated.Count;dirtyTransforms.Clear();
+            TransformUpdates+=transformUpdated.Count;dirtyTransforms.Clear();carriedTransforms.Clear();
         }
 
         private static void UpdateTransform(IMyActor actor, HashSet<IMyActor> updated)

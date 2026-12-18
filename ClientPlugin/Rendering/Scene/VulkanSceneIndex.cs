@@ -56,16 +56,34 @@ public sealed partial class VulkanScene
         var world=actor.WorldMatrix;bool same=moverLast.TryGetValue(actor.ID,out var last)&&last.Equals(world);moverLast[actor.ID]=world;
         string name=actor.DebugName??"?";if(name.Length>40)name=name.Substring(0,40);if(!moverNames.TryGetValue(name,out var c))moverNames[name]=c=new int[2];c[same?1:0]++;
     }
-    private void AcceptTransformNotification(IMyActor actor)
+    // SE raises an actor's OnMove only when its own matrix or relative transform changes; a child whose parent moved is
+    // only marked world-dirty. The descendants walked here from a moved root (carried) keep their pose relative to their
+    // group root, which the GPU scene's root pose already moves: they skip the GPU actor commit (each about 0.8 us; a
+    // few hundred a frame for a moving grid) unless Build finds them otherwise dirty or unbound
+    // (SE_VULKAN_GPU_ROOT_CARRY=0 commits them all). A moved non-root changes its descendants' root-relative pose, so
+    // carrying restarts at the next root below it, and an actor reached carried and then notified itself is uncarried
+    // with the descendants that carry no longer covers.
+    static readonly bool GpuRootCarryEnabled=System.Environment.GetEnvironmentVariable("SE_VULKAN_GPU_ROOT_CARRY")!="0";
+    private readonly HashSet<IMyActor> carriedTransforms=new HashSet<IMyActor>();
+    private void AcceptTransformNotification(IMyActor actor,bool carried=false)
     {
-        if(actor==null || actor.IsDestroyed || !dirtyTransforms.Add(actor))return;
+        if(actor==null || actor.IsDestroyed)return;
+        if(!dirtyTransforms.Add(actor)){if(!carried&&carriedTransforms.Remove(actor))UncarryTransform(actor);return;}
         if(DebugMovers&&actor is MyActor census)MoverCensus(census);
         InvalidateOcclusion("Transforms");
+        if(carried)carriedTransforms.Add(actor);
         if(actor is MyActor owned)
         {
-            if(actors.TryGetValue(owned.ID,out var data)){spatialDirty.Add(data);shadowDirty.Add(data);DirtyGroup(data);DirtyNativePass(data,appearance:false);}
-            foreach(var child in owned.Children)AcceptTransformNotification(child);
+            if(actors.TryGetValue(owned.ID,out var data)){spatialDirty.Add(data);shadowDirty.Add(data);DirtyGroup(data);DirtyNativePass(data,appearance:false,carriedPose:carried);}
+            bool carry=GpuRootCarryEnabled&&(carried||owned.IsRoot());
+            foreach(var child in owned.Children)AcceptTransformNotification(child,carry);
         }
+    }
+    private void UncarryTransform(IMyActor actor)
+    {
+        if(actor is not MyActor owned)return;
+        if(actors.TryGetValue(owned.ID,out var data))DirtyNativePass(data,appearance:false);
+        if(!owned.IsRoot())foreach(var child in owned.Children)if(carriedTransforms.Remove(child))UncarryTransform(child);
     }
     private void MarkGeometry(ActorData data)
     {
