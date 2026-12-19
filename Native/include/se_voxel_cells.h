@@ -31,7 +31,10 @@ typedef struct SevkVoxelCellStats {uint32_t size,cells,parts,records,draws,stale
     uint64_t mesh_batches,mesh_uploads,mesh_removes,mesh_settle_ns,mesh_upload_ns,mesh_remove_ns,recipe_batches,recipe_count,recipe_ns,recipe_validate_ns,remove_invalidate_ns,remove_collect_ns,recipes_reused,
     /* Defined commits that found a mesh missing (a deferred mesh batch still queued behind the recording) and waited
        for the recording to end, and that wait. */
-    mesh_waits,mesh_wait_ns;} SevkVoxelCellStats;
+    mesh_waits,mesh_wait_ns,
+    /* Voxel draw-index runs (SE_VULKAN_VOXEL_INDEXED=1): indirect draws issued and the voxel draws they covered. A
+       caller may pass an older size (176, 160, 152) and gets that prefix. */
+    indexed_runs_total,indexed_draws_total;} SevkVoxelCellStats;
 SEVK_API int32_t SEVK_CALL sevk_voxel_layout(void* ctx,uint32_t layout,const SevkVoxelLayout* value);
 /* After the frame's world queue and before sevk_cells_emit: applies the commits, then holds the records for the
  * frame's cell emission. */

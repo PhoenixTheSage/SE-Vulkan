@@ -57,8 +57,56 @@ void voxel_cells_queue_defined(const SevkVoxelCommit* commits,uint32_t commit_co
 // Writes the frame's voxel draws into out after its other draws. Runs where emit_cells_into runs (recording thread or
 // the async emission job). A part whose recipe retired since its commit (its mesh was removed while this frame was
 // in flight) is skipped; managed code recommits the cell.
+// Voxel draw-index grouping (SE_VULKAN_VOXEL_INDEXED=1): cells arrive near to far, each with about 12 parts of
+// different materials, so consecutive draws rarely share a material set. Within each window of
+// SE_VULKAN_VOXEL_INDEXED_WINDOW records (default 0: submission order; at 1500 m/s grouping cost the emission job
+// about 240 us a frame, more than recording saved) parts are grouped stably by
+// (pipeline, dither state, material, geometry page): windows stay near to far for early depth, and a group becomes one
+// indirect run. Only the order inside a window changes; every draw, its constants and its object block are unchanged.
+struct VoxelRunKey{uint32_t pipeline{};bool undithered{};uint64_t color{},alpha{};VkBuffer vertices{},indices{};bool operator==(const VoxelRunKey&)const=default;};
+VoxelRunKey voxel_run_key(const WorldRecipe& recipe,bool undithered){
+    return {recipe.packet.pipeline,undithered,recipe.packet.color,recipe.packet.alpha,recipe.geometry?recipe.geometry->vertices.handle:VK_NULL_HANDLE,recipe.geometry?recipe.geometry->indices.handle:VK_NULL_HANDLE};}
+void voxel_group_windows(std::vector<VoxelState::Item>& items){
+    static const uint32_t window=[]{const char* v=std::getenv("SE_VULKAN_VOXEL_INDEXED_WINDOW");return v?uint32_t(std::strtoul(v,nullptr,10)):0u;}();
+    if(!window||items.size()<2)return;
+    static thread_local std::vector<VoxelState::Item> grouped;static thread_local std::vector<VoxelRunKey> keys,distinct;static thread_local std::vector<uint32_t> group_of,counts;
+    grouped.resize(items.size());keys.resize(items.size());group_of.resize(items.size());
+    for(size_t k=0;k<items.size();++k)keys[k]=voxel_run_key(world.recipes[items[k].recipe],items[k].record->dither<=0.f);
+    for(size_t begin=0;begin<items.size();){
+        // A window ends after `window` distinct records (items of one record are consecutive).
+        size_t end=begin;uint32_t records=0;const SevkVoxelRecord* last=nullptr;
+        while(end<items.size()){if(items[end].record!=last){if(records==window)break;last=items[end].record;++records;}++end;}
+        distinct.clear();counts.clear();
+        for(size_t k=begin;k<end;++k){uint32_t g=0;while(g<distinct.size()&&!(distinct[g]==keys[k]))++g;if(g==distinct.size()){distinct.push_back(keys[k]);counts.push_back(0);}group_of[k]=g;++counts[g];}
+        uint32_t at=uint32_t(begin);for(auto& c:counts){uint32_t n=c;c=at;at+=n;}
+        for(size_t k=begin;k<end;++k)grouped[counts[group_of[k]]++]=items[k];
+        begin=end;}
+    items.swap(grouped);
+}
+// Indirect command for one voxel draw, written by the parallel fill: a main G-buffer draw gets a real command
+// (firstInstance = object byte offset / 16; mesh offsets inside its bound-at-0 buffers); a draw outside the main G-buffer
+// gets instanceCount 0, so a run may span it; a main draw that cannot be indexed is a barrier. Returns that kind (0 not
+// main, 1 real, 2 barrier).
+uint32_t voxel_command(const WorldDraw& d,WorldIndirectPlan::Command& command){
+    const auto& mesh=*d.geometry;command={};if(d.packet.flags&(4096|8192))return 0;
+    if(!(mesh.vertex_stride&&mesh.vertex_offset%mesh.vertex_stride==0&&mesh.index_offset%4==0&&d.object_at%16==0))return 2;
+    command={mesh.index_count,1u,uint32_t(mesh.index_offset/4),int32_t(mesh.vertex_offset/mesh.vertex_stride),d.object_at/16};return 1;
+}
+bool voxel_same_run(const WorldDraw& a,const WorldDraw& b){
+    return a.packet.pipeline==b.packet.pipeline&&a.undithered==b.undithered&&a.packet.color==b.packet.color&&a.packet.alpha==b.packet.alpha&&
+        a.geometry->vertices.handle==b.geometry->vertices.handle&&a.geometry->indices.handle==b.geometry->indices.handle;}
+// Run extents, backward over the kinds the fill left in voxel_run_end: a run covers consecutive real draws of one key
+// with only zero commands between them; recording also requires the same material set.
+void voxel_build_runs(WorldSubmission& out,size_t first,uint32_t n){
+    auto& ends=out.voxel_run_end;const WorldDraw* draws=out.draws.data()+first;uint32_t next_real=UINT32_MAX;
+    for(uint32_t k=n;k-->0;){uint32_t kind=ends[k];
+        if(kind==2){ends[k]=UINT32_MAX;next_real=UINT32_MAX;continue;}
+        if(kind==0){ends[k]=UINT32_MAX;continue;}
+        ends[k]=next_real!=UINT32_MAX&&voxel_same_run(draws[next_real],draws[k])?ends[next_real]:k;next_real=k;}
+}
 void emit_voxels_into(WorldSubmission& out){
     voxels.stats.cells=uint32_t(voxels.cells.size());voxels.stats.parts=voxels.parts;
+    out.voxel_commands.clear();out.voxel_run_end.clear();out.voxel_first=0;
     if(!voxels.pending)return;voxels.pending=false;
     auto emit_start=std::chrono::steady_clock::now();
     auto& items=voxels.items;items.clear();auto& blocks=voxels.blocks;blocks.clear();
@@ -83,14 +131,18 @@ void emit_voxels_into(WorldSubmission& out){
             if(cursor>256ull*1024*1024)throw std::runtime_error("voxel cell frame exceeds bounded upload budget");
         }
     }
+    if(world.voxel_indexed_requested)voxel_group_windows(items);
     auto emit_listed=std::chrono::steady_clock::now();
     size_t draw_start=out.draws.size();if(draw_start+items.size()>65536)throw std::runtime_error("voxel cell draws exceed the queued frame budget");
     out.draws.resize(draw_start+items.size());WorldDraw* draws=out.draws.data()+draw_start;
     out.draw_objects.resize(size_t(cursor));uint8_t* objects=out.draw_objects.data();
+    const bool indexed=world.voxel_indexed_requested;
+    if(indexed){out.voxel_first=uint32_t(draw_start);out.voxel_commands.resize(items.size());out.voxel_run_end.resize(items.size());}
     auto fill=[&](uint32_t k){const auto& item=items[k];const auto& r=*item.record;const auto& l=voxels.layouts[item.layout];
         auto& recipe=world.recipes[item.recipe];if(recipe.packet.object_bytes!=l.size)throw std::runtime_error("voxel cell recipe contract mismatch");
         WorldDraw& own=draws[k];own=WorldDraw{};own.packet=recipe.packet;own.packet.instance_count=1;own.packet.flags=r.flags;own.packet.reserved=r.cascades;std::memcpy(own.packet.origin,r.origin,12);own.packet.radius=r.radius;
-        own.recipe=&recipe;own.recipe_generation=item.generation;own.undithered=r.dither<=0.f;own.geometry=recipe.geometry;own.object_at=item.object_at;own.object_n=recipe.packet.object_bytes;};
+        own.recipe=&recipe;own.recipe_generation=item.generation;own.undithered=r.dither<=0.f;own.geometry=recipe.geometry;own.object_at=item.object_at;own.object_n=recipe.packet.object_bytes;
+        if(indexed)out.voxel_run_end[k]=voxel_command(own,out.voxel_commands[k]);};
     auto write=[&](uint32_t k){const auto& block=blocks[k];const auto& r=*block.record;const auto& l=voxels.layouts[block.layout];uint8_t* o=objects+block.object_at;
         std::memset(o,0,l.size);auto put=[&](uint32_t at,std::initializer_list<float> values){std::memcpy(o+at,values.begin(),values.size()*4);};
         put(l.lod,{r.lod});put(l.offset,{r.offset[0],r.offset[1],r.offset[2]});put(l.scale,{r.scale,r.scale,r.scale});
@@ -104,6 +156,7 @@ void emit_voxels_into(WorldSubmission& out){
         for(uint32_t k=uint32_t(uint64_t(n)*c/chunks),end=uint32_t(uint64_t(n)*(c+1)/chunks);k<end;++k)fill(k);
         for(uint32_t k=uint32_t(uint64_t(b)*c/chunks),end=uint32_t(uint64_t(b)*(c+1)/chunks);k<end;++k)write(k);});}
     else{for(uint32_t k=0;k<n;++k)fill(k);for(uint32_t k=0;k<b;++k)write(k);}
+    if(indexed)voxel_build_runs(out,draw_start,n);
     {auto us=[](auto a,auto b){return std::chrono::duration<double,std::micro>(b-a).count();};auto end=std::chrono::steady_clock::now();
         uint32_t main=0,probe_only=0,shadow_only=0;for(const auto& item:items){uint32_t f=item.record->flags;if(!(f&4096u))++main;else if(!(f&16384u))++probe_only;else ++shadow_only;}
         voxel_emit_main=main;voxel_emit_probe_only=probe_only;voxel_emit_shadow_only=shadow_only;

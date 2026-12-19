@@ -8,6 +8,26 @@ string content=Path.GetFullPath(args.Length>0?args[0]:"T:/SteamLibrary/steamapps
 var library=new VulkanShaderLibrary(Path.GetFullPath("Assets/Shaders/Vanilla"),content);
 using var compiler=VulkanShaderCompiler.CreateBundled(Path.Combine(output,"Cache"));using var batch=compiler.CreateBatch(content);
 var results=new List<object>();
+// --voxel-indexed: the voxel G-buffer draw-index twins (20, 21) of every quality tier read the Object block from set 3
+// binding 128 and carry its offset to the pixel stage, and the stock layout has the offsets the adapter hard-codes.
+if(args.Contains("--voxel-indexed")){
+    var tiers=new[]{VoxelShaderVariants.Materials}.Concat(VoxelShaderVariants.Quality).ToArray();int stages=0;
+    foreach(var tier in tiers)foreach(var spec in tier.Where(t=>t.Id==20||t.Id==21)){
+        VoxelIndexedShaderAdapter.Verify(library.Load(spec.Vertex).Layout);
+        foreach(var (variant,stage) in new[]{(spec.Vertex,"Vertex"),(spec.Pixel,"Pixel")}){
+            var request=library.VoxelIndexedRequest(variant);var result=batch.Compile(request);var m=result.Metadata;
+            if(m.SourceTransform!=VoxelIndexedShaderAdapter.Contract||m.BaseSpirvSha256!=request.VoxelIndexedBaseModule)throw new Exception("voxel indexed provenance missing");
+            if(m.Descriptors.Any(d=>d.Set==0&&d.Binding==2))throw new Exception($"{spec.Id} {stage} still binds the Object uniform block");
+            if(!m.Descriptors.Any(d=>d.Set==3&&d.Binding==128))throw new Exception($"{spec.Id} {stage} lacks the set 3 object buffer");
+            if(m.Descriptors.Any(d=>d.Set!=0&&d.Set!=3))throw new Exception($"{spec.Id} {stage} binds outside sets 0 and 3");
+            var stock=library.Load(variant).Layout;
+            var extra=m.Descriptors.Where(d=>d.Set==0).Select(d=>d.Binding).Except(stock.Descriptors.Where(d=>d.Set==0).Select(d=>d.Binding)).ToArray();
+            if(extra.Length>0)throw new Exception($"{spec.Id} {stage} binds set 0 resources the stock module does not: {string.Join(",",extra)}");
+            bool flat=m.Interface.Any(i=>i.Name.EndsWith("SEVK_OBJECT")&&i.Direction==(stage=="Vertex"?"Output":"Input")&&i.Flat);
+            if(!flat)throw new Exception($"{spec.Id} {stage} lacks the flat SEVK_OBJECT varying");
+            Console.WriteLine($"PASS voxel indexed {spec.Id} {stage} {variant.Substring(0,8)} set3 objects, flat offset");stages++;}}
+    batch.VerifyBatchToolchain();Console.WriteLine($"Validated {stages} voxel indexed stages");return;
+}
 var work=NativePassShaderVariants.Materials.SelectMany(s=>new[]{(Kind:"NEW",s.Id,Stage:"Vertex",Variant:s.Vertex),(Kind:"NEW",s.Id,Stage:"Pixel",Variant:s.Pixel)})
     .Concat(WorldShaderVariants.Materials.Where(s=>new uint[]{0,2,3,4,5,7,8,32,34,35,36,37,39,40}.Contains(s.Id)).SelectMany(s=>new[]{(Kind:"OLD",s.Id,Stage:"Vertex",Variant:s.Vertex),(Kind:"OLD",s.Id,Stage:"Pixel",Variant:s.Pixel)})).ToArray();
 if(args.Length>1&&args[1]=="first")work=work.Take(2).ToArray();

@@ -224,7 +224,10 @@ struct StockGBuffer {
 };
 struct WorldPipeline { VkPipeline handle{}; uint32_t object_bytes{},type{}; bool indirect_safe{};VkPipeline stock_cascade{},stock_spot{}; uint32_t row0=0xFFFFFFFFu,row1=0xFFFFFFFFu,row2=0xFFFFFFFFu,bones=0xFFFFFFFFu; bool velocity{};
     // Voxel G-buffer only: the same shaders with early fragment tests, for draws whose dither never reaches clip().
-    VkPipeline early{}; };
+    VkPipeline early{};
+    // Voxel G-buffer draw-index twins (SE_VULKAN_VOXEL_INDEXED): read the Object block from the frame's object storage
+    // buffer at firstInstance*16 (world.voxel_indexed_layout set 3), so a run of cells shares one indirect draw.
+    VkPipeline indexed{},indexed_early{}; };
 struct PassGpuState {
     native_pass::Scene scene;bool ready{};
     struct Pipeline{VkPipeline back{},no_cull{};bool velocity{};};std::array<Pipeline,28> pipelines{};
@@ -393,6 +396,10 @@ struct alignas(64) WorldSubmission {
     std::vector<WorldIndirectPlan::Command> indirect_commands;
     std::array<WorldIndirectPlan,9> indirect_plans;
     std::array<uint32_t,9> indirect_bases{};
+    // Voxel draw-index tables (emit_voxels_into): one VkDrawIndexedIndirectCommand per voxel draw from draw voxel_first,
+    // instanceCount 0 for draws outside the main G-buffer; voxel_run_end[k] is the last relative draw its run may
+    // cover (UINT32_MAX: not a run member). Cleared with the draws.
+    uint32_t voxel_first{};std::vector<WorldIndirectPlan::Command> voxel_commands;std::vector<uint32_t> voxel_run_end;
     SevkQueueWorkStats queue_work{sizeof(SevkQueueWorkStats),SEVK_ABI_VERSION};
     SevkQueueValidationStats validation_stats{sizeof(SevkQueueValidationStats),SEVK_ABI_VERSION};
     SevkRecipeStats recipe_stats{sizeof(SevkRecipeStats),SEVK_ABI_VERSION};
@@ -435,6 +442,9 @@ struct WorldState {ModelState models;
     bool indirect_requested{},indirect_supported{};uint32_t indirect_limit=1;
     SevkIndirectStats indirect_stats{sizeof(SevkIndirectStats),SEVK_ABI_VERSION};
     Buffer indirect_buffers[2];
+    // Voxel draw-index twins: set 3 holds the frame's object buffer (sets 1 and 2 empty); one command buffer per slot.
+    VkDescriptorSetLayout voxel_objects_layout{},voxel_empty_layout{};VkPipelineLayout voxel_indexed_layout{};Buffer voxel_commands[2];
+    bool voxel_indexed_requested{};VkDescriptorSet voxel_objects_set{};
     bool texture_validation_cache{};
     std::unordered_set<uint64_t> shadow_alpha_textures;
     VkDescriptorSetLayout material_layout{},light_layout{},spot_layout{}; VkPipelineLayout material_pipeline_layout{},light_pipeline_layout{},spot_pipeline_layout{};
@@ -1523,6 +1533,7 @@ struct Renderer {uint32_t recipe_generation=1;
         world.indirect_supported=optional.features.multiDrawIndirect && optional.features.drawIndirectFirstInstance;
         world.indirect_limit=indirect_properties.limits.maxDrawIndirectCount;
         const char* indirect_env=std::getenv("SE_VULKAN_WORLD_INDIRECT");world.indirect_requested=indirect_env && std::strcmp(indirect_env,"1")==0;
+        {const char* voxel_env=std::getenv("SE_VULKAN_VOXEL_INDEXED");world.voxel_indexed_requested=voxel_env&&std::strcmp(voxel_env,"1")==0;}
         VkPhysicalDeviceVulkan13Features f13{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES }; f13.dynamicRendering = VK_TRUE; f13.synchronization2 = VK_TRUE; f13.shaderDemoteToHelperInvocation=VK_TRUE;
         {VkPhysicalDeviceVulkan13Features supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&supported};vkGetPhysicalDeviceFeatures2(physical,&query);f13.maintenance4=supported.maintenance4;interface_widening=supported.maintenance4!=0;}
         VkPhysicalDeviceVulkan12Features f12{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13 }; f12.timelineSemaphore = VK_TRUE; f12.scalarBlockLayout = VK_TRUE;
@@ -3378,6 +3389,7 @@ int32_t SEVK_CALL sevk_set_async_present(void* ctx,uint32_t enabled){return call
 int32_t SEVK_CALL sevk_get_present_samples(void* ctx,uint64_t after,SevkPresentSample* samples,uint32_t capacity,uint32_t* count,uint64_t* oldest){return call(ctx,[&](Renderer& r){if(!count||!oldest||(!samples&&capacity)||capacity>4096)throw std::runtime_error("invalid present sample buffer");r.poll_present();*count=0;*oldest=r.present_samples.empty()?0:r.present_samples.front().sequence;for(const auto& sample:r.present_samples)if(sample.sequence>after){if(*count==capacity)break;samples[(*count)++]=sample;}return 0;});}
 int32_t SEVK_CALL sevk_get_present_flow_stats(void* ctx,SevkPresentFlowStats* stats){return call(ctx,[&](Renderer& r){if(!stats||stats->size!=sizeof(*stats)||stats->abi_version!=SEVK_ABI_VERSION)throw std::runtime_error("present flow ABI mismatch");r.poll_present();*stats=r.present_flow;stats->enabled=r.async_present?1u:0u;stats->pending=r.present_pending?1u:0u;return 0;});}
 int32_t SEVK_CALL sevk_init_world_pipeline(void* ctx,uint32_t id,const void* vs,uint64_t vb,const void* ps,uint64_t pb){return call(ctx,[&](Renderer& r){r.init_world_pipeline(id,vs,vb,ps,pb);return 0;});}
+int32_t SEVK_CALL sevk_set_world_voxel_indexed(void* ctx,uint32_t id,const void* vs,uint64_t vb,const void* ps,uint64_t pb){return call(ctx,[&](Renderer& r){r.init_world_voxel_indexed(id,vs,vb,ps,pb);return 0;});}
 int32_t SEVK_CALL sevk_init_object_motion(void* ctx,uint32_t kind,const void* vs,uint64_t vb,const void* ps,uint64_t pb){return call(ctx,[&](Renderer& r){r.init_object_motion(kind,vs,vb,ps,pb);return 0;});}
 int32_t SEVK_CALL sevk_init_indexed_attachment(void* ctx,uint32_t slot,uint32_t format,uint32_t kind,const void* vs,uint64_t vb,const void* ps,uint64_t pb){return call(ctx,[&](Renderer& r){r.init_indexed_attachment(slot,format,kind,vs,vb,ps,pb);return 0;});}
 int32_t SEVK_CALL sevk_init_indexed_motion(void* ctx,uint32_t kind,const void* vs,uint64_t vb,const void* ps,uint64_t pb){return call(ctx,[&](Renderer& r){r.init_indexed_motion(kind,vs,vb,ps,pb);return 0;});}

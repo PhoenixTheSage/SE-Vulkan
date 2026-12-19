@@ -90,7 +90,13 @@ class Program
             if(shadows){var matrices=new List<float>();for(int c=0;c<4;++c)matrices.AddRange(NativeBackend.MatrixValues(MatrixD.CreateOrthographic(6,6,.1,20)));backend.SetShadowCascades(matrices.ToArray(),new[]{5f,10f,15f,20f});}else backend.SetShadowCascades(Array.Empty<float>(),Array.Empty<float>());
             backend.QueueWorld(WorldConstants.Frame(backend.WorldFrameLayout,MatrixD.Identity,projection,64,64,light),NativeBackend.MatrixValues(projection),NativeBackend.MatrixValues(MatrixD.Invert(projection)));Check(backend.BeginFrame(projection,Vector3.Forward,Vector3.One,Vector3.Zero,Color.Black),"resident voxel frame begins");backend.RequestReadback();backend.EndFrame();return backend.Readback(64,64);
         }
+        // SE_VULKAN_VOXEL_INDEXED=1: resident cells draw through the draw-index twins while packets keep the per-draw
+        // path, so every resident-versus-packet pixel check below compares the two paths.
+        bool indexed=NativeBackend.VoxelIndexedRequested;ulong IndexedRuns()=>backend.GetVoxelCellStats().IndexedRunsTotal;ulong IndexedDraws()=>backend.GetVoxelCellStats().IndexedDrawsTotal;
+        if(indexed)Check(backend.VoxelIndexedStatus=="tier 2 active","voxel draw-index twins install for the high tier: "+backend.VoxelIndexedStatus);
+        ulong runsBefore=IndexedRuns();
         Check(RenderResident().SequenceEqual(single),"a resident single-material cell draws the packet path's exact pixels");
+        if(indexed)Check(IndexedRuns()==runsBefore+1,"the resident cell drew through one indirect run");
         var residentStats=backend.GetVoxelCellStats();Check(residentStats.Draws==1&&residentStats.Records==1&&residentStats.Stale==0&&residentStats.Cells==1,"one record emits its committed part");
         Check(RenderResident(21).SequenceEqual(Render(21)),"a resident three-material cell draws the packet path's exact pixels");
         Check(RenderResident(21,shadows:true).SequenceEqual(Render(21,shadows:true)),"resident cells cast the packet path's cascade shadows");
@@ -100,6 +106,29 @@ class Program
         Check(RenderResident(commit:false).SequenceEqual(single)&&backend.GetVoxelCellStats().Cells==6,"a committed cell keeps drawing without recommitting");
         backend.RemoveVoxelCell(cellHandle);var removedPixels=RenderResident(commit:false);residentStats=backend.GetVoxelCellStats();
         Check(residentStats.Draws==0&&residentStats.Stale==1&&!removedPixels.SequenceEqual(single),"a removed cell's record draws nothing");
+        if(indexed)
+        {
+            // Three cells of one material on one geometry page merge into one run; the merged frame matches the per-draw
+            // packets of the same three objects.
+            NativeBackend.WorldRecipe shared=null;shared=backend.EnsureWorldRecipe(ref shared,20,104,103,0,0,0,VoxelObjectConstants.Size(backend.WorldLayouts[20]));
+            var places=new[]{MatrixD.CreateTranslation(-1.2,0,0),MatrixD.Identity,MatrixD.CreateTranslation(1.2,0,-1)};
+            byte[] Frame(bool resident)
+            {
+                backend.BeginPacketCollection();
+                for(int c=0;c<3;++c)
+                {
+                    if(resident){backend.CommitVoxelCell(3000+(ulong)c,new List<NativeVoxelPart>{new NativeVoxelPart{Recipe=shared.NativeHandle,Layout=0}});
+                        ref var r=ref backend.AddVoxelRecord();VulkanVoxels.FillRecord(ref r,3000+(ulong)c,places[c],Vector3D.Zero,0,0,null,default);r.Flags=512u;r.Cascades=0xFF;r.Radius=-1;}
+                    else backend.AddWorldPacket(20,104,103,0,0,0,VulkanVoxelMaterials.Object(backend.WorldLayouts[20],places[c],Vector3D.Zero,0,0,null,default),null,1,512u);
+                }
+                backend.SetShadowCascades(Array.Empty<float>(),Array.Empty<float>());
+                backend.QueueWorld(WorldConstants.Frame(backend.WorldFrameLayout,MatrixD.Identity,projection,64,64,light),NativeBackend.MatrixValues(projection),NativeBackend.MatrixValues(MatrixD.Invert(projection)));Check(backend.BeginFrame(projection,Vector3.Forward,Vector3.One,Vector3.Zero,Color.Black),"merged voxel frame begins");backend.RequestReadback();backend.EndFrame();return backend.Readback(64,64);
+            }
+            byte[] perDraw=Frame(false);ulong runs=IndexedRuns(),draws=IndexedDraws();byte[] merged=Frame(true);
+            Check(IndexedRuns()==runs+1&&IndexedDraws()==draws+3,$"three same-material cells merge into one indirect run ({IndexedRuns()-runs} runs, {IndexedDraws()-draws} draws)");
+            Check(merged.SequenceEqual(perDraw),"the merged run draws the per-draw packets' exact pixels");
+            for(int c=0;c<3;++c)backend.RemoveVoxelCell(3000+(ulong)c);RenderResident(commit:false);
+        }
         // Defined commits: stage B keeps or registers each part's recipe from its definition.
         Check(backend.VoxelDefinedCommitsAvailable,"defined voxel cell commits are available");
         byte[] RenderDefined(uint pipeline,ulong handle)

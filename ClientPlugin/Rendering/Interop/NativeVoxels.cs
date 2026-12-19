@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.InteropServices;
 using ClientPlugin.Rendering.Shaders;
 using VRage;
@@ -14,7 +15,42 @@ public sealed partial class NativeBackend
     private readonly (uint Id,byte[] Vertex,byte[] Pixel)[][] voxelQualityModules=new (uint,byte[],byte[])[3][];
     private int voxelQuality=2;
     public NativeVoxelStats GetVoxelStats(){var result=new NativeVoxelStats{Size=48,AbiVersion=AbiVersion};Check(VoxelApi.Stats(context,ref result),context);return result;}
-    public void ConfigureVoxels(VulkanShaderLibrary library)
+    // Voxel draw-index twins (SE_VULKAN_VOXEL_INDEXED=1, native and managed read the same variable): the G-buffer voxel
+    // pipelines (20, 21) get a twin that reads its Object block from the frame's object storage buffer, so native can
+    // merge consecutive cells of one material into one indirect draw. Compiled from the installed stock source on first
+    // use of each quality tier and cached; any failure leaves the per-draw path.
+    public static readonly bool VoxelIndexedRequested=Environment.GetEnvironmentVariable("SE_VULKAN_VOXEL_INDEXED")=="1";
+    public string VoxelIndexedStatus { get; private set; }="off";
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int VoxelIndexedFn(IntPtr context,uint id,byte[] vertex,ulong vertexBytes,byte[] pixel,ulong pixelBytes);
+    VoxelIndexedFn voxelIndexed;VulkanShaderLibrary voxelIndexedLibrary;string voxelIndexedContent;
+    readonly Dictionary<int,(uint Id,byte[] Vertex,byte[] Pixel)[]> voxelIndexedModules=new Dictionary<int,(uint,byte[],byte[])[]>();
+    void InitVoxelIndexed(int tier)
+    {
+        if(voxelIndexed==null)return;
+        if(!voxelIndexedModules.TryGetValue(tier,out var modules))
+        {
+            var specs=(tier==2?VoxelShaderVariants.Materials:VoxelShaderVariants.Quality[tier]).Where(spec=>spec.Id==20||spec.Id==21).ToArray();
+            try
+            {
+                using var compiler=VulkanShaderCompiler.CreateBundled(ShaderCache("voxel-indexed"));
+                using var batch=compiler.CreateBatch(voxelIndexedContent);
+                modules=Array.ConvertAll(specs,spec=>{
+                    VoxelIndexedShaderAdapter.Verify(voxelIndexedLibrary.Load(spec.Vertex).Layout);
+                    var vs=batch.Compile(voxelIndexedLibrary.VoxelIndexedRequest(spec.Vertex));var ps=batch.Compile(voxelIndexedLibrary.VoxelIndexedRequest(spec.Pixel));
+                    return (spec.Id,SpirvRuntimeModule.FromArtifact(VulkanShaderArtifact.FromCompilation(vs,"voxel-indexed-vs")),SpirvRuntimeModule.FromArtifact(VulkanShaderArtifact.FromCompilation(ps,"voxel-indexed-ps")));});
+            }
+            catch(Exception error) when(error is System.IO.InvalidDataException||error is InvalidOperationException||error is System.IO.IOException)
+            {modules=Array.Empty<(uint,byte[],byte[])>();VoxelIndexedStatus="tier "+tier+" unavailable: "+error.Message;}
+            voxelIndexedModules[tier]=modules;
+        }
+        foreach(var m in modules)
+        {
+            int result=voxelIndexed(context,m.Id,m.Vertex,(ulong)m.Vertex.Length,m.Pixel,(ulong)m.Pixel.Length);
+            if(result<0){VoxelIndexedStatus="pipeline "+m.Id+" rejected: "+(Marshal.PtrToStringAnsi(api?.LastError(context)??IntPtr.Zero)??"unknown");continue;}
+            VoxelIndexedStatus="tier "+tier+" active";
+        }
+    }
+    public void ConfigureVoxels(VulkanShaderLibrary library,string shaderContent=null)
     {
         var high=VoxelShaderVariants.Materials;
         voxelQualityModules[2]=new (uint,byte[],byte[])[high.Length];
@@ -32,6 +68,13 @@ public sealed partial class NativeBackend
                 SpirvRuntimeModule.FromArtifact(library.Load(spec.Vertex)),SpirvRuntimeModule.FromArtifact(library.Load(spec.Pixel))));
         voxelQuality=2;
         _=VoxelApi;
+        if(VoxelIndexedRequested&&shaderContent!=null)
+        {
+            // Optional export: an older native library keeps the per-draw path.
+            try{voxelIndexed=(VoxelIndexedFn)Marshal.GetDelegateForFunctionPointer(GetSymbol("sevk_set_world_voxel_indexed"),typeof(VoxelIndexedFn));}
+            catch(EntryPointNotFoundException){voxelIndexed=null;VoxelIndexedStatus="native export missing";}
+            voxelIndexedLibrary=library;voxelIndexedContent=shaderContent;InitVoxelIndexed(2);
+        }
     }
     public void SetVoxelShaderQuality(MyRenderQualityEnum quality)
     {
@@ -40,6 +83,8 @@ public sealed partial class NativeBackend
         foreach(var stage in voxelQualityModules[tier])
             Check(WorldApi.InitPipeline(context,stage.Id,stage.Vertex,(ulong)stage.Vertex.Length,stage.Pixel,(ulong)stage.Pixel.Length),context);
         voxelQuality=tier;
+        // InitPipeline replaced the voxel pipelines and their twins.
+        InitVoxelIndexed(tier);
     }
     public void UploadVoxelMesh(ulong id,MyVertexFormatVoxelSingleData[] vertices,uint[] indices)
     {Check(VoxelApi.Mesh(context,id,vertices,(uint)vertices.Length,indices,(uint)indices.Length),context);}

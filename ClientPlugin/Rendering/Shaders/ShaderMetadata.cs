@@ -20,6 +20,9 @@ public sealed class VulkanShaderRequest
     public bool HbaoNegativeBorder { get; set; }
     public string HbaoBaseModule { get; set; }
     public List<ShaderDependency> HbaoBaseDependencies { get; set; }
+    public bool VoxelIndexed { get; set; }
+    public string VoxelIndexedBaseModule { get; set; }
+    public List<ShaderDependency> VoxelIndexedBaseDependencies { get; set; }
     public ShaderSourceGeneration SourceGeneration { get; set; }
     internal VulkanShaderRequest Snapshot()
     {
@@ -27,7 +30,7 @@ public sealed class VulkanShaderRequest
         copy.Defines=Defines==null?null:new Dictionary<string,string>(Defines,StringComparer.Ordinal);
         copy.IncludeDirectories=IncludeDirectories==null?new List<string>():new List<string>(IncludeDirectories);
         List<ShaderDependency> Dependencies(List<ShaderDependency> values)=>values?.Select(d=>new ShaderDependency{Path=d.Path,Sha256=d.Sha256,CompatibilityFixup=d.CompatibilityFixup}).ToList();
-        copy.GpuOpaqueBaseDependencies=Dependencies(GpuOpaqueBaseDependencies);copy.HbaoBaseDependencies=Dependencies(HbaoBaseDependencies);return copy;
+        copy.GpuOpaqueBaseDependencies=Dependencies(GpuOpaqueBaseDependencies);copy.HbaoBaseDependencies=Dependencies(HbaoBaseDependencies);copy.VoxelIndexedBaseDependencies=Dependencies(VoxelIndexedBaseDependencies);return copy;
     }
 }
 

@@ -269,6 +269,10 @@ typedef struct SevkWorldDraw {
     float origin[3], radius; /* camera-relative center; radius < 0 disables spotlight distance culling */
 } SevkWorldDraw;
 SEVK_API int32_t SEVK_CALL sevk_init_world_pipeline(void* context,uint32_t pipeline,const void* vertex,uint64_t vertex_bytes,const void* pixel,uint64_t pixel_bytes);
+/* Voxel G-buffer draw-index twin (pipeline 20 or 21) of the live stock voxel pipeline: its Object block is read from
+   set 3 binding 128 at firstInstance*16. Call after each sevk_init_world_pipeline of that id. Used when
+   SE_VULKAN_VOXEL_INDEXED=1. */
+SEVK_API int32_t SEVK_CALL sevk_set_world_voxel_indexed(void* context,uint32_t pipeline,const void* vertex,uint64_t vertex_bytes,const void* pixel,uint64_t pixel_bytes);
 /* Kind 0 rigid, 1 generic instance, 2 cube, 3 deformed cube. Writes RG16F object motion. */
 SEVK_API int32_t SEVK_CALL sevk_init_object_motion(void* context,uint32_t kind,const void* vertex,uint64_t vertex_bytes,const void* pixel,uint64_t pixel_bytes);
 SEVK_API int32_t SEVK_CALL sevk_init_indexed_attachment(void* context,uint32_t slot,uint32_t format,uint32_t kind,const void* vertex,uint64_t vertex_bytes,const void* pixel,uint64_t pixel_bytes);

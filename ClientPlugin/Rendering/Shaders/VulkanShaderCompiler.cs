@@ -197,6 +197,7 @@ public sealed class VulkanShaderCompiler : IDisposable
             var authenticatedDependencies=request.SourceGeneration==null?dependencies:mirror.StockDependencies(dependencies);
             preprocessed=GpuOpaqueShaderAdapter.Apply(preprocessed,request,authenticatedDependencies);
             preprocessed=HbaoBorderShaderAdapter.Apply(preprocessed,request,authenticatedDependencies);
+            preprocessed=VoxelIndexedShaderAdapter.Apply(preprocessed,request,authenticatedDependencies);
             // DXC gives append/consume UAV counters separate descriptors. Their
             // default bindings do not follow -fvk-u-shift. Reserve one explicit
             // counter slot per source UAV, retaining the source descriptor set.
@@ -208,6 +209,7 @@ public sealed class VulkanShaderCompiler : IDisposable
                 .Append(request.EntryPoint).Append('\n').Append(request.Debug).Append('\n').Append(preprocessed);
             if(request.GpuOpaque)keyContent.Append('\n').Append(GpuOpaqueShaderAdapter.Contract).Append('\n').Append(request.GpuOpaqueBaseModule);
             if(request.HbaoNegativeBorder)keyContent.Append('\n').Append(HbaoBorderShaderAdapter.Contract).Append('\n').Append(request.HbaoBaseModule);
+            if(request.VoxelIndexed)keyContent.Append('\n').Append(VoxelIndexedShaderAdapter.Contract).Append('\n').Append(request.VoxelIndexedBaseModule);
             if(request.SourceGeneration!=null)keyContent.Append('\n').Append(ShaderSourceGeneration.Contract).Append('\n').Append(request.SourceGeneration.Fingerprint);
             foreach (var define in definitions) keyContent.Append('\n').Append(define.Key).Append('=').Append(define.Value ?? "1");
             foreach (ShaderDependency dependency in dependencies) keyContent.Append('\n').Append(dependency.Path).Append('=').Append(dependency.Sha256);
@@ -241,8 +243,8 @@ public sealed class VulkanShaderCompiler : IDisposable
                 {
                     NativeAbiVersion = request.NativeAbiVersion, CacheKey = key, SpirvSha256 = Hash(spirv), ToolchainSha256 = toolchain,
                     SourcePath = Path.GetFullPath(request.SourcePath), EntryPoint = request.EntryPoint, Profile = profile, Dependencies = dependencies,
-                    SourceTransform=request.GpuOpaque?GpuOpaqueShaderAdapter.Contract:request.HbaoNegativeBorder?HbaoBorderShaderAdapter.Contract:null,
-                    BaseSpirvSha256=request.GpuOpaque?request.GpuOpaqueBaseModule:request.HbaoBaseModule,
+                    SourceTransform=request.GpuOpaque?GpuOpaqueShaderAdapter.Contract:request.HbaoNegativeBorder?HbaoBorderShaderAdapter.Contract:request.VoxelIndexed?VoxelIndexedShaderAdapter.Contract:null,
+                    BaseSpirvSha256=request.GpuOpaque?request.GpuOpaqueBaseModule:request.VoxelIndexed?request.VoxelIndexedBaseModule:request.HbaoBaseModule,
                     SourceGenerationSha256=request.SourceGeneration?.Fingerprint
                 };
                 SpirvMetadataReader.Reflect(spirv, metadata);
@@ -279,6 +281,7 @@ public sealed class VulkanShaderCompiler : IDisposable
                 metadata.ToolchainSha256 != toolchain || metadata.Profile != profile || metadata.EntryPoint != request.EntryPoint || metadata.SpirvSha256 != Hash(bytes)) return null;
             if(request.GpuOpaque&&(metadata.SourceTransform!=GpuOpaqueShaderAdapter.Contract||metadata.BaseSpirvSha256!=request.GpuOpaqueBaseModule))return null;
             if(request.HbaoNegativeBorder&&(metadata.SourceTransform!=HbaoBorderShaderAdapter.Contract||metadata.BaseSpirvSha256!=request.HbaoBaseModule))return null;
+            if(request.VoxelIndexed&&(metadata.SourceTransform!=VoxelIndexedShaderAdapter.Contract||metadata.BaseSpirvSha256!=request.VoxelIndexedBaseModule))return null;
             if(metadata.SourceGenerationSha256!=request.SourceGeneration?.Fingerprint)return null;
             // An index hit (no job) reuses bytes whose hash matches the module validated when it was written.
             if (job != null) diagnostics += Validate(spirvPath, job);
@@ -342,11 +345,13 @@ public sealed class VulkanShaderCompiler : IDisposable
             .Append(request.EntryPoint).Append('\n').Append(request.Debug).Append('\n').Append(source).Append('\n')
             .Append(request.GpuOpaque).Append('|').Append(request.GpuOpaqueBaseModule).Append('\n')
             .Append(request.HbaoNegativeBorder).Append('|').Append(request.HbaoBaseModule).Append('\n')
+            .Append(request.VoxelIndexed).Append('|').Append(request.VoxelIndexedBaseModule).Append('\n')
             .Append(request.SourceGeneration?.Fingerprint).Append('\n');
         if (request.GpuOpaque) text.Append(GpuOpaqueShaderAdapter.Contract).Append('\n');
         if (request.HbaoNegativeBorder) text.Append(HbaoBorderShaderAdapter.Contract).Append('\n');
+        if (request.VoxelIndexed) text.Append(VoxelIndexedShaderAdapter.Contract).Append('\n');
         if (request.SourceGeneration != null) text.Append(ShaderSourceGeneration.Contract).Append('\n');
-        foreach (var dependency in (request.GpuOpaqueBaseDependencies ?? new List<ShaderDependency>()).Concat(request.HbaoBaseDependencies ?? new List<ShaderDependency>()))
+        foreach (var dependency in (request.GpuOpaqueBaseDependencies ?? new List<ShaderDependency>()).Concat(request.HbaoBaseDependencies ?? new List<ShaderDependency>()).Concat(request.VoxelIndexedBaseDependencies ?? new List<ShaderDependency>()))
             text.Append(dependency.Path).Append('=').Append(dependency.Sha256).Append('\n');
         foreach (var define in definitions) text.Append(define.Key).Append('=').Append(define.Value ?? "1").Append('\n');
         if (batchMirror != null)

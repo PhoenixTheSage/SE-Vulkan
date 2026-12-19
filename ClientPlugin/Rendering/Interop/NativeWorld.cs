@@ -204,7 +204,7 @@ public sealed partial class NativeBackend
                 Check(WorldApi.InitLighting(context,i,module,(ulong)module.Length),context);
                 if(i==1)WorldFrameLayout=artifact.Layout;
             }
-            ConfigureVoxels(library);ConfigureEnvironment(library);ConfigureTransparency(library);ConfigureParticles(library);ConfigureDecals(library);
+            ConfigureVoxels(library,shaderContent);ConfigureEnvironment(library);ConfigureTransparency(library);ConfigureParticles(library);ConfigureDecals(library);
             Report("lighting, environment and transparency");
             ConfigurePostprocess(library);
             Report("postprocess");

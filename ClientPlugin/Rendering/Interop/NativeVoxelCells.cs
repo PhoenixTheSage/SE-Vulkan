@@ -16,7 +16,7 @@ namespace ClientPlugin.Rendering.Interop;
     public float CenterX,CenterY,CenterZ,OriginX,OriginY,OriginZ,Radius;
     public uint Flags,Cascades,Reserved;
 }
-[StructLayout(LayoutKind.Sequential,Pack=8)] public struct NativeVoxelCellStats {public uint Size,Cells,Parts,Records,Draws,Stale,Frames,Reserved;public ulong ObjectBytes,DrawsTotal,StaleTotal,MeshBatches,MeshUploads,MeshRemoves,MeshSettleNs,MeshUploadNs,MeshRemoveNs,RecipeBatches,RecipeCount,RecipeNs,RecipeValidateNs,RemoveInvalidateNs,RemoveCollectNs,RecipesReused,MeshWaits,MeshWaitNs;}
+[StructLayout(LayoutKind.Sequential,Pack=8)] public struct NativeVoxelCellStats {public uint Size,Cells,Parts,Records,Draws,Stale,Frames,Reserved;public ulong ObjectBytes,DrawsTotal,StaleTotal,MeshBatches,MeshUploads,MeshRemoves,MeshSettleNs,MeshUploadNs,MeshRemoveNs,RecipeBatches,RecipeCount,RecipeNs,RecipeValidateNs,RemoveInvalidateNs,RemoveCollectNs,RecipesReused,MeshWaits,MeshWaitNs,IndexedRunsTotal,IndexedDrawsTotal;}
 
 // Resident voxel cells (se_voxel_cells.h). Stage A commits changed cells and adds one record per drawn cell to the
 // frame's emission; stage B queues both right after the world queue, before the cell emission that appends the
@@ -42,8 +42,9 @@ public sealed partial class NativeBackend
         }
     }
     public void SetVoxelLayout(uint layout,NativeVoxelLayout value){value.Bytes=value.Size;Check(voxelLayout(context,layout,ref value),context);}
-    // Older native libraries take a shorter form: 160 bytes (before the mesh waits), 152 (before recipes_reused).
-    static readonly uint[] voxelStatsSizes={176,160,152};int voxelStatsForm;
+    // Older native libraries take a shorter form: 176 bytes (before the indexed runs), 160 (before the mesh waits), 152
+    // (before recipes_reused).
+    static readonly uint[] voxelStatsSizes={192,176,160,152};int voxelStatsForm;
     public NativeVoxelCellStats GetVoxelCellStats()
     {
         var stats=new NativeVoxelCellStats{Size=voxelStatsSizes[voxelStatsForm]};if(!VoxelCellsAvailable)return stats;
