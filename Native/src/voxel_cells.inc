@@ -104,13 +104,30 @@ void voxel_build_runs(WorldSubmission& out,size_t first,uint32_t n){
         if(kind==0){ends[k]=UINT32_MAX;continue;}
         ends[k]=next_real!=UINT32_MAX&&voxel_same_run(draws[next_real],draws[k])?ends[next_real]:k;next_real=k;}
 }
+// Resident voxel main view (SE_VULKAN_VOXEL_BINDLESS=1): whether this frame's emission may move main-view cells to the
+// resident buckets. Their recording needs both bindless twins and a G-buffer without the velocity target; with any
+// velocity pipeline the per-draw path keeps them (record_voxel_resident also falls back on a mismatched pass).
+bool voxel_resident_allowed()const{
+    if(!world.voxel_resident_requested||!world.voxel_indexed_layout||world.voxel_bindless_slots.empty()||world.pipelines.size()<22)return false;
+    for(uint32_t id:{20u,21u}){const auto& p=world.pipelines[id];if(!p.handle||!p.indexed||p.velocity)return false;}
+    for(const auto& p:world.pipelines)if(p.velocity)return false;
+    return true;
+}
 void emit_voxels_into(WorldSubmission& out){
     voxels.stats.cells=uint32_t(voxels.cells.size());voxels.stats.parts=voxels.parts;
     out.voxel_commands.clear();out.voxel_run_end.clear();out.voxel_first=0;
+    out.voxel_resident_commands.clear();out.voxel_resident_buckets.clear();out.voxel_resident_draws.clear();out.voxel_resident_set_draw=UINT32_MAX;
     if(!voxels.pending)return;voxels.pending=false;
     auto emit_start=std::chrono::steady_clock::now();
     auto& items=voxels.items;items.clear();auto& blocks=voxels.blocks;blocks.clear();
     uint64_t object_start=out.draw_objects.size(),cursor=object_start;uint32_t stale=0;
+    // Resident main view: a main-view record whose parts are all live and resident takes bucket positions here (in
+    // record order, so each bucket stays near to far); the fill copies their resident commands and marks their draws
+    // outside main. Any other record keeps the per-draw main path.
+    const bool resident=voxel_resident_allowed();auto& buckets=out.voxel_resident_buckets;uint32_t resident_first=UINT32_MAX,resident_parts=0;
+    auto bucket_of=[&](const auto& b,bool early){for(uint32_t k=0;k<buckets.size();++k){const auto& x=buckets[k];
+            if(x.pipeline==b.vx_pipeline&&x.early==early&&x.vertices==b.vx_vertices&&x.indices==b.vx_indices)return k;}
+        buckets.push_back({b.vx_pipeline,early,b.vx_vertices,b.vx_indices,0,0});return uint32_t(buckets.size()-1);};
     // Serial pass: the checks, recipe validation (it writes the shared recipe) and the offsets, in order, from the
     // compact briefs. The draw records and constants are written afterwards, on the pool for large frames: building
     // about 8,800 records serially took 0.9 ms a frame at a planet, and the next native call waits for it.
@@ -118,31 +135,42 @@ void emit_voxels_into(WorldSubmission& out){
     // one block: at a planet about 12 parts a cell, so a tenth of the bytes written, copied and uploaded.
     for(const auto& r:voxels.records){
         auto found=voxels.cells.find(r.handle);if(found==voxels.cells.end()){++stale;continue;}
-        std::array<uint32_t,4> block_at;block_at.fill(UINT32_MAX);
+        std::array<uint32_t,4> block_at;block_at.fill(UINT32_MAX);size_t record_first=items.size();bool whole=resident&&!(r.flags&4096u);
         for(const auto& part:found->second){
             uint32_t index=uint32_t(part.recipe)-1,generation=uint32_t(part.recipe>>32);
-            if(index>=world.recipes.size()||index>=world.recipe_brief.size()){++stale;continue;}
-            const auto* brief=&world.recipe_brief[index];if(!brief->alive||brief->generation!=generation){++stale;continue;}
+            if(index>=world.recipes.size()||index>=world.recipe_brief.size()){++stale;whole=false;continue;}
+            const auto* brief=&world.recipe_brief[index];if(!brief->alive||brief->generation!=generation){++stale;whole=false;continue;}
             if(!brief->valid){validate_world_recipe(world.recipes[index]);brief=&world.recipe_brief[index];}
+            whole=whole&&brief->vx_resident;
             if(brief->instanced||brief->object_bytes!=voxels.layouts[part.layout].size)throw std::runtime_error("voxel cell recipe contract mismatch");
             uint32_t at;if(part.layout<block_at.size()&&block_at[part.layout]!=UINT32_MAX)at=block_at[part.layout];
             else{at=uint32_t(cursor);blocks.push_back({&r,part.layout,at});if(part.layout<block_at.size())block_at[part.layout]=at;cursor+=world_align(brief->object_bytes);}
             items.push_back({&r,part.layout,at,index,generation});
             if(cursor>256ull*1024*1024)throw std::runtime_error("voxel cell frame exceeds bounded upload budget");
         }
+        // firstInstance carries object offset / 16 in 24 bits.
+        if(whole&&record_first<items.size()&&cursor<=(1ull<<28)){const bool early=r.dither<=0.f;
+            if(resident_first==UINT32_MAX)resident_first=uint32_t(record_first);
+            for(size_t k=record_first;k<items.size();++k){auto& item=items[k];item.bucket=bucket_of(world.recipe_brief[item.recipe],early);item.resident=buckets[item.bucket].count++;++resident_parts;}}
     }
-    if(world.voxel_indexed_requested)voxel_group_windows(items);
+    // Early (undithered) buckets first: they fill depth for the rest.
+    {uint32_t at=0;for(int pass=0;pass<2;++pass)for(auto& b:buckets)if(b.early==(pass==0)){b.first=at;at+=b.count;}
+     out.voxel_resident_commands.resize(resident_parts);out.voxel_resident_draws.resize(resident_parts);}
+    if(world.voxel_indexed_requested&&!world.voxel_resident_requested)voxel_group_windows(items);
     auto emit_listed=std::chrono::steady_clock::now();
     size_t draw_start=out.draws.size();if(draw_start+items.size()>65536)throw std::runtime_error("voxel cell draws exceed the queued frame budget");
     out.draws.resize(draw_start+items.size());WorldDraw* draws=out.draws.data()+draw_start;
     out.draw_objects.resize(size_t(cursor));uint8_t* objects=out.draw_objects.data();
-    const bool indexed=world.voxel_indexed_requested;
+    const bool indexed=world.voxel_indexed_requested&&!world.voxel_resident_requested;
+    if(resident_first!=UINT32_MAX)out.voxel_resident_set_draw=uint32_t(draw_start+resident_first);
     if(indexed){out.voxel_first=uint32_t(draw_start);out.voxel_commands.resize(items.size());out.voxel_run_end.resize(items.size());}
     auto fill=[&](uint32_t k){const auto& item=items[k];const auto& r=*item.record;const auto& l=voxels.layouts[item.layout];
         auto& recipe=world.recipes[item.recipe];if(recipe.packet.object_bytes!=l.size)throw std::runtime_error("voxel cell recipe contract mismatch");
         WorldDraw& own=draws[k];own=WorldDraw{};own.packet=recipe.packet;own.packet.instance_count=1;own.packet.flags=r.flags;own.packet.reserved=r.cascades;std::memcpy(own.packet.origin,r.origin,12);own.packet.radius=r.radius;
         own.recipe=&recipe;own.recipe_generation=item.generation;own.undithered=r.dither<=0.f;own.geometry=recipe.geometry;own.object_at=item.object_at;own.object_n=recipe.packet.object_bytes;
-        if(indexed)out.voxel_run_end[k]=voxel_command(own,out.voxel_commands[k]);};
+        if(indexed)out.voxel_run_end[k]=voxel_command(own,out.voxel_commands[k]);
+        if(item.resident!=UINT32_MAX){own.packet.flags|=4096u;const auto& b=world.recipe_brief[item.recipe];const uint32_t at=out.voxel_resident_buckets[item.bucket].first+item.resident;
+            out.voxel_resident_commands[at]={b.vx_count,1u,b.vx_first,b.vx_vertex,(uint32_t(b.vx_group)<<24)|(item.object_at/16)};out.voxel_resident_draws[at]=uint32_t(draw_start+k);}};
     auto write=[&](uint32_t k){const auto& block=blocks[k];const auto& r=*block.record;const auto& l=voxels.layouts[block.layout];uint8_t* o=objects+block.object_at;
         std::memset(o,0,l.size);auto put=[&](uint32_t at,std::initializer_list<float> values){std::memcpy(o+at,values.begin(),values.size()*4);};
         put(l.lod,{r.lod});put(l.offset,{r.offset[0],r.offset[1],r.offset[2]});put(l.scale,{r.scale,r.scale,r.scale});

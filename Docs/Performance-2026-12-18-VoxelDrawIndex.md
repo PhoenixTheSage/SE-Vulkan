@@ -103,6 +103,82 @@ critical path. To pay off, the commands must cost nothing per frame:
 3. With both, the voxel G-buffer becomes one `vkCmdDrawIndexedIndirectCount` per phase, and
    GPU culling of voxel cells (the GPU-opaque path's model) becomes possible.
 
+## Follow-up: resident commands with bindless materials (2026-12-19)
+
+Opt-in: `SE_VULKAN_VOXEL_BINDLESS=1` (native at device creation, plugin at start; it implies the
+twins). Unlike the prototype, this one pays off.
+
+**What changed.**
+
+- **Resident per-part commands.** A voxel recipe's indirect command (index count, first index,
+  vertex offset in its geometry pages, and its pages) is built when the recipe validates
+  (`brief_recipe`) and stored in the compact recipe brief that every emission already reads.
+  Emission no longer dereferences meshes; it copies that command and fills in `firstInstance`.
+- **Bindless voxel materials.** Each voxel material group (one per material triple, with its own
+  three texture arrays and 30,720-byte `VoxelMaterialsConstants` block) takes one of 128 slots.
+  The twin's shaders (contract `VoxelResidentMaterials-1`) read the group's arrays from set 3
+  binding 129 (`slot * 3 + role`; the stock Low arrays are the same arrays) and its constants from
+  binding 130 at `slot * 30720`. `firstInstance` carries the object offset / 16 in its low 24 bits
+  and the slot in its high 8 bits. Each world slot keeps its own set and constants copy, refreshed
+  at prepare when a group or array changes (host copies, never a read of mapped memory).
+- **Main view leaves the per-draw machinery.** A main-view record whose parts are all live and
+  resident takes positions in a bucket per (pipeline, undithered, geometry page) during the
+  serial list pass, in record order, so each bucket stays near to far. The parallel fill copies
+  its parts' commands there and marks their draws outside main (4096). Those draws keep feeding
+  cascades, probes and spot shadows, but they drop out of the main selection, the OLD main entry
+  lists and the main recording. Phase 0 starts with one `vkCmdDrawIndexedIndirect` per bucket
+  (about 9 a frame), undithered buckets first. Material changes no longer cut a draw.
+- **Fallbacks.** A frame with any velocity pipeline (DLSS or Anomaly motion) keeps the per-draw
+  path; so does a record with a stale or non-resident part, or once all 128 slots are taken. A G-buffer
+  pass that does not match the twins records the same parts through the per-draw path
+  (`voxel resident fallbacks`; zero in every run).
+
+**Verification.**
+
+- `Tests/GpuOpaqueStockShaders -- <Content/Shaders> --voxel-resident`: all 12 bindless twin
+  stages compile from the installed source. They read set 3 bindings 128, 129 and 130, carry flat
+  `SEVK_OBJECT` and `SEVK_GROUP` varyings, and the pixel stages no longer read set 0's binding 6 or
+  138-143.
+- `Tests/VoxelGpuTests` with `SE_VULKAN_VOXEL_BINDLESS=1`, under Khronos core and sync
+  validation (zero errors, 109 checks). Every resident-against-packet exact-pixel check now
+  compares the bindless path with the per-draw path. Three cells from two material groups draw in
+  one indirect call and match the per-draw packets' exact pixels. The lane also passes with
+  `SE_VULKAN_VOXEL_INDEXED=1` (103 checks) and with neither set (96).
+
+**Measurement** (same setup as above, interleaved, one DLL):
+
+| | on | off | on | off |
+|---|---|---|---|---|
+| p50 frame | 2.60 ms | 2.62 ms | 2.48 ms | 2.61 ms |
+| Average fps | 294 | 293 | 310 | 298 |
+| Resident parts / indirect calls | 2,703 / 9.5 | — | 2,648 / 9.3 | — |
+| Recording thread, all laps | 1.81 ms | 2.07 ms | 1.76 ms | 2.07 ms |
+| Old-main worker wait | 0 | 114 µs | 0 | 111 µs |
+| Old-main entry build | 2 µs | 36 µs | 2 µs | 35 µs |
+| G-buffer counters lap | 7 µs | 93 µs | 7 µs | 90 µs |
+| Cell emission job | 421 µs | 426 µs | 430 µs | 429 µs |
+| Recording wait on that job | 512 µs | 469 µs | 506 µs | 473 µs |
+| Cascades lap | 137 µs | 99 µs | 133 µs | 101 µs |
+
+The recording thread spends about 0.28 ms less per frame, and p50 improves by about 0.08 ms on
+average (both pairs favour on). The job wait grew about 40 µs (the list pass assigns bucket
+positions; the job itself is unchanged), and the cascades lap grew about 35 µs. The phase-0 voxel
+recording that ran on workers alongside the cascades is gone, so the cascade join now absorbs a wait
+the old-main join used to take. GPU time was not measured in this batch. The draw order within each
+bucket is the prototype's submission order, and the twin reads the same constants, so GPU work
+should be unchanged apart from bindless sampling.
+
+A first batch was discarded. Its off arm set the new variable's original name,
+`SE_VULKAN_VOXEL_RESIDENT`, to 0, which already turns off resident voxel cells
+(`VulkanVoxels.ResidentEnabled`). Both off runs then crashed on the old packet path ("invalid world
+draw/pipeline/geometry/constants", the failure last seen on 2026-12-14 with that setting). The new
+switch was renamed and the batch rerun with the off arm unset.
+
+**Toward a default.** Before turning it on: a GPU-timed pair, a velocity frame (DLSS/Anomaly) to
+confirm the fallback, an asteroid-field scene (many groups; 128 slots), and quality-tier switches
+in game. The next step on the same structure is `vkCmdDrawIndexedIndirectCount` with GPU culling
+of resident parts, which would also take cascades off the per-draw path.
+
 ## Stress scenes
 
 The test bed is a CPU top-end check, not a stress scene: one planet, a few asteroids, a few
@@ -113,7 +189,10 @@ small grids. For heavier scenes:
   prototype targets. The old-main wait it removes (about 60 µs at 2,650 voxel draws) scales
   roughly linearly. The emission overhead scales too, though, so the crossover needs the
   resident commands above. Bindless materials matter more here: asteroid fields mix many
-  materials, so material-cut runs get shorter, not longer.
+  materials, so material-cut runs get shorter, not longer. With `SE_VULKAN_VOXEL_BINDLESS` both caveats go away: emission copies
+  resident commands instead of building them, and material groups no longer cut a draw. The main
+  view costs about nine indirect calls however many cells are visible. What still scales with cells
+  is the cell emission job, cascades, probes and spot shadows, plus the 128-slot group table.
 - **High block counts, many grids.** No help. Grid blocks go through the GPU-opaque path
   (already about one indirect call per batch, GPU culled) or through native cells. Their cost
   sits on the build thread (traversal, GPU scene publication, per-part commits) and in the
@@ -136,5 +215,7 @@ calls. This is a Vulkan-only feature.
 Filed on Anomaly (`Docs/Extensibility.md`, `wiki/Framework-gaps.md`): a pack that replaces the
 voxel G-buffer pipeline (`post.geometry`) keeps the per-draw path, because the twin contract
 (Object block at set 3, binding 128, addressed by `InstanceIndex * 16`) belongs to the host.
-If resident commands and bindless materials land, Anomaly would need to publish that contract
-so voxel owners can opt in.
+With `SE_VULKAN_VOXEL_BINDLESS` the host contract grows: set 3 binding 129 (material arrays),
+binding 130 (material constants), and `firstInstance` packing the group slot. Anomaly would need to
+publish that contract (a `post.geometry` voxel owner opting in to bindless addressing) so pack
+voxel shaders can use the resident main view.

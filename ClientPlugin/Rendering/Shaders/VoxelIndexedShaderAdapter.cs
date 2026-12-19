@@ -50,14 +50,65 @@ public static class VoxelIndexedShaderAdapter
             "object_.key_color=asfloat(sevk_voxel_objects.Load3(at+96));object_.LOD=sevk_voxel_objects.Load(at+108);"+
             "object_.depth_bias=sevk_voxel_objects.Load(at+136);object_.material_flags=sevk_voxel_objects.Load(at+140);\n}\n";
         source=Once(source,@"cbuffer\s+Object\s*:\s*register\s*\(\s*b2\s*\)\s*\{\s*ObjectConstants\s+object_\s*;\s*\}\s*;",_=>header);
+        bool resident=request.VoxelResident;
+        if(resident)source=ApplyBindless(source,pixel);
         string structure=vertex?"VertexStageOutput":Regex.IsMatch(source,@"struct\s+PixelStageInput\b")?"PixelStageInput":Regex.IsMatch(source,@"struct\s+VertexStageOutput\b")?"VertexStageOutput":null;
         if(structure==null)throw new InvalidDataException("Voxel indexed stage has no stage interface to carry the object offset.");
-        source=Once(source,@"struct\s+"+structure+@"\s*\{",m=>m.Value+"\n"+Varying+"\n");
+        source=Once(source,@"struct\s+"+structure+@"\s*\{",m=>m.Value+"\n"+Varying+"\n"+(resident?GroupVarying+"\n":""));
         if(vertex)source=Once(source,@"void\s+__vertex_shader\s*\(([^)]*)\)\s*\{",m=>{
             if(Regex.IsMatch(m.Groups[1].Value,@"\bSV_InstanceID\b"))throw new InvalidDataException("Voxel indexed vertex stage already reads SV_InstanceID.");
-            return "void __vertex_shader("+m.Groups[1].Value+",uint sevk_instance:SV_InstanceID){\nuint sevk_at=sevk_instance*16u;sevk_voxel_object(sevk_at);output.sevk_object_at=sevk_at;\n";});
-        else source=Once(source,@"void\s+__pixel_shader\s*\(([^)]*)\)\s*\{",m=>m.Value+"\nsevk_voxel_object(input.sevk_object_at);\n");
+            return "void __vertex_shader("+m.Groups[1].Value+",uint sevk_instance:SV_InstanceID){\n"+
+                (resident?"uint sevk_at=(sevk_instance&0xFFFFFFu)*16u;output.sevk_group=sevk_instance>>24;":"uint sevk_at=sevk_instance*16u;")+
+                "sevk_voxel_object(sevk_at);output.sevk_object_at=sevk_at;\n";});
+        else source=Once(source,@"void\s+__pixel_shader\s*\(([^)]*)\)\s*\{",m=>m.Value+"\nsevk_voxel_object(input.sevk_object_at);"+(resident?"sevk_group=input.sevk_group;":"")+"\n");
         return source;
+    }
+    // Resident twin (SE_VULKAN_VOXEL_BINDLESS, contract VoxelResidentMaterials-1): firstInstance carries the object
+    // offset / 16 in its low 24 bits and the part's bindless material group in its high 8 bits, so one indirect draw
+    // may cross material groups. The group's three texture arrays come from set 3 binding 129 (group * 3 + role; the
+    // stock Low arrays are the same arrays, as the per-draw set binds them) and its 30,720-byte VoxelMaterialsConstants
+    // block from binding 130 at group * 30,720. The offsets below are the cbuffer packing of TriplanarMaterialConstants
+    // (240 bytes), the layout VulkanVoxelMaterials writes; Verify checks the stock block size.
+    public const string ResidentContract="VoxelResidentMaterials-1";
+    public const int MaterialGroups=128,MaterialBlockBytes=30720,MaterialBytes=240;
+    public static string ContractFor(VulkanShaderRequest request)=>request.VoxelResident?ResidentContract:Contract;
+    private const string GroupVarying="nointerpolation uint sevk_group : SEVK_GROUP;";
+    private static string ApplyBindless(string source,bool pixel)
+    {
+        var textures=new Regex(@"Texture2DArray\s*<\s*float4\s*>\s*(ColorMetal|NormalGloss|Ext)(Low)?\s*:\s*register\s*\(\s*t1[0-5]\s*\)\s*;",RegexOptions.CultureInvariant);
+        if(textures.Matches(source).Count!=6)throw new InvalidDataException("Voxel resident twin expects the six stock triplanar array declarations.");
+        bool first=true;
+        source=textures.Replace(source,_=>{if(!first)return "";first=false;
+            return "[[vk::binding(129,3)]] Texture2DArray<float4> sevk_voxel_arrays["+(MaterialGroups*3)+"];\nstatic uint sevk_group;\n";});
+        // Uses of the globals (not struct members such as TextureSet.ColorMetal, nor their declarations).
+        foreach(var (name,role) in new[]{("ColorMetal",0),("NormalGloss",1),("Ext",2)})
+            source=Regex.Replace(source,@"(?<!>\s*)(?<![.\w])"+name+@"(Low)?(?!\w)",_=>"sevk_voxel_arrays[sevk_group*3u+"+role+"u]",RegexOptions.CultureInvariant);
+        var constants=new Regex(@"cbuffer\s+VoxelMaterialsConstants\s*:\s*register\s*\(\s*b6\s*\)\s*\{\s*TriplanarMaterialConstants\s+VoxelMaterials\s*\[[^\]]*\]\s*;\s*\}\s*;?",RegexOptions.CultureInvariant);
+        int found=constants.Matches(source).Count;
+        if(found!=(pixel?1:0))throw new InvalidDataException("Voxel resident twin found "+found+" VoxelMaterialsConstants blocks.");
+        if(!pixel)return source;
+        string Tiling(string at)=>"t."+at+".distance_and_scale=asfloat(sevk_voxel_materials.Load4(b));t."+at+".distance_and_scale_far=asfloat(sevk_voxel_materials.Load3(b+16));"+
+            "t."+at+".TilingScale=asfloat(sevk_voxel_materials.Load(b+28));t."+at+".distance_and_scale_far2=asfloat(sevk_voxel_materials.Load3(b+32));t."+at+"._padding1=0;"+
+            "t."+at+".distance_and_scale_far3=asfloat(sevk_voxel_materials.Load3(b+48));t."+at+".extension_detail_scale=asfloat(sevk_voxel_materials.Load(b+60));b+=64;\n";
+        string loader="[[vk::binding(130,3)]] ByteAddressBuffer sevk_voxel_materials;\nTriplanarMaterialConstants sevk_voxel_material(uint index){\nTriplanarMaterialConstants t;uint b=sevk_group*"+MaterialBlockBytes+"u+index*"+MaterialBytes+"u;\n"+
+            Tiling("SimpleTiling")+Tiling("StandardTiling")+"t.color_far3=asfloat(sevk_voxel_materials.Load3(b));t.FullQuality=sevk_voxel_materials.Load(b+12)!=0;b+=16;\n"+
+            "[unroll] for(uint k=0;k<3;++k){t.slices[k].slices1=asint(sevk_voxel_materials.Load4(b+k*32));t.slices[k].slices2=asint(sevk_voxel_materials.Load4(b+k*32+16));}\nreturn t;\n}\n";
+        source=constants.Replace(source,_=>loader,1);
+        // VoxelMaterials[expr] -> sevk_voxel_material(expr), with nested brackets.
+        var output=new System.Text.StringBuilder(source.Length);int at=0,uses=0;
+        while(true){
+            var m=new Regex(@"(?<![.\w])VoxelMaterials\s*\[").Match(source,at);if(!m.Success)break;
+            int depth=1,i=m.Index+m.Length;for(;i<source.Length&&depth>0;++i){if(source[i]=='[')depth++;else if(source[i]==']')depth--;}
+            if(depth!=0)throw new InvalidDataException("Unbalanced VoxelMaterials index.");
+            output.Append(source,at,m.Index-at).Append("sevk_voxel_material(").Append(source,m.Index+m.Length,i-1-(m.Index+m.Length)).Append(')');at=i;uses++;}
+        output.Append(source,at,source.Length-at);
+        if(uses==0)throw new InvalidDataException("Voxel resident twin found no VoxelMaterials reads.");
+        return output.ToString();
+    }
+    public static void VerifyMaterials(ShaderMetadata stockPixel)
+    {
+        var buffer=new ReflectedConstantBuffer(stockPixel,"VoxelMaterialsConstants");
+        if(buffer.Bytes.Length!=MaterialBlockBytes)throw new InvalidDataException("VoxelMaterialsConstants is "+buffer.Bytes.Length+" bytes, not "+MaterialBlockBytes+".");
     }
     // The stock module's reflected Object block must have the offsets Apply hard-codes.
     public static void Verify(ShaderMetadata stock)

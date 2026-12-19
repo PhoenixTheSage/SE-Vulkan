@@ -123,7 +123,7 @@ void queue_world(const void* frame,uint32_t frame_bytes,const float* projection,
     world.current().recipe_stats=SevkRecipeStats{sizeof(SevkRecipeStats),SEVK_ABI_VERSION};
     world.current().validation_stats=SevkQueueValidationStats{sizeof(SevkQueueValidationStats),SEVK_ABI_VERSION,world.texture_validation_cache?1u:0u};
     WorldTextureValidationCache<> validated_textures;
-    world.current().queued=false;world.current().draws.clear();world.current().voxel_commands.clear();world.current().voxel_run_end.clear();if(!frame && !count)return;
+    world.current().queued=false;world.current().draws.clear();world.current().voxel_commands.clear();world.current().voxel_run_end.clear();world.current().voxel_resident_commands.clear();world.current().voxel_resident_draws.clear();world.current().voxel_resident_buckets.clear();if(!frame && !count)return;
     if(!frame || frame_bytes!=1280 || !projection || !inverse || (!draws && count) || count>65536 || !world.lights[0] || !world.lights[1] || !world.lights[2])throw std::runtime_error("world packet/assets contract mismatch");
     uint32_t point_capacity;std::memcpy(&point_capacity,static_cast<const uint8_t*>(frame)+784,4);
     uint32_t point_count=0;for(uint32_t i=0;i<light_count;++i)if(!(lights[i].flags&1))++point_count;
@@ -176,7 +176,7 @@ VkDescriptorSet world_cached_set(WorldSlot& s,VkDescriptorSetLayout layout,bool&
 void release_cached_materials(WorldSlot& s){++s.material_epoch;++s.material_revision;if(s.material_pool)check(vkResetDescriptorPool(device,s.material_pool,0),"recycle cached world descriptors");s.material_cache.clear();s.material_stale=false;s.dirty_textures.clear();s.dirty_arrays.clear();s.dirty_voxels.clear();++performance.material_resets;}
 void recycle_cached_materials(){for(auto& s:world.slots)s.material_stale=true;}
 void recycle_cached_texture(uint64_t id){invalidate_world_recipes(0,id);for(auto& s:world.slots)s.dirty_textures.insert(id);if(world.shadow_alpha_textures.count(id))saved_shadows=false;}
-void recycle_cached_array(uint64_t id){invalidate_world_recipes(5,id);for(auto& s:world.slots)s.dirty_arrays.insert(id);}
+void recycle_cached_array(uint64_t id){invalidate_world_recipes(5,id);++world.voxel_bindless_version;for(auto& s:world.slots)s.dirty_arrays.insert(id);}
 void recycle_cached_voxel(uint64_t id){invalidate_world_recipes(6,id);for(auto& s:world.slots)s.dirty_voxels.insert(id);}
 // Called only after this descriptor slot's GPU completion. Other slots retain
 // their sets and dirty identities until their own completion is known.
@@ -361,6 +361,65 @@ void prepare_voxel_indexed(WorldSlot& slot){
     check(vmaFlushAllocation(allocator,buffer.memory,0,bytes),"flush voxel indexed commands");
     auto set=world_set(slot,world.voxel_objects_layout);world_write_buffer(set,128,slot.objects,slot.objects.bytes,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
     world.voxel_objects_set=set;voxel_indexed_frame=true;
+}
+// Resident voxel main view (SE_VULKAN_VOXEL_BINDLESS=1): uploads this frame's bucket streams and refreshes the slot's
+// set 3: binding 128 the frame's object buffer, 129 every bindless group's three arrays (slot*3+role; free slots repeat
+// a live array: the binding is fully read), 130 their constant blocks, copied from host copies when a group changed.
+bool voxel_resident_frame=false;
+void prepare_voxel_resident(WorldSlot& slot){
+    voxel_resident_frame=false;const auto& cur=world.current();
+    if(!world.voxel_resident_requested||cur.voxel_resident_buckets.empty()||cur.voxel_resident_commands.empty())return;
+    if(cur.voxel_resident_set_draw>=cur.draws.size()||cur.voxel_resident_draws.size()!=cur.voxel_resident_commands.size()){record_count("voxel resident stale tables",1.0);return;}
+    if(!world.voxel_resident_pool){VkDescriptorPoolSize sizes[]{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,4},{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,2*3*128}};
+        VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};info.maxSets=2;info.poolSizeCount=2;info.pPoolSizes=sizes;check(vkCreateDescriptorPool(device,&info,nullptr,&world.voxel_resident_pool),"create voxel resident pool");
+        VkDescriptorSetLayout layouts[2]{world.voxel_objects_layout,world.voxel_objects_layout};VkDescriptorSetAllocateInfo a{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};a.descriptorPool=world.voxel_resident_pool;a.descriptorSetCount=2;a.pSetLayouts=layouts;
+        check(vkAllocateDescriptorSets(device,&a,world.voxel_resident_sets),"allocate voxel resident sets");}
+    const VkDescriptorSet set=world.voxel_resident_sets[slot_index];
+    if(world.voxel_resident_versions[slot_index]!=world.voxel_bindless_version){
+        VkImageView fallback=VK_NULL_HANDLE;
+        for(uint64_t id:world.voxel_bindless_ids){if(!id)continue;auto m=world.voxel_materials.find(id);if(m==world.voxel_materials.end())continue;auto a=world.arrays.find(m->second.arrays[0]);if(a!=world.arrays.end()){fallback=a->second.view;break;}}
+        if(!fallback){record_count("voxel resident without arrays",1.0);return;}
+        auto& constants=world.voxel_resident_constants[slot_index];const uint64_t bytes=uint64_t(128)*30720;
+        if(!constants.handle||constants.bytes<bytes){world_buffer(constants,bytes,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);world.voxel_resident_stamps[slot_index].fill(0);}
+        std::vector<VkDescriptorImageInfo> images(3*128,VkDescriptorImageInfo{VK_NULL_HANDLE,fallback,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+        for(uint32_t k=0;k<128;++k){uint64_t id=world.voxel_bindless_ids[k];if(!id)continue;auto m=world.voxel_materials.find(id);if(m==world.voxel_materials.end())continue;
+            for(uint32_t role=0;role<3;++role){auto a=world.arrays.find(m->second.arrays[role]);if(a!=world.arrays.end())images[k*3+role].imageView=a->second.view;}
+            if(world.voxel_resident_stamps[slot_index][k]!=m->second.stamp&&m->second.host.size()==30720){std::memcpy(static_cast<uint8_t*>(constants.mapped)+uint64_t(k)*30720,m->second.host.data(),30720);world.voxel_resident_stamps[slot_index][k]=m->second.stamp;}}
+        check(vmaFlushAllocation(allocator,constants.memory,0,VK_WHOLE_SIZE),"flush voxel resident constants");
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};w.dstSet=set;w.dstBinding=129;w.descriptorCount=uint32_t(images.size());w.descriptorType=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;w.pImageInfo=images.data();vkUpdateDescriptorSets(device,1,&w,0,nullptr);
+        world_write_buffer(set,130,constants,bytes,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+        world.voxel_resident_versions[slot_index]=world.voxel_bindless_version;}
+    auto& stream=world.voxel_resident_streams[slot_index];const uint64_t bytes=cur.voxel_resident_commands.size()*sizeof(WorldIndirectPlan::Command);
+    world_buffer(stream,bytes,VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);std::memcpy(stream.mapped,cur.voxel_resident_commands.data(),bytes);
+    check(vmaFlushAllocation(allocator,stream.memory,0,bytes),"flush voxel resident commands");
+    world_write_buffer(set,128,slot.objects,slot.objects.bytes,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    voxel_resident_frame=true;
+}
+// Records the resident buckets: one indirect draw per bucket (split at maxDrawIndirectCount). Set 0 is any voxel draw's
+// material set (frame, samplers, random texture; the twin reads no per-draw material from it). A G-buffer pass other
+// than the twins' three targets, or a missing twin, records the same parts through the per-draw path.
+std::atomic<uint32_t> voxel_resident_calls{0},voxel_resident_parts{0},voxel_resident_fallbacks{0};
+uint32_t record_voxel_resident(VkCommandBuffer cmd,WorldSlot& slot,uint32_t color_count){
+    if(!voxel_resident_frame)return 0;const auto& cur=world.current();
+    bool twins=color_count==3;for(const auto& b:cur.voxel_resident_buckets)twins=twins&&b.pipeline<world.pipelines.size()&&world.pipelines[b.pipeline].indexed&&!world.pipelines[b.pipeline].velocity;
+    frame_mark("gbuffer voxels");
+    if(!twins){voxel_resident_fallbacks.fetch_add(1,std::memory_order_relaxed);
+        std::vector<uint32_t> selection(cur.voxel_resident_draws);std::sort(selection.begin(),selection.end());
+        return record_world_selection(cmd,slot,selection,-1).commands;}
+    const VkDescriptorSet material=cur.materials[cur.voxel_resident_set_draw];const uint32_t zero[2]{0,0};
+    vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,world.voxel_indexed_layout,0,1,&material,2,zero);
+    vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,world.voxel_indexed_layout,3,1,&world.voxel_resident_sets[slot_index],0,nullptr);
+    uint32_t calls=0;VkPipeline bound=VK_NULL_HANDLE;VkBuffer vb=VK_NULL_HANDLE,ib=VK_NULL_HANDLE;
+    for(int pass=0;pass<2;++pass)for(const auto& b:cur.voxel_resident_buckets){if(b.early!=(pass==0)||!b.count)continue;
+        const auto& p=world.pipelines[b.pipeline];VkPipeline handle=b.early&&p.indexed_early?p.indexed_early:p.indexed;
+        if(handle!=bound){vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,handle);bound=handle;}
+        if(vb!=b.vertices){const VkDeviceSize at0=0;vkCmdBindVertexBuffers(cmd,0,1,&b.vertices,&at0);vb=b.vertices;}
+        if(ib!=b.indices){vkCmdBindIndexBuffer(cmd,b.indices,0,VK_INDEX_TYPE_UINT32);ib=b.indices;}
+        for(uint32_t done=0;done<b.count;){uint32_t part=std::min(b.count-done,world.indirect_limit);
+            vkCmdDrawIndexedIndirect(cmd,world.voxel_resident_streams[slot_index].handle,uint64_t(b.first+done)*sizeof(WorldIndirectPlan::Command),part,sizeof(WorldIndirectPlan::Command));done+=part;++calls;}
+        geometry_note_execution(b.pipeline);}
+    voxel_resident_calls.fetch_add(calls,std::memory_order_relaxed);voxel_resident_parts.fetch_add(uint32_t(cur.voxel_resident_commands.size()),std::memory_order_relaxed);
+    return calls;
 }
 struct GeometryRecordCounts{uint32_t commands{},groups{},packets{};};
 bool voxel_page_draws=env_flag("SE_VULKAN_VOXEL_PAGE_DRAWS",true);
@@ -561,6 +620,8 @@ void start_old_main_ahead(WorldSlot& slot){
     record_count("old main ahead workers",double(started));
 }
 void record_old_main(VkCommandBuffer cmd,WorldSlot& slot,uint32_t phase,const VkRenderingInfo* resume=nullptr){
+    // Resident voxel buckets lead their stock phase (OLD, non-decal), inline before its recorded secondaries.
+    if(phase==0&&voxel_resident_frame)performance.main_commands+=record_voxel_resident(cmd,slot,resume?resume->colorAttachmentCount:3u);
     auto& ahead=old_main_ahead[phase];
     if(ahead.active){ahead.active=false;if(old_main_voxels(ahead.entries))frame_mark("gbuffer voxels");cpu_lap("old main ahead wait");ahead.jobs.wait();
         if(resume&&resume->colorAttachmentCount==ahead.color_count&&resume->pDepthAttachment&&resume->pDepthAttachment->imageView){
@@ -1024,7 +1085,7 @@ void render_world(){
     if(parallel_prepare&&order.size()>=1024&&shadow_count>1)sevk_jobs::parallel_for(sevk_jobs::Upload,sevk_jobs::Priority::High,shadow_count,shadow_count,casters_for);
     else for(uint32_t c=0;c<shadow_count;c++)casters_for(c);
     cpu_lap("prepare indirect");prepare_world_indirect();
-    cpu_lap("prepare voxel indexed");prepare_voxel_indexed(slot);
+    cpu_lap("prepare voxel indexed");prepare_voxel_indexed(slot);prepare_voxel_resident(slot);
     // CPU fade dependencies must reach GPU conditional view flags before the
     // selector dispatch. Both paths now observe this frame's immutable inputs.
     cpu_lap("prepare spot fades");update_spot_fade_dependencies(slot,object_offsets,instance_offsets);
@@ -1078,6 +1139,9 @@ void render_world(){
     }
     if(gpu_pass.pool)frame_mark("gbuffer new main");else cpu_lap("gbuffer new main");if(world_new_main_ordered())record_new_main(cmd,slot,&r);
     cpu_lap("gbuffer counters");for(uint32_t i:world.current().main_selection)main_packet(i,false);
+    if(voxel_resident_frame){const uint32_t calls=voxel_resident_calls.exchange(0),parts=voxel_resident_parts.exchange(0);voxels.stats.indexed_runs_total+=calls;voxels.stats.indexed_draws_total+=parts;
+        world.voxel_draws+=parts;voxel_frame=voxel_frame||parts>0;{uint64_t indices=0;for(const auto& c:world.current().voxel_resident_commands)indices+=c.indexCount;voxel_main_indices+=indices;}
+        record_count("voxel resident calls",double(calls));record_count("voxel resident parts",double(parts));record_count("voxel resident fallbacks",double(voxel_resident_fallbacks.exchange(0)));}
     if(voxel_indexed_frame){const uint32_t runs=voxel_indexed_runs.exchange(0),merged=voxel_indexed_draws.exchange(0);voxels.stats.indexed_runs_total+=runs;voxels.stats.indexed_draws_total+=merged;
         record_count("voxel indexed runs",double(runs));record_count("voxel indexed draws",double(merged));record_count("voxel indexed fallbacks",double(voxel_indexed_fallbacks.exchange(0)));}
     if(main_stats)vkCmdEndQuery(cmd,gpu_pass.stats,slot_index);

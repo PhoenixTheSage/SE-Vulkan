@@ -21,6 +21,7 @@ public sealed class VulkanShaderRequest
     public string HbaoBaseModule { get; set; }
     public List<ShaderDependency> HbaoBaseDependencies { get; set; }
     public bool VoxelIndexed { get; set; }
+    public bool VoxelResident { get; set; }
     public string VoxelIndexedBaseModule { get; set; }
     public List<ShaderDependency> VoxelIndexedBaseDependencies { get; set; }
     public ShaderSourceGeneration SourceGeneration { get; set; }

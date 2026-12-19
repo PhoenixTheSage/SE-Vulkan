@@ -14,8 +14,22 @@ void upload_voxel_array(uint64_t id,uint32_t width,uint32_t height,uint32_t form
 }
 void set_voxel_material(uint64_t id,const void* constants,uint32_t bytes,const uint64_t* arrays,uint64_t random){
     if(recording || !id || !constants || bytes!=30720 || !arrays || (random && !textures.count(random)))throw std::runtime_error("invalid voxel material constants");for(uint32_t i=0;i<3;++i)if(!world.arrays.count(arrays[i]))throw std::runtime_error("missing voxel array");
-    VoxelMaterial m{};m.constants=make_buffer(bytes,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,true);std::memcpy(m.constants.mapped,constants,bytes);try{check(vmaFlushAllocation(allocator,m.constants.memory,0,bytes),"flush voxel material constants");}catch(...){destroy_buffer(m.constants);throw;}std::copy(arrays,arrays+3,m.arrays);m.random=random;
+    VoxelMaterial m{};m.constants=make_buffer(bytes,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,true);std::memcpy(m.constants.mapped,constants,bytes);try{check(vmaFlushAllocation(allocator,m.constants.memory,0,bytes),"flush voxel material constants");}catch(...){destroy_buffer(m.constants);throw;}std::copy(arrays,arrays+3,m.arrays);m.random=random;if(world.voxel_resident_requested){m.host.assign(static_cast<const uint8_t*>(constants),static_cast<const uint8_t*>(constants)+bytes);m.stamp=++world.voxel_material_stamp;}
     auto it=world.voxel_materials.find(id);if(it!=world.voxel_materials.end()){Mesh old{};old.vertices=it->second.constants;retired.push_back({next_completion,{},old});it->second=m;recycle_cached_voxel(id);}else world.voxel_materials.emplace(id,m);
+    voxel_bindless_assign(id);
+}
+// Resident voxel main view (SE_VULKAN_VOXEL_BINDLESS=1): a material group keeps one bindless slot while it lives; a
+// replacement keeps its slot. The cell emission job reads the slot table, so it is joined first. Prepared world
+// slots copy the table when its version moves (prepare_voxel_resident).
+void voxel_bindless_assign(uint64_t id){
+    if(!world.voxel_resident_requested)return;settle_cells();
+    if(world.voxel_bindless_slots.count(id)){++world.voxel_bindless_version;return;}
+    for(uint32_t k=0;k<world.voxel_bindless_ids.size();++k)if(!world.voxel_bindless_ids[k]){world.voxel_bindless_ids[k]=id;world.voxel_bindless_slots.emplace(id,k);++world.voxel_bindless_version;return;}
+    record_count("voxel resident slots exhausted",1.0);
+}
+void voxel_bindless_release(uint64_t id){
+    if(!world.voxel_resident_requested)return;auto it=world.voxel_bindless_slots.find(id);if(it==world.voxel_bindless_slots.end())return;settle_cells();
+    world.voxel_bindless_ids[it->second]=0;world.voxel_bindless_slots.erase(it);++world.voxel_bindless_version;
 }
 void init_voxel_copy(){
     if(world.copy_layout)return;

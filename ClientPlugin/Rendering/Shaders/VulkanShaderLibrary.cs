@@ -122,10 +122,10 @@ public sealed class VulkanShaderLibrary
             GpuOpaqueBaseDependencies=sourceHashes.Select(p=>new ShaderDependency{Path=p.Key,Sha256=p.Value}).ToList()};
     }
     // Voxel draw-index twin of a stock voxel variant (VoxelIndexedShaderAdapter).
-    public VulkanShaderRequest VoxelIndexedRequest(string variantId){
+    public VulkanShaderRequest VoxelIndexedRequest(string variantId,bool resident=false){
         var original=Load(variantId);var variant=variants[variantId];
         return new VulkanShaderRequest{SourcePath=ResolveInside(contentDirectory,variant.Source),ContentDirectory=contentDirectory,Profile=variant.Profile,EntryPoint=variant.Entry,
-            Defines=new Dictionary<string,string>(variant.Defines,StringComparer.Ordinal),VoxelIndexed=true,VoxelIndexedBaseModule=original.Layout.SpirvSha256,
+            Defines=new Dictionary<string,string>(variant.Defines,StringComparer.Ordinal),VoxelIndexed=true,VoxelResident=resident,VoxelIndexedBaseModule=original.Layout.SpirvSha256,
             VoxelIndexedBaseDependencies=sourceHashes.Select(p=>new ShaderDependency{Path=p.Key,Sha256=p.Value}).ToList()};
     }
     public VulkanShaderRequest HbaoBorderRequest(string variantId){

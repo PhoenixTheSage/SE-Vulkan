@@ -10,13 +10,15 @@ using var compiler=VulkanShaderCompiler.CreateBundled(Path.Combine(output,"Cache
 var results=new List<object>();
 // --voxel-indexed: the voxel G-buffer draw-index twins (20, 21) of every quality tier read the Object block from set 3
 // binding 128 and carry its offset to the pixel stage, and the stock layout has the offsets the adapter hard-codes.
-if(args.Contains("--voxel-indexed")){
+// --voxel-resident: the bindless twins additionally read material arrays (set 3 binding 129) and the material
+// constants (binding 130) instead of set 0's 6 and 138-143, and carry the material group to the pixel stage.
+if(args.Contains("--voxel-indexed")||args.Contains("--voxel-resident")){bool resident=args.Contains("--voxel-resident");
     var tiers=new[]{VoxelShaderVariants.Materials}.Concat(VoxelShaderVariants.Quality).ToArray();int stages=0;
     foreach(var tier in tiers)foreach(var spec in tier.Where(t=>t.Id==20||t.Id==21)){
-        VoxelIndexedShaderAdapter.Verify(library.Load(spec.Vertex).Layout);
+        VoxelIndexedShaderAdapter.Verify(library.Load(spec.Vertex).Layout);if(resident)VoxelIndexedShaderAdapter.VerifyMaterials(library.Load(spec.Pixel).Layout);
         foreach(var (variant,stage) in new[]{(spec.Vertex,"Vertex"),(spec.Pixel,"Pixel")}){
-            var request=library.VoxelIndexedRequest(variant);var result=batch.Compile(request);var m=result.Metadata;
-            if(m.SourceTransform!=VoxelIndexedShaderAdapter.Contract||m.BaseSpirvSha256!=request.VoxelIndexedBaseModule)throw new Exception("voxel indexed provenance missing");
+            var request=library.VoxelIndexedRequest(variant,resident);var result=batch.Compile(request);var m=result.Metadata;
+            if(m.SourceTransform!=VoxelIndexedShaderAdapter.ContractFor(request)||m.BaseSpirvSha256!=request.VoxelIndexedBaseModule)throw new Exception("voxel indexed provenance missing");
             if(m.Descriptors.Any(d=>d.Set==0&&d.Binding==2))throw new Exception($"{spec.Id} {stage} still binds the Object uniform block");
             if(!m.Descriptors.Any(d=>d.Set==3&&d.Binding==128))throw new Exception($"{spec.Id} {stage} lacks the set 3 object buffer");
             if(m.Descriptors.Any(d=>d.Set!=0&&d.Set!=3))throw new Exception($"{spec.Id} {stage} binds outside sets 0 and 3");
@@ -25,7 +27,10 @@ if(args.Contains("--voxel-indexed")){
             if(extra.Length>0)throw new Exception($"{spec.Id} {stage} binds set 0 resources the stock module does not: {string.Join(",",extra)}");
             bool flat=m.Interface.Any(i=>i.Name.EndsWith("SEVK_OBJECT")&&i.Direction==(stage=="Vertex"?"Output":"Input")&&i.Flat);
             if(!flat)throw new Exception($"{spec.Id} {stage} lacks the flat SEVK_OBJECT varying");
-            Console.WriteLine($"PASS voxel indexed {spec.Id} {stage} {variant.Substring(0,8)} set3 objects, flat offset");stages++;}}
+            if(resident){bool group=m.Interface.Any(i=>i.Name.EndsWith("SEVK_GROUP")&&i.Direction==(stage=="Vertex"?"Output":"Input")&&i.Flat);if(!group)throw new Exception($"{spec.Id} {stage} lacks the flat SEVK_GROUP varying");
+                if(stage=="Pixel"){if(m.Descriptors.Any(d=>d.Set==0&&(d.Binding==6||(d.Binding>=138&&d.Binding<=143))))throw new Exception($"{spec.Id} pixel still reads per-draw voxel materials");
+                    if(!m.Descriptors.Any(d=>d.Set==3&&d.Binding==129)||!m.Descriptors.Any(d=>d.Set==3&&d.Binding==130))throw new Exception($"{spec.Id} pixel lacks the bindless material bindings");}}
+            Console.WriteLine($"PASS voxel {(resident?"resident":"indexed")} {spec.Id} {stage} {variant.Substring(0,8)} set3 objects, flat offset");stages++;}}
     batch.VerifyBatchToolchain();Console.WriteLine($"Validated {stages} voxel indexed stages");return;
 }
 var work=NativePassShaderVariants.Materials.SelectMany(s=>new[]{(Kind:"NEW",s.Id,Stage:"Vertex",Variant:s.Vertex),(Kind:"NEW",s.Id,Stage:"Pixel",Variant:s.Pixel)})

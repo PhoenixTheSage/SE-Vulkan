@@ -93,7 +93,10 @@ class Program
         // SE_VULKAN_VOXEL_INDEXED=1: resident cells draw through the draw-index twins while packets keep the per-draw
         // path, so every resident-versus-packet pixel check below compares the two paths.
         bool indexed=NativeBackend.VoxelIndexedRequested;ulong IndexedRuns()=>backend.GetVoxelCellStats().IndexedRunsTotal;ulong IndexedDraws()=>backend.GetVoxelCellStats().IndexedDrawsTotal;
-        if(indexed)Check(backend.VoxelIndexedStatus=="tier 2 active","voxel draw-index twins install for the high tier: "+backend.VoxelIndexedStatus);
+        // SE_VULKAN_VOXEL_BINDLESS=1: the twins are bindless and resident main-view cells draw from resident per-part
+        // commands, one indirect draw per bucket, across material groups.
+        bool residentMode=NativeBackend.VoxelResidentRequested;
+        if(indexed)Check(backend.VoxelIndexedStatus==(residentMode?"tier 2 resident active":"tier 2 active"),"voxel draw-index twins install for the high tier: "+backend.VoxelIndexedStatus);
         ulong runsBefore=IndexedRuns();
         Check(RenderResident().SequenceEqual(single),"a resident single-material cell draws the packet path's exact pixels");
         if(indexed)Check(IndexedRuns()==runsBefore+1,"the resident cell drew through one indirect run");
@@ -128,6 +131,34 @@ class Program
             Check(IndexedRuns()==runs+1&&IndexedDraws()==draws+3,$"three same-material cells merge into one indirect run ({IndexedRuns()-runs} runs, {IndexedDraws()-draws} draws)");
             Check(merged.SequenceEqual(perDraw),"the merged run draws the per-draw packets' exact pixels");
             for(int c=0;c<3;++c)backend.RemoveVoxelCell(3000+(ulong)c);RenderResident(commit:false);
+            if(residentMode)
+            {
+                // A second material group (same arrays, each material sampling the next one's layers): cells of both
+                // groups share one indirect draw, and match the per-draw packets with their own material sets.
+                byte[] other=(byte[])constants.Clone();
+                for(int material=0;material<3;++material)for(int level=0;level<3;++level)for(int role=0;role<6;++role)
+                    Buffer.BlockCopy(BitConverter.GetBytes(((material+1)%3)*6+level*2+(role%2)),0,other,material*240+144+32*level+role*4,4);
+                backend.SetVoxelMaterial(105,other,new ulong[]{100,101,102});
+                NativeBackend.WorldRecipe second=null;second=backend.EnsureWorldRecipe(ref second,20,104,105,0,0,0,VoxelObjectConstants.Size(backend.WorldLayouts[20]));
+                var groups=new[]{103UL,105UL,103UL};
+                byte[] Mixed(bool resident)
+                {
+                    backend.BeginPacketCollection();
+                    for(int c=0;c<3;++c)
+                    {
+                        if(resident){backend.CommitVoxelCell(3100+(ulong)c,new List<NativeVoxelPart>{new NativeVoxelPart{Recipe=(groups[c]==103?shared:second).NativeHandle,Layout=0}});
+                            ref var r=ref backend.AddVoxelRecord();VulkanVoxels.FillRecord(ref r,3100+(ulong)c,places[c],Vector3D.Zero,0,0,null,default);r.Flags=512u;r.Cascades=0xFF;r.Radius=-1;}
+                        else backend.AddWorldPacket(20,104,groups[c],0,0,0,VulkanVoxelMaterials.Object(backend.WorldLayouts[20],places[c],Vector3D.Zero,0,0,null,default),null,1,512u);
+                    }
+                    backend.SetShadowCascades(Array.Empty<float>(),Array.Empty<float>());
+                    backend.QueueWorld(WorldConstants.Frame(backend.WorldFrameLayout,MatrixD.Identity,projection,64,64,light),NativeBackend.MatrixValues(projection),NativeBackend.MatrixValues(MatrixD.Invert(projection)));Check(backend.BeginFrame(projection,Vector3.Forward,Vector3.One,Vector3.Zero,Color.Black),"mixed-group frame begins");backend.RequestReadback();backend.EndFrame();return backend.Readback(64,64);
+                }
+                byte[] mixedPerDraw=Mixed(false);Check(!mixedPerDraw.SequenceEqual(perDraw),"the second material group changes the per-draw pixels");
+                runs=IndexedRuns();draws=IndexedDraws();byte[] mixedResident=Mixed(true);
+                Check(IndexedRuns()==runs+1&&IndexedDraws()==draws+3,$"cells of two material groups share one indirect draw ({IndexedRuns()-runs} draws, {IndexedDraws()-draws} parts)");
+                Check(mixedResident.SequenceEqual(mixedPerDraw),"the bindless draw matches the per-draw material sets' exact pixels");
+                for(int c=0;c<3;++c)backend.RemoveVoxelCell(3100+(ulong)c);RenderResident(commit:false);
+            }
         }
         // Defined commits: stage B keeps or registers each part's recipe from its definition.
         Check(backend.VoxelDefinedCommitsAvailable,"defined voxel cell commits are available");

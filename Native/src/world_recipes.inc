@@ -18,7 +18,12 @@ void update_recipe_dependencies(WorldRecipe& r){
     else for(auto id:{r.packet.color,r.packet.normal,r.packet.extensions,r.packet.alpha})add(0,id);
 }
 void brief_recipe(const WorldRecipe& r){if(r.index==UINT32_MAX)return;if(world.recipe_brief.size()<=r.index)world.recipe_brief.resize(size_t(r.index)+1);auto& b=world.recipe_brief[r.index];
-    b.generation=r.generation;b.object_bytes=r.packet.object_bytes;b.alive=r.alive;b.valid=r.valid;b.instanced=world.pipelines[r.packet.pipeline].type>=2;b.decal=world_blended_decal(r.packet.pipeline);}
+    b.generation=r.generation;b.object_bytes=r.packet.object_bytes;b.alive=r.alive;b.valid=r.valid;b.instanced=world.pipelines[r.packet.pipeline].type>=2;b.decal=world_blended_decal(r.packet.pipeline);
+    // Resident voxel command: built when the recipe validates (its geometry is final then), read by every emission.
+    b.vx_resident=false;
+    if(world.voxel_resident_requested&&r.alive&&r.valid&&r.geometry&&world_voxel(r.packet.pipeline)){const auto& m=*r.geometry;auto slot=world.voxel_bindless_slots.find(r.packet.color);
+        if(slot!=world.voxel_bindless_slots.end()&&m.vertex_stride&&m.vertex_offset%m.vertex_stride==0&&m.index_offset%4==0&&m.vertex_offset/m.vertex_stride<=uint64_t(INT32_MAX)&&m.index_offset/4<=UINT32_MAX){
+            b.vx_resident=true;b.vx_group=uint8_t(slot->second);b.vx_pipeline=uint16_t(r.packet.pipeline);b.vx_count=m.index_count;b.vx_first=uint32_t(m.index_offset/4);b.vx_vertex=int32_t(m.vertex_offset/m.vertex_stride);b.vx_vertices=m.vertices.handle;b.vx_indices=m.indices.handle;}}}
 void invalidate_world_recipes(uint32_t kind,uint64_t id,bool retire=false,bool settle=true){if(settle)settle_cells();
     pass_scene.scene.invalidate_dependency(kind,id);
     if(kind==0&&opaque_reference.initialized&&std::find(opaque_reference.material_ids.begin(),opaque_reference.material_ids.end(),id)!=opaque_reference.material_ids.end())opaque_reference.materials_dirty={true,true};
@@ -138,7 +143,7 @@ void queue_world_recipes(const void* frame,uint32_t frame_bytes,const float* pro
     // Switching off object retention clears per-slot versions that recording may be using.
     if(world.retained_objects)wait_for_recording_end();
     begin_next_submission();
-    world.current().queued=false;world.current().draws.clear();world.current().voxel_commands.clear();world.current().voxel_run_end.clear();
+    world.current().queued=false;world.current().draws.clear();world.current().voxel_commands.clear();world.current().voxel_run_end.clear();world.current().voxel_resident_commands.clear();world.current().voxel_resident_draws.clear();world.current().voxel_resident_buckets.clear();
     world.current().recipe_stats=SevkRecipeStats{sizeof(SevkRecipeStats),SEVK_ABI_VERSION,1,count,world.recipe_registered,0,0,0,world.recipe_live,world.recipe_retired};
     world.current().queue_work=SevkQueueWorkStats{sizeof(SevkQueueWorkStats),SEVK_ABI_VERSION};world.current().queue_work.workers=1;
     world.current().validation_stats=SevkQueueValidationStats{sizeof(SevkQueueValidationStats),SEVK_ABI_VERSION,world.texture_validation_cache?1u:0u};
