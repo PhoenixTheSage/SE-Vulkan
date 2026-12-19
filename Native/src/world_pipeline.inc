@@ -272,12 +272,27 @@ void init_world_voxel_indexed(uint32_t id,const void* vertex,uint64_t vb,const v
     if(!world.indirect_supported)throw std::runtime_error("voxel indexed twins need multiDrawIndirect and drawIndirectFirstInstance");
     if(!post.geometry.empty()&&post.geometry[2*id+1].generation)throw std::runtime_error("voxel pipeline is guest-owned");
     auto& live=world.pipelines[id];if(!live.handle||live.velocity)throw std::runtime_error("voxel indexed twin needs a live stock pipeline without velocity");
-    wait(next_completion);init_voxel_indexed_layout();
+    wait(next_completion);install_voxel_twin(id,vertex,vb,pixel,pb);
+    auto bytes=[](const void* data,uint64_t n){auto* b=static_cast<const uint8_t*>(data);return std::vector<uint8_t>(b,b+n);};
+    world.voxel_twin_vertex[id-20]=bytes(vertex,vb);world.voxel_twin_pixel[id-20]=bytes(pixel,pb);
+}
+// Builds the twin (and its early-depth twin) and installs it on the live pipeline, destroying any previous twin; the
+// caller has waited for the GPU or knows the live pipeline has no twin in flight.
+void install_voxel_twin(uint32_t id,const void* vertex,uint64_t vb,const void* pixel,uint64_t pb){
+    auto& live=world.pipelines[id];init_voxel_indexed_layout();
     uint32_t fade=world.distance_fade_at;auto twin=build_world_pipeline(id,vertex,vb,pixel,pb,fade,true);
     if(live.early){std::vector<uint32_t> patched;if(spirv_with_early_tests(pixel,pb,patched)){uint32_t early_fade=world.distance_fade_at;
         try{auto early=build_world_pipeline(id,vertex,vb,patched.data(),patched.size()*4,early_fade,true);twin.early=early.handle;early.handle=VK_NULL_HANDLE;world_destroy_pipeline(early);}catch(...){world_destroy_pipeline(twin);throw;}}}
     if(live.indexed)vkDestroyPipeline(device,live.indexed,nullptr);if(live.indexed_early)vkDestroyPipeline(device,live.indexed_early,nullptr);
     live.indexed=twin.handle;live.indexed_early=twin.early;twin.handle=twin.early=VK_NULL_HANDLE;world_destroy_pipeline(twin);
+}
+// A stock-restore geometry generation (a pack owner unregistered) replaced voxel pipeline 20 or 21 with a fresh stock
+// build that has no twin: reinstall the last twin so resident cells return to the draw-index path. A failure leaves the
+// per-draw path.
+void restore_voxel_twin(uint32_t id){
+    if((id!=20&&id!=21)||world.voxel_twin_pixel[id-20].empty())return;auto& live=world.pipelines[id];if(!live.handle||live.velocity||live.indexed)return;
+    const auto& vs=world.voxel_twin_vertex[id-20];const auto& ps=world.voxel_twin_pixel[id-20];
+    try{install_voxel_twin(id,vs.data(),vs.size(),ps.data(),ps.size());}catch(const std::exception&){}
 }
 struct GeometryRange{uint32_t page;VkDeviceSize offset;VmaVirtualAllocation allocation;};
 GeometryRange allocate_geometry(std::vector<GeometryPage>& pages,uint64_t bytes,uint32_t unit,VkBufferUsageFlags usage){

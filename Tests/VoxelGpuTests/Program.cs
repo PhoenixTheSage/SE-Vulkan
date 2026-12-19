@@ -157,6 +157,16 @@ class Program
                 runs=IndexedRuns();draws=IndexedDraws();byte[] mixedResident=Mixed(true);
                 Check(IndexedRuns()==runs+1&&IndexedDraws()==draws+3,$"cells of two material groups share one indirect draw ({IndexedRuns()-runs} draws, {IndexedDraws()-draws} parts)");
                 Check(mixedResident.SequenceEqual(mixedPerDraw),"the bindless draw matches the per-draw material sets' exact pixels");
+                // Quality switches: each tier installs its own bindless twins, and the bindless draw keeps matching that
+                // tier's per-draw pixels; back at high, the first frame matches again.
+                foreach(var quality in new[]{MyRenderQualityEnum.LOW,MyRenderQualityEnum.NORMAL,MyRenderQualityEnum.HIGH})
+                {
+                    backend.SetVoxelShaderQuality(quality);int tier=quality==MyRenderQualityEnum.LOW?0:quality==MyRenderQualityEnum.NORMAL?1:2;
+                    Check(backend.VoxelIndexedStatus=="tier "+tier+" resident active","bindless twins install for tier "+tier+": "+backend.VoxelIndexedStatus);
+                    byte[] tierPerDraw=Mixed(false);runs=IndexedRuns();draws=IndexedDraws();byte[] tierResident=Mixed(true);
+                    Check(IndexedRuns()==runs+1&&IndexedDraws()==draws+3&&tierResident.SequenceEqual(tierPerDraw),$"tier {tier}: two material groups draw in one bindless call with the per-draw pixels ({IndexedRuns()-runs} draws)");
+                    if(tier==2)Check(tierResident.SequenceEqual(mixedResident),"returning to high restores the first bindless frame's pixels");
+                }
                 for(int c=0;c<3;++c)backend.RemoveVoxelCell(3100+(ulong)c);RenderResident(commit:false);
             }
         }

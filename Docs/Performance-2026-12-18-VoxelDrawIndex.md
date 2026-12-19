@@ -174,10 +174,56 @@ A first batch was discarded. Its off arm set the new variable's original name,
 draw/pipeline/geometry/constants", the failure last seen on 2026-12-14 with that setting). The new
 switch was renamed and the batch rerun with the off arm unset.
 
-**Toward a default.** Before turning it on: a GPU-timed pair, a velocity frame (DLSS/Anomaly) to
-confirm the fallback, an asteroid-field scene (many groups; 128 slots), and quality-tier switches
-in game. The next step on the same structure is `vkCmdDrawIndexedIndirectCount` with GPU culling
-of resident parts, which would also take cascades off the per-draw path.
+**Default checks (2026-12-19, later the same day).**
+
+- **Velocity fallback.** `Tests/GuestDepthGpuTests --voxel-owners-only` with
+  `SE_VULKAN_VOXEL_BINDLESS=1` (52 checks, zero validation errors):
+  - On a stock frame, a resident cell draws through the bindless main view with the packet's
+    exact colour and motion.
+  - With a velocity-aware voxel owner registered, the same cell falls back to the per-draw path
+    (no indirect draws) and matches the owner's colour and motion.
+  - After unregistering, the cell returns to the bindless view. This check found a bug:
+    Anomaly's stock-restore generation rebuilds pipelines 20/21 without their draw-index twins, so
+    resident cells stayed per-draw until the next quality switch. The indexed prototype had the
+    same bug. Native now keeps the last twin modules (`init_world_voxel_indexed`) and reinstalls
+    them when a stock-restore geometry generation activates (`restore_voxel_twin`).
+  - The lane passes in all modes: 37 checks with the indexed prototype, 37 with neither set.
+- **Quality tiers.** `Tests/VoxelGpuTests` (122 checks with the variable set) switches Low →
+  Normal → High. Each tier installs its own bindless twins ("tier N resident active"), two material
+  groups draw in one call with that tier's per-draw pixels, and returning to High restores the
+  first frame's pixels.
+- **Slots.** A new `voxel bindless groups` counter in the recording report shows **1** group in
+  use across Pertam and the asteroid field: every voxel material shares one atlas group, so the
+  128-slot limit is not a practical concern in stock content.
+- **GPU-timed batch.** Interleaved runs flew rock-hold, rock-150, rock-600 and then planet-1500,
+  with `SE_VULKAN_GPU_PASS_TIMING` and `SE_VULKAN_RECORD_TIMING` on planet-1500:
+
+| | on | off | on | off |
+|---|---|---|---|---|
+| planet-1500 p50 | 2.61 ms | 2.97 ms | 2.65 ms | 2.94 ms |
+| GPU frame (planet-1500) | 1.576 ms | 1.491 ms | 1.574 ms | 1.488 ms |
+| GPU "gbuffer voxels" mark | 0.642 ms | 0.565 ms | — | — |
+| Vertex / fragment invocations (main geometry) | 379k / 1.286M | 388k / 1.282M | | |
+| Recording-thread laps | 1.85 ms | 2.60 ms | 1.85 ms | 2.55 ms |
+| rock-hold p50 | 2.78 | 2.78 | 2.79 | 2.77 |
+| rock-150 p50 | 1.83 | 1.83 | 1.81 | 1.81 |
+| rock-600 p50 | 1.73 | 1.79 | 1.77 | 1.82 |
+
+GPU timing makes the recording thread slower in both arms, which widens the CPU gap: 0.7 ms
+here against 0.28 ms without GPU timing. The asteroid legs are neutral to slightly better. The
+cost: **the GPU frame grows about 0.085 ms (6%)**, all of it in the voxel G-buffer, with the same
+geometry (vertex and fragment invocations match). So the bindless twin's shading costs more. The
+likely cause is that the 30 KB material block moved from a uniform buffer (cbuffer `b6`) to a
+`ByteAddressBuffer`, so every triplanar material read leaves the constant path. Not confirmed.
+CPU-bound frames (this planet flight) win; GPU-bound frames (planet hold, about 1.6 ms GPU-bound)
+would lose about 0.08 ms.
+
+**Verdict.** It stays opt-in. Next: bind the constants as an array of 128 uniform buffers, one
+30,720-byte block per slot (`ConstantBuffer<...> sevk_voxel_materials[128]`, indexed by the
+dynamically uniform group). This keeps the constant path inside the 64 KB range limit. Then rerun
+this GPU-timed pair. If the GPU cost goes away, the path can become the default. After that comes
+`vkCmdDrawIndexedIndirectCount` with GPU culling of resident parts, which would also take
+cascades off the per-draw path.
 
 ## Stress scenes
 

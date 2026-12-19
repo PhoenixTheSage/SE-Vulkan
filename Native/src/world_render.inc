@@ -1141,7 +1141,7 @@ void render_world(){
     cpu_lap("gbuffer counters");for(uint32_t i:world.current().main_selection)main_packet(i,false);
     if(voxel_resident_frame){const uint32_t calls=voxel_resident_calls.exchange(0),parts=voxel_resident_parts.exchange(0);voxels.stats.indexed_runs_total+=calls;voxels.stats.indexed_draws_total+=parts;
         world.voxel_draws+=parts;voxel_frame=voxel_frame||parts>0;{uint64_t indices=0;for(const auto& c:world.current().voxel_resident_commands)indices+=c.indexCount;voxel_main_indices+=indices;}
-        record_count("voxel resident calls",double(calls));record_count("voxel resident parts",double(parts));record_count("voxel resident fallbacks",double(voxel_resident_fallbacks.exchange(0)));}
+        record_count("voxel resident calls",double(calls));record_count("voxel resident parts",double(parts));record_count("voxel resident fallbacks",double(voxel_resident_fallbacks.exchange(0)));record_count("voxel bindless groups",double(std::atomic_ref<uint32_t>(world.voxel_bindless_used).load(std::memory_order_relaxed)));}
     if(voxel_indexed_frame){const uint32_t runs=voxel_indexed_runs.exchange(0),merged=voxel_indexed_draws.exchange(0);voxels.stats.indexed_runs_total+=runs;voxels.stats.indexed_draws_total+=merged;
         record_count("voxel indexed runs",double(runs));record_count("voxel indexed draws",double(merged));record_count("voxel indexed fallbacks",double(voxel_indexed_fallbacks.exchange(0)));}
     if(main_stats)vkCmdEndQuery(cmd,gpu_pass.stats,slot_index);

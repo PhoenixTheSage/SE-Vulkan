@@ -144,9 +144,10 @@ void post_activate_pending(){
     for(auto& entry:found->second.stages){
         if(native_extended_geometry_id(entry.first)){extended_geometry_activate(entry.first,entry.second);
         }else if(native_geometry_id(entry.first)){
-            uint32_t index=entry.first-4096;PostStage retired=std::move(post.geometry[index]);
+            uint32_t index=entry.first-4096;PostStage retired=std::move(post.geometry[index]);const bool stock_restore=!entry.second.track_geometry;
             if(index&1u){auto& live=world.pipelines[index/2];retired.geometry=live;live=entry.second.geometry;entry.second.geometry={};uint32_t pass=world_unfade(index/2);if(pass>=32&&pass<64)geometry_invalidate_shadows();}
             post.retired.emplace_back(next_completion,std::move(retired));post.geometry[index]=std::move(entry.second);
+            if((index&1u)&&stock_restore)restore_voxel_twin(index/2);
         }else if(native_oit_id(entry.first)){
             PostStage retired=std::move(post.oit);retired.pipeline=transparency.resolve;retired.other_hdr=transparency.other_hdr_resolve;retired.layout=transparency.resolve_layout;retired.pipeline_layout=transparency.resolve_pipeline_layout;post.retired.emplace_back(next_completion,std::move(retired));
             transparency.resolve=entry.second.pipeline;transparency.other_hdr_resolve=entry.second.other_hdr;transparency.resolve_layout=entry.second.layout;transparency.resolve_pipeline_layout=entry.second.pipeline_layout;

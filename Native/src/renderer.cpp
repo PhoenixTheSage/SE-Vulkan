@@ -456,10 +456,13 @@ struct WorldState {ModelState models;
     // Voxel draw-index twins: set 3 holds the frame's object buffer (sets 1 and 2 empty); one command buffer per slot.
     VkDescriptorSetLayout voxel_objects_layout{},voxel_empty_layout{};VkPipelineLayout voxel_indexed_layout{};Buffer voxel_commands[2];
     bool voxel_indexed_requested{};VkDescriptorSet voxel_objects_set{};
+    // The last installed draw-index twin modules of pipelines 20 and 21 (init_world_voxel_indexed): a stock-restore
+    // geometry generation rebuilds 20/21 without twins, and post_activate_pending reinstalls them from these.
+    std::array<std::vector<uint8_t>,2> voxel_twin_vertex,voxel_twin_pixel;
     // Resident voxel main view (SE_VULKAN_VOXEL_BINDLESS=1): bindless material groups. A voxel material id takes a
     // slot (0..127) while it lives; each world slot keeps its own set 3 (objects, the slots' arrays at binding 129 as
     // slot*3+role, their constants at binding 130) and constants copy, refreshed at prepare when the table changed.
-    bool voxel_resident_requested{};uint64_t voxel_bindless_version=1;std::unordered_map<uint64_t,uint32_t> voxel_bindless_slots;std::array<uint64_t,128> voxel_bindless_ids{};
+    bool voxel_resident_requested{};uint64_t voxel_bindless_version=1;std::unordered_map<uint64_t,uint32_t> voxel_bindless_slots;std::array<uint64_t,128> voxel_bindless_ids{};uint32_t voxel_bindless_used=0;
     VkDescriptorPool voxel_resident_pool{};VkDescriptorSet voxel_resident_sets[2]{};Buffer voxel_resident_constants[2],voxel_resident_streams[2];uint64_t voxel_resident_versions[2]{};std::array<uint64_t,128> voxel_resident_stamps[2]{};uint64_t voxel_material_stamp{};
     bool texture_validation_cache{};
     std::unordered_set<uint64_t> shadow_alpha_textures;
