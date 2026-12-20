@@ -331,7 +331,7 @@ The same runs show where motion vectors cost CPU time. Frames take about twice a
 DLSS (p50 about 5.2 ms against 2.6 ms). Almost all of that is the `object motion` lap
 (`prepare_world_history` + `render_object_motion`): 2.45-2.66 ms a frame for about 28 motion draws,
 against 0.003 ms with DLSS off. Bindless does not cause it (it is 2.45-2.47 ms with bindless off).
-Tonemap (+0.13 ms) and Anomaly's early products (+0.06 ms) add the rest. Harness:
+Tonemap (+0.13 ms) and Anomaly's early products (+0.06 ms) add the rest. Fixed on 2026-12-20 (the lap is now 0.14 ms): see `Performance-2026-12-20-DlssMotionReplay.md`. Harness:
 `Run-Isolated.ps1 -BenchmarkAnomaly <dll> -AnomalyProject <repo> -HudDlssProject <repo>
 -BenchmarkDlss <dll>`.
 

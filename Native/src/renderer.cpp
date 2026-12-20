@@ -294,8 +294,12 @@ struct OpaqueStockState {
     bool ready{};
 };
 struct IndexedMotionState {
-    struct Actor {std::array<float,12> rows{};uint32_t source_first{},source_count{},type{};float fade{};bool active{};};
-    std::unordered_map<uint64_t,Actor> actors;
+    struct Actor {uint64_t key{};std::array<float,12> rows{};uint32_t source_first{},source_count{},type{};float fade{};bool active{};};
+    // Last frame's actors by GPU-scene actor index (slots keep their index between frames); the key
+    // (owner, generation) confirms a slot still holds the same actor. Swapped, never reallocated.
+    std::vector<Actor> actors,previous_actors;std::unordered_map<uint64_t,uint32_t> moved;
+    // Per-family geometry class and distance-fade flag, rebuilt only when opaque_family_epoch or the sizes change.
+    std::vector<uint32_t> family_type;std::vector<uint8_t> family_fade;uint64_t family_epoch=UINT64_MAX;size_t family_parts{},family_batches{};
     std::shared_ptr<const std::vector<uint8_t>> sources,uploaded_sources[2];
     Buffer previous_rows[2]{},previous_sources[2]{};VkPipeline pipelines[5]{};
     uint64_t frame=UINT64_MAX,source_epoch=UINT64_MAX;
@@ -1041,6 +1045,8 @@ struct Renderer {uint32_t recipe_generation=1;
     SevkGpuOpaqueCapabilities opaque_caps{sizeof(SevkGpuOpaqueCapabilities),SEVK_ABI_VERSION};
     OpaqueReferenceState opaque_reference;
     IndexedMotionState indexed_motion;uint64_t opaque_source_epoch{};
+    // Bumped whenever GPU-scene families, parts or stock batches change (publication, append, stock registration).
+    uint64_t opaque_family_epoch{};
     OpaqueStockState opaque_stock;
     GpuResidentState gpu_resident;GpuSceneCosts gpu_scene_costs;std::mutex world_descriptor_mutex;
     bool gpu_resident_deltas=[](){auto value=std::getenv("SE_VULKAN_GPU_OPAQUE_RESIDENT_DELTAS");return value&&std::strcmp(value,"1")==0;}();

@@ -207,7 +207,7 @@ bool gpu_scene_append_families(const std::vector<gpu_scene::ResidentActor>& chan
         for(uint32_t k=0;k<families.size();k++)for(uint32_t lod=0;lod<=families[k].threshold_count;lod++)for(uint32_t role=0;role<2;role++){uint32_t at=(((first_family+k)*17+lod)*2+role)*2;words[at]=role_headers[h][0];words[at+1]=role_headers[h][1];++h;}
         std::copy(role_words.begin(),role_words.end(),words+r.role_used);
         check(vmaFlushAllocation(allocator,r.role_parts.memory,0,r.role_parts.bytes),"flush appended resident role lists");r.role_used+=uint32_t(role_words.size());}
-    r.family_inputs.insert(r.family_inputs.end(),families.begin(),families.end());r.part_inputs.insert(r.part_inputs.end(),parts.begin(),parts.end());
+    r.family_inputs.insert(r.family_inputs.end(),families.begin(),families.end());++opaque_family_epoch;r.part_inputs.insert(r.part_inputs.end(),parts.begin(),parts.end());
     r.gpu_part_inputs.insert(r.gpu_part_inputs.end(),derived.begin(),derived.end());r.part_count+=uint32_t(parts.size());
     for(auto& slot:r.slots)slot.pending_parts.emplace_back(first_part,uint32_t(parts.size()));
     r.batch_count+=uint32_t(new_batches.size());r.ranges.resize(r.batch_count,OpaqueReferenceState::Range{0,0});

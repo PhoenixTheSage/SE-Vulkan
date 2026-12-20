@@ -1129,6 +1129,10 @@ void render_world(){
     std::array<VkRenderingAttachmentInfo,7> colors{};for(uint32_t i=0;i<3;++i){colors[i].sType=VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;colors[i].imageView=world.gbuffer[i].view;colors[i].imageLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;colors[i].loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;colors[i].storeOp=VK_ATTACHMENT_STORE_OP_STORE;}
     colors[0].clearValue.color.float32[3]=1.f;
     // Admitted owners write Target3; stock pipelines leave the unused attachment untouched.
+    // Starts the indexed motion replay's actor pass on job workers under the replay's own conditions,
+    // after the cascade workers are done so it fills idle workers during GBuffer recording.
+    {bool motion_ready=false;for(auto pipeline:world.motion_pipe)motion_ready|=pipeline!=VK_NULL_HANDLE;
+        if(motion_ready&&extent.width&&extent.height&&world.gbuffer[3].view&&object_motion_wanted())begin_indexed_motion(slot);}
     bool velocity_frame=gbuffer_velocity_begin(cmd,slot);if(velocity_frame){colors[3].sType=VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;colors[3].imageView=world.motion.view;colors[3].imageLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;colors[3].loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;colors[3].storeOp=VK_ATTACHMENT_STORE_OP_STORE;colors[3].clearValue=motion_probe_clear();}
     uint32_t color_count=velocity_frame?4u:3u;
     if(velocity_frame)for(uint32_t s=0;s<3;++s){auto& c=colors[4+s];c.sType=VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;if(!(gbuffer_velocity.attachments&(1u<<s)))continue;c.imageView=world.attach[s].image.view;c.imageLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;c.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;c.storeOp=VK_ATTACHMENT_STORE_OP_STORE;color_count=5+s;}

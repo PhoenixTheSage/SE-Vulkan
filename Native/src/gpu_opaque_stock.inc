@@ -106,7 +106,7 @@ void set_opaque_stock_batches(const SevkOpaqueStockBatch* inputs,uint32_t count,
     r.gpu_part_inputs=std::move(derived);refresh_opaque_distance_fade();if(gpu_owned_inputs)for(auto& slot:r.slots)slot.pending_parts.emplace_back(0,r.part_count);
     for(uint32_t i=0;i<r.actors.size();i++)r.object_inputs.object(i,static_cast<const uint8_t*>(objects)+i*128);for(auto& version:r.versions)version=++r.revision;
     for(auto& slot:r.slots)opaque_reference_placeholder(slot.stock_objects);
-    if(s.pool)vkDestroyDescriptorPool(device,s.pool,nullptr);s.pool={};s.indexed_sets={};s.batches=std::move(batches);s.geometry=std::move(geometry);s.geometry_validated=false;s.materials_dirty={true,true};s.ready=true;r.run_plan_valid=false;r.stock_main_order={};
+    if(s.pool)vkDestroyDescriptorPool(device,s.pool,nullptr);s.pool={};s.indexed_sets={};s.batches=std::move(batches);++opaque_family_epoch;s.geometry=std::move(geometry);s.geometry_validated=false;s.materials_dirty={true,true};s.ready=true;r.run_plan_valid=false;r.stock_main_order={};
 }
 void set_opaque_stock_inputs(uint64_t mesh,const void* objects,uint32_t bytes,uint32_t old,uint32_t main,uint32_t depth){
     SevkOpaqueStockBatch batch{mesh,old,main,depth,UINT32_MAX};std::vector<uint64_t> meshes(opaque_reference.part_count,mesh);

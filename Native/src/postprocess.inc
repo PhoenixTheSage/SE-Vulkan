@@ -142,6 +142,7 @@ void post_activate_pending(){
     if(found==post.candidates.end())throw std::runtime_error("missing prepared postprocess generation");
     if(found->second.expected!=post.revision)throw std::runtime_error("stale postprocess generation revision");
     if(found->second.format!=world.hdr_format)throw std::runtime_error("postprocess generation HDR format changed");
+    ++opaque_family_epoch;// geometry owners may replace world pipelines the motion family cache read
     post.retired.reserve(post.retired.size()+found->second.stages.size()+1);gpu_owners.retired.reserve(gpu_owners.retired.size()+2);
     for(auto& entry:found->second.stages){
         if(native_extended_geometry_id(entry.first)){extended_geometry_activate(entry.first,entry.second);

@@ -101,7 +101,7 @@ void init_opaque_reference(const SevkOpaqueReferenceConfig& c,bool shared_geomet
         s.view_batches=std::getenv("SE_VULKAN_GPU_OPAQUE_VIEW_BATCHES")&&std::string(std::getenv("SE_VULKAN_GPU_OPAQUE_VIEW_BATCHES"))=="1";
         s.role_streams=std::getenv("SE_VULKAN_GPU_OPAQUE_ROLE_STREAMS")&&std::string(std::getenv("SE_VULKAN_GPU_OPAQUE_ROLE_STREAMS"))=="1";
         s.actors.assign(c.actors,c.actors+c.actor_count);s.part_inputs.assign(c.parts,c.parts+c.part_count);s.batch_count=std::max(1u,c.reserved);s.family_inputs.assign(c.families,c.families+c.family_count);
-        if(c.source_count)s.source_inputs.assign(c.source_instances,c.source_instances+c.source_count*64ull);++opaque_source_epoch;
+        if(c.source_count)s.source_inputs.assign(c.source_instances,c.source_instances+c.source_count*64ull);++opaque_source_epoch;++opaque_family_epoch;
         s.materials_checked=UINT64_MAX;s.material_ids.resize(gpu_opaque::texture_capacity);for(uint32_t t=0;t<c.material_count;t++)s.material_ids[t]=c.material_textures[t];
         s.part_count=c.part_count;s.view_count=s.view_capacity=c.view_count;s.reference_capacity=c.reference_capacity;s.draw_capacity=c.draw_capacity;s.source_count=c.source_count;
         // A publication with spare slots also leaves room for families appended in place (gpu_scene_append_families).

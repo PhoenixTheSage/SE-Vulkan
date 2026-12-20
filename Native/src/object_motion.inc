@@ -103,7 +103,10 @@ void skip_object_motion(VkCommandBuffer cmd,WorldSlot& slot){
 }
 // Previous data is copied into the fenced current slot before either history
 // consumer records commands. No submitted frame borrows another slot's buffers.
-void prepare_world_history(WorldSlot& slot){
+// Diagnostic microsecond counters for the object-motion lap (record-timing reports only).
+struct MotionUs{Renderer* self;const char* name;std::chrono::steady_clock::time_point at=std::chrono::steady_clock::now();
+    ~MotionUs(){self->record_count(name,double(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-at).count()));}};
+void prepare_world_history(WorldSlot& slot){MotionUs timer{this,"motion history us"};
     auto& previous=world.slots[(slot_index+1)%world.slots.size()];slot.history_instance_bytes=0;
     if(!slot.projections.mapped)return;
     world_buffer(slot.history_projection,64,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
@@ -119,6 +122,7 @@ void prepare_world_history(WorldSlot& slot){
     if(!required||!previous.instances.mapped)return;
     uint64_t bytes=std::min({required,previous.instance_bytes_used,uint64_t(previous.host_instances.size())});if(!bytes)return;
     world_buffer(slot.history_instances,bytes,VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    record_count("motion history bytes",double(bytes));
     std::memcpy(slot.history_instances.mapped,previous.host_instances.data(),size_t(bytes));
     check(vmaFlushAllocation(allocator,slot.history_instances.memory,0,bytes),"flush slot-owned previous instances");slot.history_instance_bytes=bytes;
 }
@@ -128,7 +132,7 @@ void render_object_motion(VkCommandBuffer cmd,WorldSlot& slot){
     if((!ready&&!written) || !extent.width || !extent.height || !world.gbuffer[3].view)return;
     ensure_motion_image();
     // GPU velocity owners prepared this frame's actor history before the GBuffer; prepare once.
-    bool indexed_ready=ready&&(gbuffer_velocity.indexed_prepared?gbuffer_velocity.indexed_ready:prepare_indexed_motion(slot));
+    bool indexed_ready;{MotionUs timer{this,"motion indexed prepare us"};indexed_ready=ready&&(gbuffer_velocity.indexed_prepared?gbuffer_velocity.indexed_ready:prepare_indexed_motion(slot));}
     if(written)barrier(cmd,world.motion.handle,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_ASPECT_COLOR_BIT,VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
     else barrier(cmd,world.motion.handle,world.motion_sampled?VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_ASPECT_COLOR_BIT,world.motion_sampled?VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT:VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,world.motion_sampled?VK_ACCESS_2_SHADER_SAMPLED_READ_BIT:0,VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
     barrier(cmd,world.gbuffer[3].handle,VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,VK_IMAGE_ASPECT_DEPTH_BIT,VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
@@ -136,7 +140,7 @@ void render_object_motion(VkCommandBuffer cmd,WorldSlot& slot){
     VkRenderingAttachmentInfo depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};depth.imageView=world.gbuffer[3].view;depth.imageLayout=VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;depth.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;depth.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
     VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};rendering.renderArea={{0,0},extent};rendering.layerCount=1;rendering.colorAttachmentCount=1;rendering.pColorAttachments=&color;rendering.pDepthAttachment=&depth;
     vkCmdBeginRendering(cmd,&rendering);world_viewport(cmd,extent.width,extent.height);
-    uint64_t signature=motion_signature();
+    uint64_t signature;{MotionUs timer{this,"motion signature us"};signature=motion_signature();}
     auto& previous=world.slots[(slot_index+1)%world.slots.size()];
     bool history=world.motion_have_signature && signature==world.motion_signature && previous.objects.mapped && previous.projections.mapped && slot.projections.handle;
     if(ready && slot.projections.handle && slot.history_projection.handle){
@@ -145,7 +149,7 @@ void render_object_motion(VkCommandBuffer cmd,WorldSlot& slot){
         writes[0].dstBinding=0;writes[0].pBufferInfo=&current;writes[1].dstBinding=1;writes[1].pBufferInfo=&prior;vkUpdateDescriptorSets(device,2,writes,0,nullptr);
         vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,world.motion_layout,0,1,&world.motion_sets[slot_index],0,nullptr);
     }
-    if(ready&&history){
+    if(ready&&history){MotionUs timer{this,"motion replay us"};
         // Skinned replay draws read this frame's and last frame's object_.bone_matrix from the host object
         // copies; both are copied into the current slot so no submitted frame reads another slot's buffers.
         auto skinned_replay=[&](const WorldDraw& draw){const auto& pipe=world.pipelines[draw.packet.pipeline];
@@ -203,7 +207,7 @@ void render_object_motion(VkCommandBuffer cmd,WorldSlot& slot){
             vkCmdDrawIndexed(cmd,group.key.count,group.count(),group.key.first,0,0);
         }
     }
-    if(indexed_ready)record_indexed_motion(cmd,slot);
+    if(indexed_ready){MotionUs timer{this,"motion indexed record us"};record_indexed_motion(cmd,slot);}
     // PassEndClear overwrites Target3 after every owner and replay draw, as DX11 does at the scheduler end.
     if(gbuffer_velocity_probe==4){VkClearAttachment clear{VK_IMAGE_ASPECT_COLOR_BIT,0,{}};clear.clearValue.color.float32[0]=8.f;VkClearRect rect{{{0,0},extent},0,1};vkCmdClearAttachments(cmd,1,&clear,1,&rect);}
     vkCmdEndRendering(cmd);
