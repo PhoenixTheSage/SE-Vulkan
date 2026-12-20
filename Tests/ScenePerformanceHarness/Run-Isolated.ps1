@@ -20,6 +20,9 @@
     # Live throughput qualification needs a visible, non-occluded game window.
     [switch]$VisibleBenchmark,
     [string]$HudDlssProject,
+    # Pin a SpaceEngineersDLSS.dll for a flight benchmark with DLSS enabled (needs -HudDlssProject for
+    # its manifest and NGX library, and -BenchmarkAnomaly); its velocity demand turns on motion vectors.
+    [string]$BenchmarkDlss,
     [switch]$CompareRigidBatching,
     [switch]$CompareBatchHints,
     [switch]$CompareBatchCells,
@@ -268,12 +271,13 @@ if($RichHudAudit -or $BenchmarkAnomaly){
     Copy-Item -LiteralPath (Join-Path $AnomalyProject 'Anomaly.xml') -Destination (Join-Path $localAnomaly 'plugin.xml')
     Copy-Item -LiteralPath (Join-Path $AnomalyProject 'Assets') -Destination $localAnomaly -Recurse
 }
-if($RichHudAudit -and $HudDlssProject){
-    & dotnet build (Join-Path $HudDlssProject 'ClientPlugin/ClientPlugin.csproj') -c Release -f net10.0 -p:RunPostBuildEvent=Never | Out-Host
-    if($LASTEXITCODE -ne 0){throw 'DLSS audit build failed.'}
+if($BenchmarkDlss -and (!$HudDlssProject -or !$BenchmarkAnomaly)){throw 'BenchmarkDlss requires HudDlssProject and BenchmarkAnomaly.'}
+if(($RichHudAudit -and $HudDlssProject) -or $BenchmarkDlss){
+    if(!$BenchmarkDlss){& dotnet build (Join-Path $HudDlssProject 'ClientPlugin/ClientPlugin.csproj') -c Release -f net10.0 -p:RunPostBuildEvent=Never | Out-Host
+    if($LASTEXITCODE -ne 0){throw 'DLSS audit build failed.'}}
     $localDlss=Join-Path $edition 'Local/SpaceEngineersDLSS'
     New-Item -ItemType Directory -Force -Path $localDlss | Out-Null
-    Copy-Item -LiteralPath (Join-Path $HudDlssProject 'ClientPlugin/bin/Release/net10.0/SpaceEngineersDLSS.dll') -Destination (Join-Path $localDlss 'plugin.dll')
+    Copy-Item -LiteralPath $(if($BenchmarkDlss){$BenchmarkDlss}else{Join-Path $HudDlssProject 'ClientPlugin/bin/Release/net10.0/SpaceEngineersDLSS.dll'}) -Destination (Join-Path $localDlss 'plugin.dll')
     Copy-Item -LiteralPath (Join-Path $HudDlssProject 'SpaceEngineersDLSS.xml') -Destination (Join-Path $localDlss 'plugin.xml')
     Copy-Item -LiteralPath (Join-Path $HudDlssProject 'Assets') -Destination $localDlss -Recurse
     # Local DLSS deployment is documented to discover NGX beside the DLL;
@@ -284,6 +288,18 @@ if($RichHudAudit -and $HudDlssProject){
     $dlssManifest.Save($dlssManifestPath)
     Copy-Item -LiteralPath (Join-Path $HudDlssProject 'Assets/nvngx_dlss.dll') -Destination $localDlss
     Copy-Item -LiteralPath (Join-Path $sourceData 'Storage/SpaceEngineersDLSS.cfg') -Destination (Join-Path $data 'Storage/SpaceEngineersDLSS.cfg')
+    if($BenchmarkDlss){
+        $dlssConfigPath=Join-Path $data 'Storage/SpaceEngineersDLSS.cfg'
+        $dlssConfig=[xml](Get-Content -LiteralPath $dlssConfigPath -Raw)
+        # AntiAliasing selects the upscaler; the old Enabled element only applies when it is Off.
+        foreach($pair in @(@('AntiAliasing','DLSS'),@('Enabled','true'))){
+            $node=$dlssConfig.DocumentElement.SelectSingleNode($pair[0])
+            if(!$node){$node=$dlssConfig.CreateElement($pair[0]);[void]$dlssConfig.DocumentElement.AppendChild($node)}
+            $node.InnerText=$pair[1]
+        }
+        $dlssConfig.Save($dlssConfigPath)
+        [IO.File]::WriteAllText((Join-Path $runRoot 'dlss-sha256.txt'),(Get-FileHash -LiteralPath $BenchmarkDlss).Hash)
+    }
 }
 Copy-Item -LiteralPath $(if($BenchmarkHarness){$BenchmarkHarness}else{Join-Path $PSScriptRoot 'bin/Release/net10.0/ScenePerformanceHarness.dll'}) -Destination (Join-Path $localHarness 'plugin.dll')
 Get-ChildItem -LiteralPath $sourceWorld | Where-Object Name -ne 'Backup' | Copy-Item -Destination (Join-Path $data 'World') -Recurse
@@ -347,7 +363,7 @@ if($BenchmarkAnomaly){
     [IO.File]::WriteAllText((Join-Path $runRoot 'anomaly-sha256.txt'),(Get-FileHash -LiteralPath $BenchmarkAnomaly).Hash)
 }
 if($RichHudAudit -or $BenchmarkAnomaly){$node=$profile.CreateElement('string');$node.InnerText='A9C29274-E447-49EE-881B-C980E6D190FD';[void]$local.AppendChild($node)}
-if($RichHudAudit -and $HudDlssProject){$node=$profile.CreateElement('string');$node.InnerText='B6469FEE-83BF-44A9-93F9-B4A252527C35';[void]$local.AppendChild($node)}
+if(($RichHudAudit -and $HudDlssProject) -or $BenchmarkDlss){$node=$profile.CreateElement('string');$node.InnerText='B6469FEE-83BF-44A9-93F9-B4A252527C35';[void]$local.AppendChild($node)}
 $profilePath=Join-Path $edition 'Profiles/ScenePerformance.xml';$profile.Save($profilePath)
 $arguments='-bin64 "{0}" -profile "{1}" -appdata "{2}" -noUpdate -noSplash -noDiscord -noStats -noPrompt -stableLogs' -f $Bin64,$profilePath,$data
 $changes=@{SE_VULKAN_PERF_DATA=$data;SE_VULKAN_PERF_BACKEND=$Backend;SE_VULKAN_ASSET_DIR=(Join-Path $localVulkan 'Assets')}

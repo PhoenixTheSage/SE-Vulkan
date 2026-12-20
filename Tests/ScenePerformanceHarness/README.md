@@ -1,4 +1,4 @@
-## Anomaly owned-product comparison (2026-11-05)
+﻿## Anomaly owned-product comparison (2026-11-05)
 
 `Run-AnomalyDemand.ps1` runs three interleaved Vulkan-only / Anomaly-only /
 idle-plugin-stack rounds. Supply the ordinary `World`, `UserData`, `Bin64` and
@@ -522,6 +522,11 @@ DLSS with the source profile's copied `Storage/SpaceEngineersDLSS.cfg`; this lan
 requires observed `NGX evaluating` status. The local NGX feature library is copied
 beside the private plugin, matching DLSS's documented local deployment. Add
 `-Validation` for the private Khronos core/synchronization layer.
+
+`-BenchmarkDlss '<SpaceEngineersDLSS.dll>'` with `-HudDlssProject`, `-BenchmarkAnomaly` and
+`-AnomalyProject` runs the ordinary flight with DLSS selected (`AntiAliasing=DLSS`) in the private
+profile. DLSS's upscale claim makes Anomaly demand velocity, so the frame renders motion vectors.
+Check `DLSS: NGX evaluating` in `SpaceEngineers.log` and the `indexed motion draws` counter.
 
 `Reports/hud-open.txt` is a command/registration acknowledgment, not visual proof.
 Inspect the screenshot and `hud-packets.json`. A populated packet queue can still

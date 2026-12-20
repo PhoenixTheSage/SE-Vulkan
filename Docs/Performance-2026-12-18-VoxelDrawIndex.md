@@ -311,6 +311,30 @@ voxel owner keeps 4 indirect draws with the owner's material and the analytic ca
 (the same -1.0664 value as per-draw). A stock twin on 21 in a velocity frame matches the per-draw
 pixels and motion exactly.
 
+**In game with motion vectors on (DLSS Quality through Anomaly, 2026-12-19).** The same flight,
+bindless (default) against `SE_VULKAN_VOXEL_BINDLESS=0`, four interleaved runs. DLSS reached
+`NGX evaluating`, object-motion replay drew about 28 draws a frame in every run, and bindless held
+with 9.6 resident calls a frame and no fallbacks:
+
+| | bindless | off | bindless | off |
+|---|---|---|---|---|
+| planet-1500 p50 | 5.197 ms | 5.817 ms | 5.191 ms | 5.805 ms |
+| planet-1500 mean | 6.354 ms | 6.945 ms | 6.381 ms | 6.965 ms |
+| Recording-thread laps | 4.81 ms | 5.41 ms | 4.82 ms | 5.39 ms |
+| GPU frame | 1.611 ms | 1.564 ms | 1.614 ms | 1.565 ms |
+| GPU "gbuffer voxels" mark | 0.363 ms | 0.319 ms | 0.365 ms | 0.316 ms |
+
+Bindless takes 0.61 ms (10.6%) off the frame, more than without motion vectors (0.3-0.5 ms),
+because the per-draw path also writes per-draw velocity constants. The GPU cost is about 0.047 ms.
+
+The same runs show where motion vectors cost CPU time. Frames take about twice as long as without
+DLSS (p50 about 5.2 ms against 2.6 ms). Almost all of that is the `object motion` lap
+(`prepare_world_history` + `render_object_motion`): 2.45-2.66 ms a frame for about 28 motion draws,
+against 0.003 ms with DLSS off. Bindless does not cause it (it is 2.45-2.47 ms with bindless off).
+Tonemap (+0.13 ms) and Anomaly's early products (+0.06 ms) add the rest. Harness:
+`Run-Isolated.ps1 -BenchmarkAnomaly <dll> -AnomalyProject <repo> -HudDlssProject <repo>
+-BenchmarkDlss <dll>`.
+
 Still to do: `vkCmdDrawIndexedIndirectCount` with GPU culling of resident parts, which would also
 take cascades off the per-draw path; and closing the remaining 0.06 ms (object block through a
 uniform path, or texture-array indexing).
