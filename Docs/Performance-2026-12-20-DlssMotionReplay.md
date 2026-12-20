@@ -62,8 +62,34 @@ laps). What remains:
 | anomaly early products | +0.06 ms | Anomaly's early owned products for the upscaler |
 
 A CPU-bound frame still pays this; DLSS only wins when the GPU is the limit (higher resolutions,
-heavier GPU settings). A further cut would move the actor history to the GPU (copy last frame's actor
-buffer and derive previous rows in the motion shader), which removes the per-actor CPU pass entirely.
+heavier GPU settings). The section below moves the actor history to the GPU.
+
+## GPU actor history (same day)
+
+`gpu_opaque_reference_motion_cs` now builds the history. One thread per GPU-scene actor reads this
+frame's `SevkOpaqueActor` from the slot buffer the GPU scene already uploads, derives its rows
+(camera-relative translation in double precision), and finds last frame's entry at the same index or,
+for an actor that changed index, through a key hash (owner, generation) built by last frame's dispatch.
+It writes the same 64-byte headers as the CPU path, so `indexed_attachment.hlsl` and GPU velocity owners
+are unchanged. History and hash buffers are GPU-only and ping-pong in queue order; per-family class and
+fade flags are uploaded per slot only when the family table is rebuilt. The CPU path remains behind
+`SE_VULKAN_MOTION_GPU_HISTORY=0`.
+
+The dispatch is recorded where the replay or the GPU velocity owners first need the headers (outside a
+rendering scope), so the async job start before the G-buffer is no longer used in this mode.
+
+Four interleaved planet-1500 runs with DLSS Quality (GPU history, CPU history, GPU, CPU):
+
+| | GPU history | CPU history |
+|---|---|---|
+| Present interval p50 | 2.816 / 2.771 ms | 2.913 / 2.986 ms |
+| Recording laps | 2.22 / 2.19 ms | 2.35 / 2.42 ms |
+| object motion lap | 0.122 / 0.121 ms | 0.135 / 0.141 ms |
+| gbuffer lap | 0.056 / 0.056 ms | 0.119 / 0.122 ms |
+| GPU frame | 1.628 / 1.628 ms | 1.611 / 1.620 ms |
+
+About 0.15 ms off the render thread for about 0.01 ms of GPU time. The remaining dispatch costs 31 us of
+CPU (descriptor set, push constants, barriers, the source and family checks).
 
 ## Checks
 
@@ -71,3 +97,6 @@ Under Khronos validation, zero core/synchronization errors: `GpuSceneLiveTests -
 and `--staged-publication-only` (32); `GuestDepthGpuTests --gbuffer-velocity-only` (218),
 `--velocity-probe-only` (54), `--gbuffer-velocity-gpu-only` (56), `--gbuffer-velocity-gpu-old-only`
 (141). No test moves actors between slots; the in-game runs exercised that path (about 1 frame in 40).
+The GPU history passes the same six lanes with the same counts. The full `GpuSceneLiveTests` suite stops
+after 38 checks with "GPU tile list exceeds point budget" with either history path, so that failure is
+unrelated. No test moves actors between slots, so the GPU key-hash path is exercised only in game.

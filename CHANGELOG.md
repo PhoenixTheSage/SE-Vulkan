@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The DLSS motion-vector actor history is built on the GPU (`gpu_opaque_reference_motion_cs`) from the actor buffer the GPU scene already uploads; actors that changed index are matched through a GPU key hash. The render thread no longer walks the 8,000 actors. DLSS Quality planet-1500 p50: 2.82/2.77 ms against 2.91/2.99 ms with the CPU history, for about 0.01 ms of GPU time. `SE_VULKAN_MOTION_GPU_HISTORY=0` keeps the CPU path. Vulkan only (native replay code; DX11 motion comes from Anomaly). See `Docs/Performance-2026-12-20-DlssMotionReplay.md`.
+
 - DLSS no longer doubles CPU frame time. The motion-vector actor history (`prepare_indexed_motion`) took 2.5 ms of render-thread time per frame on Pertam: it rebuilt a hash map of every GPU-scene actor and reclassified every family's parts each frame. It now keeps a flat per-slot history, caches family classes behind a GPU-scene epoch, and runs the per-actor pass on job workers during GBuffer recording (`SE_VULKAN_MOTION_ASYNC=0` keeps it on the render thread). DLSS Quality planet-1500 p50: 5.19 to 2.94-3.01 ms, against 2.61-2.68 ms without DLSS. See `Docs/Performance-2026-12-20-DlssMotionReplay.md`.
 
 - Measured bindless voxels in game with DLSS motion vectors on: 0.61 ms off the frame (p50 5.19 against 5.81 ms) for about 0.047 ms of GPU time. The same runs show the object-motion replay taking 2.45-2.66 ms of render-thread time per frame for about 28 draws, which is most of the motion-vector cost. `Run-Isolated.ps1 -BenchmarkDlss <dll>` (with `-HudDlssProject` and `-BenchmarkAnomaly`) runs the flight with DLSS selected in the private profile.

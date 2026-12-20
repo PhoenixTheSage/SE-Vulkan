@@ -102,7 +102,7 @@ bool gbuffer_velocity_begin(VkCommandBuffer cmd,WorldSlot& slot){
     if(gpu){
         // USE_SIMPLE_INSTANCING reads t15 per instance: the adapter resolves instance -> actor through the
         // culled references and reads the replay's previous actor rows; b0 is per frame.
-        gbuffer_velocity.indexed_prepared=true;gbuffer_velocity.indexed_ready=prepare_indexed_motion(slot);
+        gbuffer_velocity.indexed_prepared=true;gbuffer_velocity.indexed_ready=prepare_indexed_motion(cmd,slot);
         auto& references=opaque_reference.slots[slot_index].references;auto& previous=indexed_motion.previous_rows[slot_index];bool history=gbuffer_velocity.indexed_ready&&references.handle&&previous.handle;
         auto c=gbuffer_velocity_frame_constants(slot);c.has_history=history?1u:0u;c.prev_count=history?uint32_t(references.bytes/80):0u;std::memcpy(c.camera_delta,gbuffer_velocity.camera_delta,12);
         gbuffer_velocity.gpu_offset=gbuffer_velocity_store(c);auto gpu_set=world_set(slot,gbuffer_velocity.layout);

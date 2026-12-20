@@ -303,6 +303,11 @@ struct IndexedMotionState {
     std::shared_ptr<const std::vector<uint8_t>> sources,uploaded_sources[2];
     Buffer previous_rows[2]{},previous_sources[2]{};VkPipeline pipelines[5]{};
     uint64_t frame=UINT64_MAX,source_epoch=UINT64_MAX;
+    // GPU-built history (gpu_opaque_reference_motion_cs): frame F reads history[written] and writes
+    // history[written^1]; hashes resolve actors that changed index. Families are per slot.
+    struct Gpu {Buffer history[2]{},hash[2]{},families[2]{};uint32_t count[2]{},mask[2]{};uint64_t families_epoch[2]{UINT64_MAX,UINT64_MAX};
+        uint32_t written{};uint64_t frame=UINT64_MAX,family_revision{};bool ready{};VkDescriptorSetLayout layout{};VkPipelineLayout pipeline_layout{};VkPipeline pipeline{};
+        std::vector<std::pair<uint64_t,Buffer>> retired;} gpu;
 };
 struct GpuResidentState {uint64_t publications{},frames{};gpu_scene::Registry registry;gpu_scene::Upload upload;uint64_t topology{},revision{};bool published{};std::array<uint32_t,64> view_map{},next_view_map{};std::vector<SevkPassQuery> queries;std::unordered_map<uint64_t,std::vector<uint32_t>> group_actors;
     std::array<uint64_t,5> topology_counts{};
