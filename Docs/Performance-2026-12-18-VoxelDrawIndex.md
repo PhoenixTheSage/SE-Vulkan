@@ -116,9 +116,11 @@ twins). Unlike the prototype, this one pays off.
   Emission no longer dereferences meshes; it copies that command and fills in `firstInstance`.
 - **Bindless voxel materials.** Each voxel material group (one per material triple, with its own
   three texture arrays and 30,720-byte `VoxelMaterialsConstants` block) takes one of 128 slots.
-  The twin's shaders (contract `VoxelResidentMaterials-1`) read the group's arrays from set 3
+  The twin's shaders (contract `VoxelResidentMaterials-3`) read the group's arrays from set 3
   binding 129 (`slot * 3 + role`; the stock Low arrays are the same arrays) and its constants from
-  binding 130 at `slot * 30720`. `firstInstance` carries the object offset / 16 in its low 24 bits
+  set 3 binding 6, an array of 128 uniform blocks whose entry k is the 30,720 bytes at `k * 30720`
+  of one buffer (contract -1 read them from a `ByteAddressBuffer` at binding 130; see the
+  uniform-buffer follow-up below). `firstInstance` carries the object offset / 16 in its low 24 bits
   and the slot in its high 8 bits. Each world slot keeps its own set and constants copy, refreshed
   at prepare when a group or array changes (host copies, never a read of mapped memory).
 - **Main view leaves the per-draw machinery.** A main-view record whose parts are all live and
@@ -218,12 +220,46 @@ likely cause is that the 30 KB material block moved from a uniform buffer (cbuff
 CPU-bound frames (this planet flight) win; GPU-bound frames (planet hold, about 1.6 ms GPU-bound)
 would lose about 0.08 ms.
 
-**Verdict.** It stays opt-in. Next: bind the constants as an array of 128 uniform buffers, one
-30,720-byte block per slot (`ConstantBuffer<...> sevk_voxel_materials[128]`, indexed by the
-dynamically uniform group). This keeps the constant path inside the 64 KB range limit. Then rerun
-this GPU-timed pair. If the GPU cost goes away, the path can become the default. After that comes
-`vkCmdDrawIndexedIndirectCount` with GPU culling of resident parts, which would also take
-cascades off the per-draw path.
+**Verdict.** It stays opt-in until the GPU cost is understood.
+
+### Uniform-buffer follow-up (2026-12-19)
+
+The constants now bind as `ConstantBuffer<SevkVoxelMaterialBlock> sevk_voxel_materials[128]` at
+set 3 binding 6 (the `b` register band the reflection check requires; binding 130 is in the `t`
+band and was refused). Each entry is the stock `TriplanarMaterialConstants` array unchanged, so
+the shader reads it with the stock cbuffer packing instead of hand-written loads. Native writes
+128 descriptors over one buffer (30,720 is a multiple of every allowed
+`minUniformBufferOffsetAlignment`). The device must offer `shaderUniformBufferArrayDynamicIndexing`
+and room for 144 uniform buffers per stage, or the path stays off. The contract moved to
+`VoxelResidentMaterials-3`: the shader cache's input index keys on the contract, not the adapter
+code, so an adapter change needs a new contract name (-2 was burned by a refused build in the cache).
+
+Checks, all under Khronos validation with zero errors: `Tests/VoxelGpuTests` 122 checks (two
+groups in one call, three tiers, exact per-draw pixels), `Tests/GuestDepthGpuTests
+--voxel-owners-only` 52 checks, `Tests/GpuOpaqueStockShaders --voxel-resident` 12 stages; indexed
+mode 103 and 37.
+
+Second GPU-timed interleaved batch, same flight:
+
+| | on | off | on | off |
+|---|---|---|---|---|
+| planet-1500 p50 | 2.59 ms | 3.05 ms | 2.55 ms | 2.86 ms |
+| GPU frame (planet-1500) | 1.566 ms | 1.489 ms | 1.541 ms | 1.486 ms |
+| GPU "gbuffer voxels" mark | 0.631 ms | 0.563 ms | 0.608 ms | 0.561 ms |
+| Fragment invocations (main geometry) | 1.279M | 1.265M | 1.234M | 1.285M |
+| Recording-thread laps | 1.87 ms | 2.60 ms | 1.84 ms | 2.61 ms |
+
+The GPU gap shrank from about 0.085 to about 0.066 ms (voxel mark +0.058 against +0.078), so the
+constants path explains roughly a quarter of it. Most of the cost is elsewhere. Untested suspects,
+in order: the pixel stage now reads the 144-byte Object block from a storage buffer
+(`sevk_voxel_object(input.sevk_object_at)`) where stock reads a dynamic uniform buffer; the texture
+arrays are indexed through the 384-entry descriptor array; the resident buckets draw in a
+different order from the per-draw path. The indexed prototype shares the first suspect but not
+the other two, so a GPU-timed indexed-against-off pair would separate them.
+
+**Verdict.** Still opt-in: CPU-bound frames gain about 0.3-0.5 ms, GPU-bound frames lose about
+0.06 ms. After the GPU cost is closed comes `vkCmdDrawIndexedIndirectCount` with GPU culling of
+resident parts, which would also take cascades off the per-draw path.
 
 ## Stress scenes
 

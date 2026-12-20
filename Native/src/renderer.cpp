@@ -1567,8 +1567,10 @@ struct Renderer {uint32_t recipe_generation=1;
         float priority = 1; const float priorities[2]{1,1};
         features.features.multiDrawIndirect=world.indirect_supported;features.features.drawIndirectFirstInstance=world.indirect_supported;
         // The resident voxel twin indexes its material arrays by the draw's group (dynamically uniform per draw).
-        if(world.voxel_resident_requested&&!(world.indirect_supported&&optional.features.shaderSampledImageArrayDynamicIndexing))world.voxel_resident_requested=false;
-        if(world.voxel_resident_requested)features.features.shaderSampledImageArrayDynamicIndexing=VK_TRUE;
+        // Its constants are a 128-entry uniform-buffer array (one 30,720-byte block per group), indexed the same way.
+        {const auto& l=indirect_properties.limits;if(world.voxel_resident_requested&&!(world.indirect_supported&&optional.features.shaderSampledImageArrayDynamicIndexing&&optional.features.shaderUniformBufferArrayDynamicIndexing&&
+            l.maxPerStageDescriptorUniformBuffers>=128+16&&l.maxDescriptorSetUniformBuffers>=128+16&&l.maxPerStageDescriptorSampledImages>=3*128+32&&l.maxUniformBufferRange>=30720))world.voxel_resident_requested=false;}
+        if(world.voxel_resident_requested){features.features.shaderSampledImageArrayDynamicIndexing=VK_TRUE;features.features.shaderUniformBufferArrayDynamicIndexing=VK_TRUE;}
         if(optional.features.pipelineStatisticsQuery&&std::getenv("SE_VULKAN_GPU_PASS_TIMING")){features.features.pipelineStatisticsQuery=VK_TRUE;pipeline_statistics=true;}
         if(optional.features.samplerAnisotropy){features.features.samplerAnisotropy=VK_TRUE;anisotropy_limit=indirect_properties.limits.maxSamplerAnisotropy;}
         shadow_depth_bias_clamp=optional.features.depthBiasClamp;features.features.depthBiasClamp=shadow_depth_bias_clamp;

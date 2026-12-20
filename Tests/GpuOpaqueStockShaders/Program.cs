@@ -29,7 +29,7 @@ if(args.Contains("--voxel-indexed")||args.Contains("--voxel-resident")){bool res
             if(!flat)throw new Exception($"{spec.Id} {stage} lacks the flat SEVK_OBJECT varying");
             if(resident){bool group=m.Interface.Any(i=>i.Name.EndsWith("SEVK_GROUP")&&i.Direction==(stage=="Vertex"?"Output":"Input")&&i.Flat);if(!group)throw new Exception($"{spec.Id} {stage} lacks the flat SEVK_GROUP varying");
                 if(stage=="Pixel"){if(m.Descriptors.Any(d=>d.Set==0&&(d.Binding==6||(d.Binding>=138&&d.Binding<=143))))throw new Exception($"{spec.Id} pixel still reads per-draw voxel materials");
-                    if(!m.Descriptors.Any(d=>d.Set==3&&d.Binding==129)||!m.Descriptors.Any(d=>d.Set==3&&d.Binding==130))throw new Exception($"{spec.Id} pixel lacks the bindless material bindings");}}
+                    if(!m.Descriptors.Any(d=>d.Set==3&&d.Binding==129)||!m.Descriptors.Any(d=>d.Set==3&&d.Binding==6&&d.DescriptorType=="UniformBuffer"&&d.DescriptorCount==128))throw new Exception($"{spec.Id} pixel lacks the bindless material bindings");}}
             Console.WriteLine($"PASS voxel {(resident?"resident":"indexed")} {spec.Id} {stage} {variant.Substring(0,8)} set3 objects, flat offset");stages++;}}
     batch.VerifyBatchToolchain();Console.WriteLine($"Validated {stages} voxel indexed stages");return;
 }

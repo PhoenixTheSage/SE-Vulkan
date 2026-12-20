@@ -166,9 +166,9 @@ WorldPipeline build_world_pipeline(uint32_t id,const void* vertex,uint64_t vb,co
             if(admitted&&gbuffer_velocity_binding(b)){velocity_resources=true;continue;}
             // Voxel draw-index twin: the Object block moved to set 3 binding 128 (the frame's object storage buffer).
             if(indexed&&b.set==3&&b.binding==128&&b.count==1&&b.descriptor_type==SPV_REFLECT_DESCRIPTOR_TYPE_STORAGE_BUFFER)continue;
-            // Resident twin: bindless material arrays (129) and constants (130); it no longer reads set 0's 6 or 138-143.
+            // Resident twin: bindless material arrays (129) and constants (set 3 binding 6, 128 uniform blocks); it no longer reads set 0's 6 or 138-143.
             if(indexed&&world.voxel_resident_requested&&b.set==3&&b.binding==129&&b.count==3*128&&b.descriptor_type==SPV_REFLECT_DESCRIPTOR_TYPE_SAMPLED_IMAGE&&b.image.dim==SpvDim2D&&b.image.arrayed&&!b.image.ms)continue;
-            if(indexed&&world.voxel_resident_requested&&b.set==3&&b.binding==130&&b.count==1&&b.descriptor_type==SPV_REFLECT_DESCRIPTOR_TYPE_STORAGE_BUFFER)continue;
+            if(indexed&&world.voxel_resident_requested&&b.set==3&&b.binding==6&&b.count==128&&b.descriptor_type==SPV_REFLECT_DESCRIPTOR_TYPE_UNIFORM_BUFFER&&b.block.size==30720)continue;
             if(indexed&&b.binding==2&&b.set==0)throw std::runtime_error("voxel indexed twin still reads the Object uniform block");
             bool ok=b.set==0 && b.count==1 && (uniform || image || sample);
             if(!ok)throw std::runtime_error("world pipeline "+std::to_string(id)+" unsupported descriptor "+std::to_string(b.binding)+" type "+std::to_string(b.descriptor_type)+" size "+std::to_string(b.block.size));if(b.binding==2 && b.descriptor_type==SPV_REFLECT_DESCRIPTOR_TYPE_UNIFORM_BUFFER)object_bytes=std::max(object_bytes,b.block.size);}
@@ -259,7 +259,7 @@ void init_voxel_indexed_layout(){
     if(world.voxel_indexed_layout)return;init_world_layouts();
     VkDescriptorSetLayoutCreateInfo empty{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};check(vkCreateDescriptorSetLayout(device,&empty,nullptr,&world.voxel_empty_layout),"create empty voxel indexed layout");
     VkDescriptorSetLayoutBinding objects[]{{128,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},
-        {129,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,3*128,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},{130,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr}};
+        {129,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,3*128,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},{6,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,128,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr}};
     VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};info.bindingCount=world.voxel_resident_requested?3:1;info.pBindings=objects;check(vkCreateDescriptorSetLayout(device,&info,nullptr,&world.voxel_objects_layout),"create voxel object storage layout");
     VkDescriptorSetLayout sets[]{world.material_layout,world.voxel_empty_layout,world.voxel_empty_layout,world.voxel_objects_layout};
     VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};layout.setLayoutCount=4;layout.pSetLayouts=sets;check(vkCreatePipelineLayout(device,&layout,nullptr,&world.voxel_indexed_layout),"create voxel indexed pipeline layout");
