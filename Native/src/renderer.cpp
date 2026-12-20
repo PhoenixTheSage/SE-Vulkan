@@ -227,7 +227,10 @@ struct WorldPipeline { VkPipeline handle{}; uint32_t object_bytes{},type{}; bool
     VkPipeline early{};
     // Voxel G-buffer draw-index twins (SE_VULKAN_VOXEL_INDEXED): read the Object block from the frame's object storage
     // buffer at firstInstance*16 (world.voxel_indexed_layout set 3), so a run of cells shares one indirect draw.
-    VkPipeline indexed{},indexed_early{}; };
+    VkPipeline indexed{},indexed_early{};
+    // Voxel shadow (52, 53) draw-index twin built with the stock cascade raster state (stock_cascade's twin); the
+    // plain twin is indexed. Resident cascades draw through them (record_voxel_shadow_resident).
+    VkPipeline indexed_cascade{}; };
 struct PassGpuState {
     native_pass::Scene scene;bool ready{};
     struct Pipeline{VkPipeline back{},no_cull{};bool velocity{};};std::array<Pipeline,28> pipelines{};
@@ -324,7 +327,7 @@ struct GpuResidentState {uint64_t publications{},frames{};gpu_scene::Registry re
 // never reads the mapped block back).
 struct VoxelMaterial { Buffer constants; uint64_t arrays[3]{},random{}; std::vector<uint8_t> host; uint64_t stamp{}; };
 struct WorldRecipe;
-struct WorldDraw {WorldRecipe* recipe{};uint32_t recipe_generation{};bool undithered{}; SevkWorldDraw packet{}; uint32_t object_at{}, object_n{}, instance_at{}, instance_n{}, gpu_object_at{},main_order{},main_part{},owner{};SevkOldPartOrder old_order{}; Mesh* geometry{}; VkDescriptorSet material{}; };
+struct WorldDraw {WorldRecipe* recipe{};uint32_t recipe_generation{};bool undithered{};uint8_t resident_cascades{}; SevkWorldDraw packet{}; uint32_t object_at{}, object_n{}, instance_at{}, instance_n{}, gpu_object_at{},main_order{},main_part{},owner{};SevkOldPartOrder old_order{}; Mesh* geometry{}; VkDescriptorSet material{}; };
 struct WorldSetKey {
     uint64_t a,b,c,d,e,f; uint32_t bytes, kind;
     bool operator==(const WorldSetKey& other) const { return a==other.a && b==other.b && c==other.c && d==other.d && e==other.e && f==other.f && bytes==other.bytes && kind==other.kind; }
@@ -417,6 +420,11 @@ struct alignas(64) WorldSubmission {
     // voxel_resident_set_draw names a voxel draw whose material set binds set 0 (frame, samplers, random texture).
     struct VoxelResidentBucket{uint32_t pipeline;bool early;VkBuffer vertices,indices;uint32_t first,count;};
     std::vector<WorldIndirectPlan::Command> voxel_resident_commands;std::vector<uint32_t> voxel_resident_draws;std::vector<VoxelResidentBucket> voxel_resident_buckets;uint32_t voxel_resident_set_draw=UINT32_MAX;
+    // Resident voxel cascades (default with the resident main view; SE_VULKAN_VOXEL_SHADOW_RESIDENT=0 turns them off):
+    // the cascade parts of resident cells, one stream per bucket (cascade, shadow pipeline, geometry page). Their draws
+    // carry the cascades in resident_cascades and leave those cascades' caster lists. firstInstance = object offset / 16.
+    struct VoxelShadowBucket{uint32_t cascade,pipeline;VkBuffer vertices,indices;uint32_t first,count;};
+    std::vector<WorldIndirectPlan::Command> voxel_shadow_commands;std::vector<uint32_t> voxel_shadow_draws;std::vector<VoxelShadowBucket> voxel_shadow_buckets;uint32_t voxel_shadow_set_draw=UINT32_MAX;
     SevkQueueWorkStats queue_work{sizeof(SevkQueueWorkStats),SEVK_ABI_VERSION};
     SevkQueueValidationStats validation_stats{sizeof(SevkQueueValidationStats),SEVK_ABI_VERSION};
     SevkRecipeStats recipe_stats{sizeof(SevkRecipeStats),SEVK_ABI_VERSION};
@@ -467,12 +475,13 @@ struct WorldState {ModelState models;
     bool voxel_indexed_requested{};VkDescriptorSet voxel_objects_set{};
     // The last installed draw-index twin modules of pipelines 20 and 21 (init_world_voxel_indexed): a stock-restore
     // geometry generation rebuilds 20/21 without twins, and post_activate_pending reinstalls them from these.
-    std::array<std::vector<uint8_t>,2> voxel_twin_vertex,voxel_twin_pixel;
+    // Index 0-3: pipelines 20, 21, 52, 53 (voxel_twin_index).
+    std::array<std::vector<uint8_t>,4> voxel_twin_vertex,voxel_twin_pixel;
     // Resident voxel main view (default; SE_VULKAN_VOXEL_BINDLESS=0 turns it off): bindless material groups. A voxel material id takes a
     // slot (0..127) while it lives; each world slot keeps its own set 3 (objects, the slots' arrays at binding 129 as
     // slot*3+role, their constants at binding 130) and constants copy, refreshed at prepare when the table changed.
     bool voxel_resident_requested{};uint64_t voxel_bindless_version=1;std::unordered_map<uint64_t,uint32_t> voxel_bindless_slots;std::array<uint64_t,128> voxel_bindless_ids{};uint32_t voxel_bindless_used=0;
-    VkDescriptorPool voxel_resident_pool{};VkDescriptorSet voxel_resident_sets[2]{};Buffer voxel_resident_constants[2],voxel_resident_streams[2];uint64_t voxel_resident_versions[2]{};std::array<uint64_t,128> voxel_resident_stamps[2]{};uint64_t voxel_material_stamp{};
+    VkDescriptorPool voxel_resident_pool{};VkDescriptorSet voxel_resident_sets[2]{};Buffer voxel_resident_constants[2],voxel_resident_streams[2],voxel_shadow_streams[2];bool voxel_shadow_requested{};uint64_t voxel_resident_versions[2]{};std::array<uint64_t,128> voxel_resident_stamps[2]{};uint64_t voxel_material_stamp{};
     bool texture_validation_cache{};
     std::unordered_set<uint64_t> shadow_alpha_textures;
     VkDescriptorSetLayout material_layout{},light_layout{},spot_layout{}; VkPipelineLayout material_pipeline_layout{},light_pipeline_layout{},spot_pipeline_layout{};
@@ -1082,7 +1091,7 @@ struct Renderer {uint32_t recipe_generation=1;
     struct CellState {old_cells::Scene scene;std::unique_ptr<native_pass::ViewJobs> jobs;SevkCellStats stats{sizeof(SevkCellStats)};} cells;
     // Resident voxel cells (voxel_cells.inc): the committed parts per cell and the frame's records.
     struct VoxelState {std::array<SevkVoxelLayout,2> layouts{};std::array<bool,2> layout_ready{};std::unordered_map<uint64_t,std::vector<SevkVoxelPart>> cells;uint32_t parts{};
-        std::vector<SevkVoxelRecord> records;bool pending{};struct Item{const SevkVoxelRecord* record;uint32_t layout,object_at,recipe,generation;uint32_t resident=UINT32_MAX,bucket=0;};std::vector<Item> items;struct Block{const SevkVoxelRecord* record;uint32_t layout,object_at;};std::vector<Block> blocks;SevkVoxelCellStats stats{sizeof(SevkVoxelCellStats)};std::vector<SevkVoxelPart> resolved;std::shared_ptr<std::atomic<uint64_t>> mesh_applied=std::make_shared<std::atomic<uint64_t>>(0);} voxels;
+        std::vector<SevkVoxelRecord> records;bool pending{};struct Item{const SevkVoxelRecord* record;uint32_t layout,object_at,recipe,generation;uint32_t resident=UINT32_MAX,bucket=0;uint8_t cascades=0;};std::vector<Item> items;struct ShadowEntry{uint32_t item,bucket,at;};std::vector<ShadowEntry> shadow_entries;struct Block{const SevkVoxelRecord* record;uint32_t layout,object_at;};std::vector<Block> blocks;SevkVoxelCellStats stats{sizeof(SevkVoxelCellStats)};std::vector<SevkVoxelPart> resolved;std::shared_ptr<std::atomic<uint64_t>> mesh_applied=std::make_shared<std::atomic<uint64_t>>(0);} voxels;
     // Recipe registration from a scene call (resident voxel commits) may run while a released recording records; the
     // recorder's only recipe write, revalidating a recipe invalidated after its frame was queued, takes this too.
     std::mutex recipe_mutex;bool count_revalidations=true;
@@ -1584,6 +1593,7 @@ struct Renderer {uint32_t recipe_generation=1;
         // Its constants are a 128-entry uniform-buffer array (one 30,720-byte block per group), indexed the same way.
         {const auto& l=indirect_properties.limits;if(world.voxel_resident_requested&&!(world.indirect_supported&&optional.features.shaderSampledImageArrayDynamicIndexing&&optional.features.shaderUniformBufferArrayDynamicIndexing&&
             l.maxPerStageDescriptorUniformBuffers>=128+16&&l.maxDescriptorSetUniformBuffers>=128+16&&l.maxPerStageDescriptorSampledImages>=3*128+32&&l.maxUniformBufferRange>=30720))world.voxel_resident_requested=false;}
+        world.voxel_shadow_requested=world.voxel_resident_requested&&env_flag("SE_VULKAN_VOXEL_SHADOW_RESIDENT",true);
         if(world.voxel_resident_requested){features.features.shaderSampledImageArrayDynamicIndexing=VK_TRUE;features.features.shaderUniformBufferArrayDynamicIndexing=VK_TRUE;}
         if(optional.features.pipelineStatisticsQuery&&std::getenv("SE_VULKAN_GPU_PASS_TIMING")){features.features.pipelineStatisticsQuery=VK_TRUE;pipeline_statistics=true;}
         if(optional.features.samplerAnisotropy){features.features.samplerAnisotropy=VK_TRUE;anisotropy_limit=indirect_properties.limits.maxSamplerAnisotropy;}

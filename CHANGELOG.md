@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Shadow cascades draw resident voxel cells from resident per-part commands: the stock voxel shadow pipelines (52, 53) get a draw-index twin and each cascade draws one indirect call per page (about 17 calls for about 3,250 parts a frame on Pertam). Planet-1500: about 0.17 ms less render-thread time, about 0.65 ms less cascade-worker CPU, p50 2.91 against 2.94 ms, for about 0.008 ms of GPU time. `SE_VULKAN_VOXEL_SHADOW_RESIDENT=0` keeps the per-draw cascades. See `Docs/Performance-2026-12-20-VoxelShadowResident.md`.
+
 - The DLSS motion-vector actor history is built on the GPU (`gpu_opaque_reference_motion_cs`) from the actor buffer the GPU scene already uploads; actors that changed index are matched through a GPU key hash. The render thread no longer walks the 8,000 actors. DLSS Quality planet-1500 p50: 2.82/2.77 ms against 2.91/2.99 ms with the CPU history, for about 0.01 ms of GPU time. `SE_VULKAN_MOTION_GPU_HISTORY=0` keeps the CPU path. Vulkan only (native replay code; DX11 motion comes from Anomaly). See `Docs/Performance-2026-12-20-DlssMotionReplay.md`.
 
 - DLSS no longer doubles CPU frame time. The motion-vector actor history (`prepare_indexed_motion`) took 2.5 ms of render-thread time per frame on Pertam: it rebuilt a hash map of every GPU-scene actor and reclassified every family's parts each frame. It now keeps a flat per-slot history, caches family classes behind a GPU-scene epoch, and runs the per-actor pass on job workers during GBuffer recording (`SE_VULKAN_MOTION_ASYNC=0` keeps it on the render thread). DLSS Quality planet-1500 p50: 5.19 to 2.94-3.01 ms, against 2.61-2.68 ms without DLSS. See `Docs/Performance-2026-12-20-DlssMotionReplay.md`.

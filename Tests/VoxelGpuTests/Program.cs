@@ -97,6 +97,9 @@ class Program
         // commands, one indirect draw per bucket, across material groups.
         bool residentMode=NativeBackend.VoxelResidentRequested;
         if(indexed)Check(backend.VoxelIndexedStatus==(residentMode?"tier 2 resident active":"tier 2 active"),"voxel draw-index twins install for the high tier: "+backend.VoxelIndexedStatus);
+        // Resident cascades (default with the bindless twins): the shadow voxel pipelines take their draw-index twins,
+        // so the cascade shadow check below compares the resident cascade buckets with the per-draw packets.
+        if(NativeBackend.VoxelShadowResidentRequested)Check(backend.VoxelShadowStatus=="tier 2 active","voxel shadow twins install for the high tier: "+backend.VoxelShadowStatus);
         ulong runsBefore=IndexedRuns();
         Check(RenderResident().SequenceEqual(single),"a resident single-material cell draws the packet path's exact pixels");
         if(indexed)Check(IndexedRuns()==runsBefore+1,"the resident cell drew through one indirect run");
@@ -163,6 +166,7 @@ class Program
                 {
                     backend.SetVoxelShaderQuality(quality);int tier=quality==MyRenderQualityEnum.LOW?0:quality==MyRenderQualityEnum.NORMAL?1:2;
                     Check(backend.VoxelIndexedStatus=="tier "+tier+" resident active","bindless twins install for tier "+tier+": "+backend.VoxelIndexedStatus);
+                    if(NativeBackend.VoxelShadowResidentRequested)Check(backend.VoxelShadowStatus=="tier "+tier+" active","voxel shadow twins install for tier "+tier+": "+backend.VoxelShadowStatus);
                     byte[] tierPerDraw=Mixed(false);runs=IndexedRuns();draws=IndexedDraws();byte[] tierResident=Mixed(true);
                     Check(IndexedRuns()==runs+1&&IndexedDraws()==draws+3&&tierResident.SequenceEqual(tierPerDraw),$"tier {tier}: two material groups draw in one bindless call with the per-draw pixels ({IndexedRuns()-runs} draws)");
                     if(tier==2)Check(tierResident.SequenceEqual(mixedResident),"returning to high restores the first bindless frame's pixels");

@@ -143,7 +143,7 @@ void queue_world_recipes(const void* frame,uint32_t frame_bytes,const float* pro
     // Switching off object retention clears per-slot versions that recording may be using.
     if(world.retained_objects)wait_for_recording_end();
     begin_next_submission();
-    world.current().queued=false;world.current().draws.clear();world.current().voxel_commands.clear();world.current().voxel_run_end.clear();world.current().voxel_resident_commands.clear();world.current().voxel_resident_draws.clear();world.current().voxel_resident_buckets.clear();
+    world.current().queued=false;world.current().draws.clear();world.current().voxel_commands.clear();world.current().voxel_run_end.clear();world.current().voxel_resident_commands.clear();world.current().voxel_resident_draws.clear();world.current().voxel_resident_buckets.clear();world.current().voxel_shadow_commands.clear();world.current().voxel_shadow_draws.clear();world.current().voxel_shadow_buckets.clear();
     world.current().recipe_stats=SevkRecipeStats{sizeof(SevkRecipeStats),SEVK_ABI_VERSION,1,count,world.recipe_registered,0,0,0,world.recipe_live,world.recipe_retired};
     world.current().queue_work=SevkQueueWorkStats{sizeof(SevkQueueWorkStats),SEVK_ABI_VERSION};world.current().queue_work.workers=1;
     world.current().validation_stats=SevkQueueValidationStats{sizeof(SevkQueueValidationStats),SEVK_ABI_VERSION,world.texture_validation_cache?1u:0u};

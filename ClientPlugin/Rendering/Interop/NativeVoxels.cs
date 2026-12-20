@@ -25,7 +25,13 @@ public sealed partial class NativeBackend
     // library or device without the bindless path rejects the twins and keeps the per-draw path.
     public static readonly bool VoxelResidentRequested=Environment.GetEnvironmentVariable("SE_VULKAN_VOXEL_INDEXED")!="0"&&Environment.GetEnvironmentVariable("SE_VULKAN_VOXEL_BINDLESS")!="0";
     public static readonly bool VoxelIndexedRequested=VoxelResidentRequested||Environment.GetEnvironmentVariable("SE_VULKAN_VOXEL_INDEXED")=="1";
+    // Resident cascades (default with the bindless twins; SE_VULKAN_VOXEL_SHADOW_RESIDENT=0 off, native reads the same
+    // variable): the shadow voxel pipelines (52, 53) get the plain draw-index twin (VoxelIndexedObjects-1, firstInstance =
+    // object offset / 16), so native draws each cascade's resident cells in one indirect call per page. A failed shadow
+    // twin leaves the G-buffer twins and the per-draw cascades.
+    public static readonly bool VoxelShadowResidentRequested=VoxelResidentRequested&&Environment.GetEnvironmentVariable("SE_VULKAN_VOXEL_SHADOW_RESIDENT")!="0";
     public string VoxelIndexedStatus { get; private set; }="off";
+    public string VoxelShadowStatus { get; private set; }="off";
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int VoxelIndexedFn(IntPtr context,uint id,byte[] vertex,ulong vertexBytes,byte[] pixel,ulong pixelBytes);
     VoxelIndexedFn voxelIndexed;VulkanShaderLibrary voxelIndexedLibrary;string voxelIndexedContent;
     readonly Dictionary<int,(uint Id,byte[] Vertex,byte[] Pixel)[]> voxelIndexedModules=new Dictionary<int,(uint,byte[],byte[])[]>();
@@ -34,10 +40,11 @@ public sealed partial class NativeBackend
         if(voxelIndexed==null)return;
         if(!voxelIndexedModules.TryGetValue(tier,out var modules))
         {
-            var specs=(tier==2?VoxelShaderVariants.Materials:VoxelShaderVariants.Quality[tier]).Where(spec=>spec.Id==20||spec.Id==21).ToArray();
+            var all=tier==2?VoxelShaderVariants.Materials:VoxelShaderVariants.Quality[tier];
+            var specs=all.Where(spec=>spec.Id==20||spec.Id==21).ToArray();
+            bool resident=VoxelResidentRequested;
             try
             {
-                bool resident=VoxelResidentRequested;
                 using var compiler=VulkanShaderCompiler.CreateBundled(ShaderCache(resident?"voxel-resident":"voxel-indexed"));
                 using var batch=compiler.CreateBatch(voxelIndexedContent);
                 modules=Array.ConvertAll(specs,spec=>{
@@ -48,13 +55,29 @@ public sealed partial class NativeBackend
             }
             catch(Exception error) when(error is System.IO.InvalidDataException||error is InvalidOperationException||error is System.IO.IOException)
             {modules=Array.Empty<(uint,byte[],byte[])>();VoxelIndexedStatus="tier "+tier+" unavailable: "+error.Message;}
+            if(modules.Length>0&&VoxelShadowResidentRequested)
+            {
+                try
+                {
+                    using var compiler=VulkanShaderCompiler.CreateBundled(ShaderCache("voxel-shadow-indexed"));
+                    using var batch=compiler.CreateBatch(voxelIndexedContent);
+                    var shadows=Array.ConvertAll(all.Where(spec=>spec.Id==52||spec.Id==53).ToArray(),spec=>{
+                        VoxelIndexedShaderAdapter.Verify(voxelIndexedLibrary.Load(spec.Vertex).Layout);
+                        var vs=batch.Compile(voxelIndexedLibrary.VoxelIndexedRequest(spec.Vertex));var ps=batch.Compile(voxelIndexedLibrary.VoxelIndexedRequest(spec.Pixel));
+                        return (spec.Id,SpirvRuntimeModule.FromArtifact(VulkanShaderArtifact.FromCompilation(vs,"voxel-shadow-indexed-vs")),SpirvRuntimeModule.FromArtifact(VulkanShaderArtifact.FromCompilation(ps,"voxel-shadow-indexed-ps")));});
+                    modules=modules.Concat(shadows).ToArray();
+                }
+                catch(Exception error) when(error is System.IO.InvalidDataException||error is InvalidOperationException||error is System.IO.IOException)
+                {VoxelShadowStatus="tier "+tier+" unavailable: "+error.Message;}
+            }
             voxelIndexedModules[tier]=modules;
         }
         foreach(var m in modules)
         {
             int result=voxelIndexed(context,m.Id,m.Vertex,(ulong)m.Vertex.Length,m.Pixel,(ulong)m.Pixel.Length);
-            if(result<0){VoxelIndexedStatus="pipeline "+m.Id+" rejected: "+(Marshal.PtrToStringAnsi(api?.LastError(context)??IntPtr.Zero)??"unknown");continue;}
-            VoxelIndexedStatus="tier "+tier+(VoxelResidentRequested?" resident":"")+" active";
+            bool shadow=m.Id==52||m.Id==53;
+            if(result<0){string reason="pipeline "+m.Id+" rejected: "+(Marshal.PtrToStringAnsi(api?.LastError(context)??IntPtr.Zero)??"unknown");if(shadow)VoxelShadowStatus=reason;else VoxelIndexedStatus=reason;continue;}
+            if(shadow)VoxelShadowStatus="tier "+tier+" active";else VoxelIndexedStatus="tier "+tier+(VoxelResidentRequested?" resident":"")+" active";
         }
     }
     public void ConfigureVoxels(VulkanShaderLibrary library,string shaderContent=null)
