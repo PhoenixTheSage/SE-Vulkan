@@ -9,9 +9,13 @@ namespace ScenePerformanceHarness;
 
 public sealed partial class Plugin
 {
-    static bool comparePixels,compareLightPixels,compareSubmissionPixels,compareGroupPixels;
-    static bool PixelMode=>compareGroupPixels?groupOcclusionEnabled:compareSubmissionPixels?submissionEnabled:compareLightPixels?lightTilesEnabled:wideEnabled;
-    static void SetPixelMode(bool mode){if(compareGroupPixels)groupOcclusionEnabled=mode;else if(compareSubmissionPixels)submissionEnabled=mode;else if(compareLightPixels)lightTilesEnabled=mode;else wideEnabled=mode;}
+    static bool comparePixels,compareLightPixels,compareSubmissionPixels,compareGroupPixels,compareShadingPixels;
+    static volatile bool shadingRateEnabled;static bool frameShadingRate;static bool? shadingRateApplied;static NativeShadingRateStats? shadingRateFinal;
+    // Separate method: the harness must still load against plugin builds without the shading-rate exports.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    static void ApplyShadingRate(NativeBackend target){frameShadingRate=shadingRateEnabled;if(shadingRateApplied!=frameShadingRate){target.SetShadingRate(frameShadingRate);shadingRateApplied=frameShadingRate;}if(frameShadingRate)shadingRateFinal=target.GetShadingRateStats();}
+    static bool PixelMode=>compareShadingPixels?shadingRateEnabled:compareGroupPixels?groupOcclusionEnabled:compareSubmissionPixels?submissionEnabled:compareLightPixels?lightTilesEnabled:wideEnabled;
+    static void SetPixelMode(bool mode){if(compareShadingPixels)shadingRateEnabled=mode;else if(compareGroupPixels)groupOcclusionEnabled=mode;else if(compareSubmissionPixels)submissionEnabled=mode;else if(compareLightPixels)lightTilesEnabled=mode;else wideEnabled=mode;}
     sealed class PixelFrameEvidence
     {
         public readonly bool Mode;
@@ -64,6 +68,7 @@ public sealed partial class Plugin
             Paused=true,Requests=pixelRequests,LogicalDraws=stats.LogicalDraws,Resolution=resolution,
             Scope=compareGroupPixels?"Private paused saved-camera legacy/group/legacy visibility sequence; repeated same-mode images estimate temporal changes. No FPS claim.":compareSubmissionPixels?"Private paused saved-camera legacy/prepared/legacy submission sequence; repeated same-mode images estimate residual temporal changes. No FPS claim.":compareLightPixels?"Private paused saved-camera full/GPU/full light-list sequence; repeated same-mode images estimate residual temporal changes. No FPS claim.":"Private paused saved-camera 16/64/16 sequence; repeated same-mode images estimate residual temporal changes. No FPS claim."
         },new JsonSerializerOptions{IncludeFields=true,WriteIndented=true}));
+        if(compareShadingPixels)File.WriteAllText(Path.Combine(reports,"shading-rate.json"),JsonSerializer.Serialize(shadingRateFinal,new JsonSerializerOptions{IncludeFields=true,WriteIndented=true}));
         File.WriteAllText(Path.Combine(reports,"vulkan-status.txt"),VulkanDiagnostics.Report());
         ReleasePixelPause();finished=true;MySandboxGame.ExitThreadSafe();
     }

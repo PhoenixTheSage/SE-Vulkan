@@ -113,6 +113,12 @@ public sealed partial class NativeBackend
     private void ConfigureLightTiles(VulkanShaderLibrary library){var artifact=library.LoadLightTiles();var bytes=SpirvRuntimeModule.FromArtifact(artifact);var init=(LightTileInitFn)Marshal.GetDelegateForFunctionPointer(GetSymbol("sevk_init_light_tiles"),typeof(LightTileInitFn));Check(init(context,bytes,(ulong)bytes.Length),context);}
     public void SetLightTiles(bool enabled){if(lightTiles==null)lightTiles=(WorldIndirectFn)Marshal.GetDelegateForFunctionPointer(GetSymbol("sevk_set_light_tiles"),typeof(WorldIndirectFn));Check(lightTiles(context,enabled?1u:0u),context);}
     public NativeLightTileStats GetLightTileStats(){if(lightTileStats==null)lightTileStats=(LightTileStatsFn)Marshal.GetDelegateForFunctionPointer(GetSymbol("sevk_get_light_tile_stats"),typeof(LightTileStatsFn));var stats=new NativeLightTileStats{Size=64,AbiVersion=AbiVersion};Check(lightTileStats(context,ref stats),context);return stats;}
+    private ShadingRateStatsFn shadingRateStats;private ShadingRateSetFn shadingRateSet;
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int ShadingRateStatsFn(IntPtr ctx,ref NativeShadingRateStats stats);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int ShadingRateSetFn(IntPtr ctx,uint enabled,float threshold);
+    // Variable-rate voxel shading (SE_VULKAN_SHADING_RATE): runtime toggle and the last completed rate image's tile counts.
+    public NativeShadingRateStats GetShadingRateStats(){if(shadingRateStats==null)shadingRateStats=(ShadingRateStatsFn)Marshal.GetDelegateForFunctionPointer(GetSymbol("sevk_get_shading_rate_stats"),typeof(ShadingRateStatsFn));var stats=new NativeShadingRateStats{Size=64,AbiVersion=AbiVersion};Check(shadingRateStats(context,ref stats),context);return stats;}
+    public void SetShadingRate(bool enabled,float threshold=0){if(shadingRateSet==null)shadingRateSet=(ShadingRateSetFn)Marshal.GetDelegateForFunctionPointer(GetSymbol("sevk_set_shading_rate"),typeof(ShadingRateSetFn));Check(shadingRateSet(context,enabled?1u:0u,threshold),context);}
     private PerformanceStatsFn performanceStats;
     private WorldIndirectFn worldIndirect;
     private WorldIndirectFn geometryArena;
@@ -530,5 +536,6 @@ public struct NativeObjectRecordStats {
 [StructLayout(LayoutKind.Sequential,Pack=4)]
 public struct NativeCascadeRecordStats { public uint Size,AbiVersion,Enabled,Tasks,Commands,Reserved0,Reserved1,Reserved2; }
 
+[StructLayout(LayoutKind.Sequential)] public struct NativeShadingRateStats {public uint Size,AbiVersion,Supported,Enabled,Texel,Ready;public float Threshold;public uint Reserved;public ulong BuiltFrames,AttachedFrames;public uint Tiles1x1,Tiles2x1,Tiles1x2,Tiles2x2;}
 [StructLayout(LayoutKind.Sequential,Pack=4)]
 public struct NativeLightTileStats {public uint Size,AbiVersion,Enabled,Dispatches,Tiles,Points,HaveResult,ReadbackUs;public ulong Frame,CompletedFrame,Assignments,FullAssignments;}

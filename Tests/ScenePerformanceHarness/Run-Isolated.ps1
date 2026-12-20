@@ -31,6 +31,7 @@
     [switch]$NarrowBatches,
     [switch]$CompareBatchPixels,
     [switch]$CompareLightPixels,
+    [switch]$CompareShadingPixels,
     [switch]$CompareSubmissionPixels,
     [switch]$CompareGroupPixels,
     [switch]$CpuDetail,
@@ -374,6 +375,7 @@ $changes.SE_VULKAN_COMPARE_BATCHING=if($CompareRigidBatching){'1'}else{'0'}
 $changes.SE_VULKAN_COMPARE_BATCH_HINTS=if($CompareBatchHints){'1'}else{'0'}
 $changes.SE_VULKAN_COMPARE_BATCH_CELLS=if($CompareBatchCells){'1'}else{'0'}
 $changes.SE_VULKAN_COMPARE_LIGHT_PIXELS=if($CompareLightPixels){'1'}else{'0'}
+$changes.SE_VULKAN_COMPARE_SHADING_PIXELS=if($CompareShadingPixels){'1'}else{'0'}
 $changes.SE_VULKAN_COMPARE_SUBMISSION_PIXELS=if($CompareSubmissionPixels){'1'}else{'0'}
 $changes.SE_VULKAN_COMPARE_GROUP_PIXELS=if($CompareGroupPixels){'1'}else{'0'}
 $changes.SE_VULKAN_COMPARE_BATCH_PIXELS=if($CompareBatchPixels){'1'}else{'0'}
@@ -582,6 +584,6 @@ $manifest | Add-Member -NotePropertyName WorldIndirectRequested -NotePropertyVal
 $manifest | Add-Member -NotePropertyName BenchmarkFrameRequested -NotePropertyValue ([bool]$BenchmarkFrame)
 $manifest | Add-Member -NotePropertyName BenchmarkFrameSha256 -NotePropertyValue $(if($BenchmarkFrame){(Get-FileHash -LiteralPath $BenchmarkFrame -Algorithm SHA256).Hash}else{''})
 $manifest | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runRoot 'launch.json') -Encoding utf8
-[pscustomobject]@{Instrumented=[bool]$WorkloadAudit -or [bool]$DeepProfile -or [bool]$Nsight -or [bool]$ManagedTrace -or [bool]$CpuDetail -or [bool]$CompareBatchPixels -or [bool]$CompareLightPixels -or [bool]$CompareSubmissionPixels -or [bool]$DisableSteamOverlay;WorkloadAudit=[bool]$WorkloadAudit;ManagedTrace=[bool]$ManagedTrace;NsightImplicitLayersSuppressed=![bool]$Nsight -or [bool]$NsightCpuSampling;CpuDetail=[bool]$CpuDetail;PixelDiagnostic=[bool]$CompareBatchPixels -or [bool]$CompareLightPixels -or [bool]$CompareSubmissionPixels;SteamOverlaySuppressed=[bool]$DisableSteamOverlay;VoxelLookupCache=![bool]$LegacyVoxelLookup;Scope='Explicit process-local launcher controls; does not assert absence of unrelated overlays. Overlay suppression is diagnostic, not the ordinary benchmark workload.'} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runRoot 'instrumentation.json') -Encoding utf8
+[pscustomobject]@{Instrumented=[bool]$WorkloadAudit -or [bool]$DeepProfile -or [bool]$Nsight -or [bool]$ManagedTrace -or [bool]$CpuDetail -or [bool]$CompareBatchPixels -or [bool]$CompareLightPixels -or [bool]$CompareShadingPixels -or [bool]$CompareSubmissionPixels -or [bool]$DisableSteamOverlay;WorkloadAudit=[bool]$WorkloadAudit;ManagedTrace=[bool]$ManagedTrace;NsightImplicitLayersSuppressed=![bool]$Nsight -or [bool]$NsightCpuSampling;CpuDetail=[bool]$CpuDetail;PixelDiagnostic=[bool]$CompareBatchPixels -or [bool]$CompareLightPixels -or [bool]$CompareSubmissionPixels;SteamOverlaySuppressed=[bool]$DisableSteamOverlay;VoxelLookupCache=![bool]$LegacyVoxelLookup;Scope='Explicit process-local launcher controls; does not assert absence of unrelated overlays. Overlay suppression is diagnostic, not the ordinary benchmark workload.'} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runRoot 'instrumentation.json') -Encoding utf8
 if($Nsight){[pscustomobject]@{Session=$session;Profiler=$Nsight;DurationSeconds=10;Trace=$trace;GpuWorkload=$(if($NsightCpuSampling){'none'}else{$NsightGpuWorkload});CpuSampling=[bool]$NsightCpuSampling;Instrumented=$true} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runRoot 'nsight-launch.json') -Encoding utf8}
 if($PassThru){$manifest}else{$manifest | ConvertTo-Json}

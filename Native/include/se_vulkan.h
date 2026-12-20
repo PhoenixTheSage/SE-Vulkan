@@ -249,6 +249,11 @@ typedef struct SevkLightTileStats {uint32_t size,abi_version,enabled,dispatches,
 SEVK_API int32_t SEVK_CALL sevk_init_light_tiles(void* context,const void* spirv,uint64_t bytes);
 SEVK_API int32_t SEVK_CALL sevk_set_light_tiles(void* context,uint32_t enabled);
 SEVK_API int32_t SEVK_CALL sevk_get_light_tile_stats(void* context,SevkLightTileStats* stats);
+/* Variable-rate voxel shading (VK_KHR_fragment_shading_rate). tiles: last completed rate image's tiles at 1x1, 2x1, 1x2, 2x2. */
+typedef struct SevkShadingRateStats {uint32_t size,abi_version,supported,enabled,texel,ready;float threshold;uint32_t reserved;uint64_t built_frames,attached_frames;uint32_t tiles[4];} SevkShadingRateStats;
+SEVK_API int32_t SEVK_CALL sevk_get_shading_rate_stats(void* context,SevkShadingRateStats* stats);
+/* Turns the rate image on or off at runtime (no effect without device support); threshold in (0,1) replaces the contrast limit, other values keep it. */
+SEVK_API int32_t SEVK_CALL sevk_set_shading_rate(void* context,uint32_t enabled,float threshold);
 SEVK_API int32_t SEVK_CALL sevk_get_indirect_stats(void* context, SevkIndirectStats* stats);
 typedef struct SevkGeometryArenaStats {
     uint32_t size,abi_version,enabled,vertex_pages,index_pages,reserved[3];

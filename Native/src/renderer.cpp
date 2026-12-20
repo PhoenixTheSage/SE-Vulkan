@@ -513,6 +513,7 @@ struct OutputBillboardProgram {VkShaderModule vs{},ps{};std::vector<VkVertexInpu
 struct TransparencyState { VkDescriptorSetLayout layout{},resolve_layout{};VkPipelineLayout pipeline_layout{},resolve_pipeline_layout{};WorldPipeline glass[10]{},glass_depth[10]{},glass_culled[10]{},glass_depth_culled[10]{},glass_depth_old[10]{};Image glass_layers[2]{};VkSampler point_sampler{};bool layers_initialized[2]{};VkPipeline billboards[32]{},other_hdr_billboards[32]{},top_billboards[32]{},other_hdr_top_billboards[32]{},ldr_billboards[32]{};OutputBillboardProgram output_billboards[32]{};Image output_depth{};uint32_t output_width{},output_height{};bool output_depth_ready{};float custom_projections[512]{};VkImageView ldr_view{};VkImage ldr_image{};VkDescriptorSetLayout billboard_layout{};VkPipelineLayout billboard_pipeline_layout{};Buffer billboard_vertices[2]{},billboard_data[2]{},billboard_projections[2]{},billboard_indices{};std::vector<SevkBillboardDraw> billboard_draws;VkPipeline resolve{},other_hdr_resolve{};Image accum{},coverage{},csm{};Buffer objects[2]{},materials[2]{},instances[2]{},shadow_constants[2]{};std::vector<TransparentDraw> draws;uint32_t width{},height{};bool initialized{};SevkTransparencyStats stats{sizeof(SevkTransparencyStats),SEVK_ABI_VERSION};};
 struct ParticleStage {VkShaderModule module{};VkDescriptorSetLayout layout{};VkPipelineLayout pipeline_layout{};VkPipeline pipeline{};std::vector<std::pair<uint32_t,VkDescriptorType>> bindings;};
 struct ParticleState {ParticleStage stages[10]{};Buffer particle{},dead{},alive[2]{},counters[4]{},draw_args{},sim_args{},active{};VkBufferView draw_view{},sim_view{};Buffer emitters[2]{},emit_constants[2]{},readback[2]{},indices{};std::vector<uint8_t> packet;uint32_t count{},index{};uint64_t atlas{};uint64_t generation_token[2]{},generation_completion[2]{};uint32_t generation_frame[2]{},generation_sim[2]{};bool generation_pending[2]{},generation_draw[2]{};bool initialized{},reset{},queued{},readback_valid[2]{};SevkParticleStats stats{sizeof(SevkParticleStats),SEVK_ABI_VERSION};};
+struct ShadingRateState {VkDescriptorSetLayout layout{};VkPipelineLayout pipeline_layout{};VkPipeline pipeline{};VkDescriptorPool pool{};VkDescriptorSet sets[2]{};Buffer counts[2]{},tallies[2]{};bool counted[2]{};Image image{};uint32_t width{},height{},texel{16};float threshold{.05f};bool supported{},enabled{},ready{};VkRenderingFragmentShadingRateAttachmentInfoKHR info{};struct{uint64_t built_frames{},attached_frames{};uint32_t tiles[4]{};} stats;};
 struct FlareState {VkDescriptorSetLayout layout{};VkPipelineLayout pipeline_layout{};VkPipeline pipeline{};Buffer queries[2]{},results[2]{},constants[2]{},readback[2]{};std::vector<SevkFlareQuery> packet;std::vector<SevkFlareRasterQuery> raster_packet;std::vector<SevkFlareResult> completed;float projection[16]{};uint32_t counts[2]{};bool valid[2]{};} ;
 struct DecalBatch {uint32_t role{};uint64_t textures[4]{};std::vector<uint32_t> draws;};
 struct DecalState {VkPipeline pipelines[9]{};VkDescriptorSetLayout layout{};VkPipelineLayout pipeline_layout{};Buffer constants[2]{},indices{};Image normals{};uint32_t width{},height{};bool initialized{};std::vector<SevkDecalDraw> draws;std::vector<DecalBatch> batches;};
@@ -621,6 +622,7 @@ struct Renderer {uint32_t recipe_generation=1;
     // Conditional spot scope of the thread recording it; cascade/pass workers record concurrently.
     inline static thread_local uint32_t gpu_owner_condition=UINT32_MAX;
     FlareState flares;
+    ShadingRateState shading_rate;
     DecalState decals;
     ParticleState particles;
     TransparencyState transparency;
@@ -1663,6 +1665,20 @@ struct Renderer {uint32_t recipe_generation=1;
                 ray.scratch_alignment=std::max(1u,limits.minAccelerationStructureScratchOffsetAlignment);
                 VkFormatProperties hdr{};vkGetPhysicalDeviceFormatProperties(physical,VK_FORMAT_R16G16B16A16_SFLOAT,&hdr);ray.hdr_storage=(hdr.optimalTilingFeatures&VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)!=0;
                 VkFormatProperties visibility{};vkGetPhysicalDeviceFormatProperties(physical,VK_FORMAT_R8_UNORM,&visibility);ray.visibility_storage=(visibility.optimalTilingFeatures&VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)!=0;}}
+        // Variable-rate voxel shading (shading_rate.inc): pipeline and attachment rates, a storable R8_UINT rate image, and a
+        // 16x16 (or nearest supported) texel. The feature is enabled whenever supported so every world pipeline carries one
+        // flag set; SE_VULKAN_SHADING_RATE=1 attaches the rate image.
+        VkPhysicalDeviceFragmentShadingRateFeaturesKHR shading_rate_feature{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+        if(has(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME)&&env_flag("SE_VULKAN_SHADING_RATE_DEVICE",true)){VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&shading_rate_feature};vkGetPhysicalDeviceFeatures2(physical,&query);
+            VkPhysicalDeviceFragmentShadingRatePropertiesKHR rate_limits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR};VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,&rate_limits};vkGetPhysicalDeviceProperties2(physical,&properties);
+            VkFormatProperties rate_format{};vkGetPhysicalDeviceFormatProperties(physical,VK_FORMAT_R8_UINT,&rate_format);
+            const uint32_t lo=std::max(rate_limits.minFragmentShadingRateAttachmentTexelSize.width,rate_limits.minFragmentShadingRateAttachmentTexelSize.height),hi=std::min(rate_limits.maxFragmentShadingRateAttachmentTexelSize.width,rate_limits.maxFragmentShadingRateAttachmentTexelSize.height);
+            const uint32_t texel=std::clamp(16u,lo,std::max(lo,hi));
+            if(shading_rate_feature.pipelineFragmentShadingRate&&shading_rate_feature.attachmentFragmentShadingRate&&lo&&lo<=hi&&texel<=16&&(rate_format.optimalTilingFeatures&VK_FORMAT_FEATURE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR)&&(rate_format.optimalTilingFeatures&VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)){
+                shading_rate.supported=true;shading_rate.texel=texel;shading_rate.enabled=env_flag("SE_VULKAN_SHADING_RATE",false);
+                if(const char* t=std::getenv("SE_VULKAN_SHADING_RATE_THRESHOLD")){float v=float(std::atof(t));if(v>0&&v<1)shading_rate.threshold=v;}
+                shading_rate_feature.pipelineFragmentShadingRate=VK_TRUE;shading_rate_feature.attachmentFragmentShadingRate=VK_TRUE;shading_rate_feature.primitiveFragmentShadingRate=VK_FALSE;
+                shading_rate_feature.pNext=chain;chain=&shading_rate_feature;device_extensions.push_back(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);}}
         if(reflex_extension){reflex_present_id.pNext=chain;chain=&reflex_present_id;}
         if(opaque_conditional){conditional.pNext=chain;chain=&conditional;}f13.pNext=chain;
         ngx_add_device_extensions(device_extensions, available, f12);
@@ -2871,6 +2887,7 @@ struct Renderer {uint32_t recipe_generation=1;
     #include "voxel_resources.inc"
     #include "environment.inc"
     #include "flares.inc"
+    #include "shading_rate.inc"
 #include "decals.inc"
 #include "particles.inc"
 #include "transparency.inc"
@@ -2932,7 +2949,7 @@ struct Renderer {uint32_t recipe_generation=1;
             if(timing_pool)vkDestroyQueryPool(device,timing_pool,nullptr);
             if(gpu_pass.pool)vkDestroyQueryPool(device,gpu_pass.pool,nullptr);if(gpu_pass.stats)vkDestroyQueryPool(device,gpu_pass.stats,nullptr);
             cleanup_stock();
-            cleanup_occlusion();cleanup_spot_copy();for(auto& image:spots.images)destroy_image(image);for(auto& image:spots.frozen)destroy_image(image);cleanup_highlights();cleanup_jitter();cleanup_shadow_usage();cleanup_stock_shadows();cleanup_probes();cleanup_hbao();cleanup_postprocess();cleanup_flares();cleanup_display();cleanup_decals();cleanup_particles();cleanup_transparency();cleanup_environment();
+            cleanup_occlusion();cleanup_spot_copy();for(auto& image:spots.images)destroy_image(image);for(auto& image:spots.frozen)destroy_image(image);cleanup_highlights();cleanup_jitter();cleanup_shadow_usage();cleanup_stock_shadows();cleanup_probes();cleanup_hbao();cleanup_postprocess();cleanup_flares();cleanup_shading_rate();cleanup_display();cleanup_decals();cleanup_particles();cleanup_transparency();cleanup_environment();
             cleanup_guest();
             cleanup_tenant();
             cleanup_ray();
@@ -3776,6 +3793,10 @@ int32_t SEVK_CALL sevk_get_cascade_record_stats(void* ctx,SevkCascadeRecordStats
 
 int32_t SEVK_CALL sevk_init_light_tiles(void* ctx,const void* spirv,uint64_t bytes){return call(ctx,[&](Renderer& r){r.init_light_tiles(spirv,bytes);return 0;});}
 int32_t SEVK_CALL sevk_set_light_tiles(void* ctx,uint32_t enabled){return call(ctx,[&](Renderer& r){if(r.recording)throw std::runtime_error("light tile policy cannot change while recording");bool value=enabled!=0;if(value!=r.light_tiles.requested){r.light_tiles.requested=value;++r.light_tiles.epoch;r.light_tiles.stats.have_result=0;r.light_tiles.stats.completed_frame=r.light_tiles.stats.assignments=r.light_tiles.stats.full_assignments=0;}return 0;});}
+int32_t SEVK_CALL sevk_get_shading_rate_stats(void* ctx,SevkShadingRateStats* stats){return call(ctx,[&](Renderer& r){if(!stats||stats->size!=sizeof(*stats)||stats->abi_version!=SEVK_ABI_VERSION)throw std::runtime_error("shading rate stats ABI mismatch");
+    const auto& s=r.shading_rate;*stats=SevkShadingRateStats{sizeof(SevkShadingRateStats),SEVK_ABI_VERSION,s.supported?1u:0u,s.enabled?1u:0u,s.texel,s.ready?1u:0u,s.threshold,0,s.stats.built_frames,s.stats.attached_frames,{s.stats.tiles[0],s.stats.tiles[1],s.stats.tiles[2],s.stats.tiles[3]}};return 0;});}
+int32_t SEVK_CALL sevk_set_shading_rate(void* ctx,uint32_t enabled,float threshold){return call(ctx,[&](Renderer& r){if(r.recording)throw std::runtime_error("shading rate changed while recording");auto& s=r.shading_rate;
+    if(threshold>0&&threshold<1)s.threshold=threshold;bool on=enabled&&s.supported;if(on&&!s.enabled)s.ready=false;s.enabled=on;return 0;});}
 int32_t SEVK_CALL sevk_get_light_tile_stats(void* ctx,SevkLightTileStats* stats){return call(ctx,[&](Renderer& r){if(!stats||stats->size!=sizeof(*stats)||stats->abi_version!=SEVK_ABI_VERSION)throw std::runtime_error("light tile stats ABI mismatch");*stats=r.light_tiles.stats;return 0;});}
 #include "native_pass_exports.inc"
 #include "old_cells_exports.inc"
