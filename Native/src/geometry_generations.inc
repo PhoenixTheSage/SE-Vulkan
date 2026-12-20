@@ -1,5 +1,8 @@
 // Logical IDs keep native raster owner identity separate from pack registration.
 bool native_geometry_id(uint32_t id){return id>=4096&&id<4096+2*world.pipelines.size();}
+// Bindless twin of a pack's voxel G-buffer owner (pipeline 20 or 21): 10912 + 2 * (pipeline - 20), +1 for the pixel
+// stage. Prepared with that owner's geometry pair and built onto its candidate; never a stage of its own.
+bool native_voxel_twin_id(uint32_t id){return id>=10912&&id<10916;}
 uint32_t native_geometry_pipeline(uint32_t id){return (id-4096)/2;}
 PostStage build_geometry_generation(uint32_t id,const SevkPostprocessModule* modules,uint32_t count){
     const SevkPostprocessModule *vertex=nullptr,*pixel=nullptr;
@@ -7,6 +10,10 @@ PostStage build_geometry_generation(uint32_t id,const SevkPostprocessModule* mod
     if(!vertex||!pixel)throw std::runtime_error("incomplete native geometry generation pair");
     PostStage result{};uint32_t fade=world.distance_fade_at;
     result.geometry=build_world_pipeline(native_geometry_pipeline(id),vertex->spirv,vertex->bytes,pixel->spirv,pixel->bytes,fade);
+    const uint32_t pipeline=native_geometry_pipeline(id);
+    if(pipeline==20||pipeline==21){const SevkPostprocessModule *tv=nullptr,*tp=nullptr;const uint32_t twin=10912+2*(pipeline-20);
+        for(uint32_t i=0;i<count;++i){if(modules[i].stage==twin)tv=&modules[i];if(modules[i].stage==twin+1)tp=&modules[i];}
+        if(tv&&tp){try{attach_voxel_twin(result.geometry,pipeline,tv->spirv,tv->bytes,tp->spirv,tp->bytes);}catch(...){world_destroy_pipeline(result.geometry);throw;}}}
     return result;
 }
 void geometry_invalidate_shadows(){

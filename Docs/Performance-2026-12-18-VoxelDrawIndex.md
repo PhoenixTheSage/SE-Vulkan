@@ -1,7 +1,10 @@
 # Voxel draw-index prototype (2026-12-18)
 
-Opt-in: `SE_VULKAN_VOXEL_INDEXED=1` (read by native at device creation and by the plugin at start).
-Vulkan only; DX11 cannot do this (see "DX11 and Anomaly" below).
+**Status (2026-12-19): the bindless follow-up below is the default.** `SE_VULKAN_VOXEL_BINDLESS=0`
+turns it off (per-draw path, or this prototype with `SE_VULKAN_VOXEL_INDEXED=1`);
+`SE_VULKAN_VOXEL_INDEXED=0` turns every voxel twin off. Native and the plugin read the same rule.
+This prototype on its own stays opt-in. Vulkan only; DX11 cannot do this (see "DX11 and Anomaly"
+below).
 
 ## What it does
 
@@ -257,9 +260,60 @@ arrays are indexed through the 384-entry descriptor array; the resident buckets 
 different order from the per-draw path. The indexed prototype shares the first suspect but not
 the other two, so a GPU-timed indexed-against-off pair would separate them.
 
-**Verdict.** Still opt-in: CPU-bound frames gain about 0.3-0.5 ms, GPU-bound frames lose about
-0.06 ms. After the GPU cost is closed comes `vkCmdDrawIndexedIndirectCount` with GPU culling of
-resident parts, which would also take cascades off the per-draw path.
+### Splitting the GPU cost: indexed against off (2026-12-19)
+
+The same flight with the indexed prototype (object block from the storage buffer, stock per-draw
+materials and draw order) against off:
+
+| | indexed | off | indexed | off |
+|---|---|---|---|---|
+| planet-1500 p50 | 2.78 ms | 2.99 ms | 2.79 ms | 2.92 ms |
+| GPU frame | 1.518 ms | 1.487 ms | 1.521 ms | 1.487 ms |
+| GPU "gbuffer voxels" mark | 0.589 ms | 0.562 ms | 0.587 ms | 0.561 ms |
+| Recording-thread laps | 2.33 ms | 2.60 ms | 2.31 ms | 2.55 ms |
+
+The storage-buffer object read costs about 0.026 ms of the bindless path's 0.058 ms. The other
+0.03 ms comes from the 384-entry texture descriptor array or the bucket draw order; the batch does
+not separate those two.
+
+**Verdict: default.** In CPU-bound frames, which is the normal case for SE at high frame rates, the
+frame follows the render thread. Bindless takes 0.3-0.5 ms off it (p50 2.55-2.59 against
+2.86-3.05 ms), while the GPU frame (about 1.55 ms) keeps about 1 ms of headroom, so the extra
+0.06 ms of GPU time is not felt. GPU-bound frames (low planet hover, 4K without upscaling, weaker
+GPUs) pay about 0.06 ms, about 4%.
+
+### Velocity frames and velocity voxel owners (2026-12-19)
+
+Before this, any velocity pipeline turned the resident path off for the whole frame, so DLSS or
+Anomaly motion vectors (which install velocity G-buffer owners) cancelled the gain. Two cases:
+
+- **Velocity pipelines elsewhere** (grids, characters; voxels stock). The stock twins write three
+  targets and `dynamicRenderingUnusedAttachments` lets them draw in the four-target velocity pass,
+  as the stock voxel pipelines already do. Voxel motion stays the cleared value, as on DX11 without
+  a voxel owner. Only the guards changed.
+- **A pack's velocity voxel owner** (20 or 21). The plugin compiles a bindless twin of the owner's
+  own source with each owner generation (module ids 10912-10915, native owner capability 128).
+  Native builds it onto the owner's candidate pipeline, so activation installs owner and twin
+  together, and a stock restore reinstalls the stock twin. The velocity twin (contract
+  `VoxelResidentVelocity-1`) keeps Anomaly's velocity math unchanged. The per-draw path's
+  `AnomalyPrevRow0-2` / `AnomalyHasPrevWorld` come from each draw's currToPrev in b0 space2; the twin
+  instead gets one frame entry (`AnomalyHasPrevWorld` = the frame's motion history) and derives
+  Prev * Invert(Curr) per part. It uses the current Object block and last frame's block at the same
+  offset (set 3 binding 131, the previous slot's object buffer; the matching-signature rule keeps
+  offsets stable). Anomaly's patched vertex stage takes `SV_InstanceID` for its instanced branch.
+  The twin renames that parameter for its packing, and its other reads become 0, which is what
+  per-draw voxel draws see.
+- Non-velocity voxel owners get the same twin (bindless contract), so any pack that owns the voxel
+  G-buffer keeps the resident path.
+
+`Tests/GuestDepthGpuTests --voxel-owners-only` (61 checks, default mode) covers both cases. A velocity
+voxel owner keeps 4 indirect draws with the owner's material and the analytic camera-only motion
+(the same -1.0664 value as per-draw). A stock twin on 21 in a velocity frame matches the per-draw
+pixels and motion exactly.
+
+Still to do: `vkCmdDrawIndexedIndirectCount` with GPU culling of resident parts, which would also
+take cascades off the per-draw path; and closing the remaining 0.06 ms (object block through a
+uniform path, or texture-array indexing).
 
 ## Stress scenes
 
@@ -294,10 +348,10 @@ D3D11 has no multi-draw indirect, so a run still costs one `DrawIndexedInstanced
 structured-buffer twin would only replace the per-draw object-constant update, not the draw
 calls. This is a Vulkan-only feature.
 
-Filed on Anomaly (`Docs/Extensibility.md`, `wiki/Framework-gaps.md`): a pack that replaces the
-voxel G-buffer pipeline (`post.geometry`) keeps the per-draw path, because the twin contract
-(Object block at set 3, binding 128, addressed by `InstanceIndex * 16`) belongs to the host.
-With `SE_VULKAN_VOXEL_BINDLESS` the host contract grows: set 3 binding 129 (material arrays),
-binding 130 (material constants), and `firstInstance` packing the group slot. Anomaly would need to
-publish that contract (a `post.geometry` voxel owner opting in to bindless addressing) so pack
-voxel shaders can use the resident main view.
+Filed on Anomaly (`Docs/Extensibility.md`): the host now derives the bindless twin from a pack's
+voxel G-buffer owner source itself (velocity or not), so packs need no new contract. The host
+contract stays internal: set 3 bindings 6 (material constants), 128 (objects), 129 (material
+arrays) and 131 (last frame's objects), and `firstInstance` packing the object offset and group
+slot. A pack whose vertex stage reads `SV_InstanceID` for anything other than Anomaly's instanced
+branch, or the constants in a way the adapter does not recognise, keeps the per-draw path (the
+error is in `NativeBackend.VoxelOwnerTwinError`).

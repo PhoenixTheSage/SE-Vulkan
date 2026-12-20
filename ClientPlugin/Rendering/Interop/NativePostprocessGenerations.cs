@@ -144,6 +144,7 @@ public sealed partial class NativeBackend
                 request.HbaoBaseModule=border.HbaoBaseModule;request.HbaoBaseDependencies=border.HbaoBaseDependencies;
             }
             artifacts.Add(id,VulkanShaderArtifact.FromCompilation(compiler.Compile(request),variant+"/"+generation.Fingerprint));
+            if(GeometryModule(id))VoxelOwnerTwin(id,artifacts,compiler,generation,identity,sources,defines,contracts);
         }
         ulong token=PrepareNativeGeneration(artifacts,generation.Fingerprint,restoresStock);return new object[]{token,generation.Fingerprint};
     }

@@ -104,13 +104,15 @@ void voxel_build_runs(WorldSubmission& out,size_t first,uint32_t n){
         if(kind==0){ends[k]=UINT32_MAX;continue;}
         ends[k]=next_real!=UINT32_MAX&&voxel_same_run(draws[next_real],draws[k])?ends[next_real]:k;next_real=k;}
 }
-// Resident voxel main view (SE_VULKAN_VOXEL_BINDLESS=1): whether this frame's emission may move main-view cells to the
-// resident buckets. Their recording needs both bindless twins and a G-buffer without the velocity target; with any
-// velocity pipeline the per-draw path keeps them (record_voxel_resident also falls back on a mismatched pass).
+// Resident voxel main view (default; SE_VULKAN_VOXEL_BINDLESS=0 turns it off): whether this frame's emission may move main-view cells to the
+// resident buckets. Their recording needs both bindless twins. Velocity pipelines elsewhere (grids, characters) are
+// fine: the stock twins write three targets and dynamicRenderingUnusedAttachments lets them draw in the velocity
+// pass, as the stock voxel pipelines do (voxel motion stays the cleared/camera-only value, as on DX11 without a voxel
+// owner). record_voxel_resident falls back on a mismatched pass.
 bool voxel_resident_allowed()const{
     if(!world.voxel_resident_requested||!world.voxel_indexed_layout||world.voxel_bindless_slots.empty()||world.pipelines.size()<22)return false;
-    for(uint32_t id:{20u,21u}){const auto& p=world.pipelines[id];if(!p.handle||!p.indexed||p.velocity)return false;}
-    for(const auto& p:world.pipelines)if(p.velocity)return false;
+    // A pack's velocity voxel owner keeps the path when its velocity twin was built (VoxelResidentVelocity-1).
+    for(uint32_t id:{20u,21u}){const auto& p=world.pipelines[id];if(!p.handle||!p.indexed||(p.velocity&&!world.voxel_velocity_layout))return false;}
     return true;
 }
 void emit_voxels_into(WorldSubmission& out){

@@ -68,7 +68,7 @@ bool motion_history(WorldSlot& slot,uint64_t signature){
 }
 // Prepares this frame's set-2 resources and the fourth main GBuffer attachment.
 bool gbuffer_velocity_begin(VkCommandBuffer cmd,WorldSlot& slot){
-    gbuffer_velocity.frame=false;gbuffer_velocity.cursor=gbuffer_velocity.palette_cursor=gbuffer_velocity.palette_capacity=0;gbuffer_velocity.indexed_prepared=gbuffer_velocity.indexed_ready=false;gbuffer_velocity.gpu_set={};
+    gbuffer_velocity.frame=false;gbuffer_velocity.voxel_resident=false;gbuffer_velocity.cursor=gbuffer_velocity.palette_cursor=gbuffer_velocity.palette_capacity=0;gbuffer_velocity.indexed_prepared=gbuffer_velocity.indexed_ready=false;gbuffer_velocity.gpu_set={};
     // Positions are camera-relative; a history-less GPU instance keeps DX11's camera-only motion.
     bool gpu_frame=opaque_stock.ready&&opaque_reference.frame_ready;
     if(gpu_frame){for(uint32_t i=0;i<3;++i){gbuffer_velocity.camera_delta[i]=gbuffer_velocity.camera_valid?float(opaque_reference.frame.camera[i]-gbuffer_velocity.camera[i]):0.f;gbuffer_velocity.camera[i]=opaque_reference.frame.camera[i];}gbuffer_velocity.camera_valid=true;}
@@ -76,7 +76,9 @@ bool gbuffer_velocity_begin(VkCommandBuffer cmd,WorldSlot& slot){
     if(gpu_frame){for(const auto& pipeline:opaque_stock.newer)gpu|=pipeline.velocity;for(const auto& pipeline:opaque_stock.older)gpu|=pipeline.velocity;}
     uint32_t cells=0;if(pass_ready_now()){const auto& groups=pass_groups();for(const auto& group:groups)if(group.key.view==0&&group.kind==native_pass::Kind::Colour&&group.count()&&pass_scene.pipelines.at(group.key.shader<4?group.key.shader:12+group.key.shader-4).velocity)++cells;}
     if((!live&&!gpu&&!cells)||!extent.width||!extent.height)return false;
-    uint32_t draws=cells,palettes=0;if(live)for(const auto& draw:world.current().draws)if(!(draw.packet.flags&(4096|8192))){const auto& pipe=world.pipelines[draw.packet.pipeline];if(pipe.velocity){++draws;if(pipe.bones!=0xFFFFFFFFu)++palettes;}}
+    // Resident voxel buckets drawn by a velocity twin share one frame entry (their parts carry flag 4096).
+    bool voxel_resident=false;if(voxel_resident_frame)for(const auto& b:world.current().voxel_resident_buckets)if(b.count&&b.pipeline<world.pipelines.size()&&world.pipelines[b.pipeline].velocity)voxel_resident=true;
+    uint32_t draws=cells+(voxel_resident?1u:0u),palettes=0;if(live)for(const auto& draw:world.current().draws)if(!(draw.packet.flags&(4096|8192))){const auto& pipe=world.pipelines[draw.packet.pipeline];if(pipe.velocity){++draws;if(pipe.bones!=0xFFFFFFFFu)++palettes;}}
     if(!draws&&!gpu)return false;
     gbuffer_velocity.stride=uint32_t((sizeof(GBufferVelocityConstants)+world.alignment-1)/world.alignment*world.alignment);gbuffer_velocity.capacity=draws+(gpu?1u:0u);
     auto& constants=gbuffer_velocity.constants[slot_index];world_buffer(constants,uint64_t(gbuffer_velocity.capacity)*gbuffer_velocity.stride,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
@@ -95,6 +97,8 @@ bool gbuffer_velocity_begin(VkCommandBuffer cmd,WorldSlot& slot){
     VkWriteDescriptorSet writes[4]{};for(uint32_t i=0;i<4;++i){writes[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};writes[i].dstSet=set;writes[i].dstBinding=bindings[i];writes[i].descriptorCount=1;writes[i].descriptorType=types[i];writes[i].pBufferInfo=&infos[i];}
     vkUpdateDescriptorSets(device,4,writes,0,nullptr);gbuffer_velocity.set=set;
     gbuffer_velocity.history=motion_history(slot,motion_signature());gbuffer_velocity.frame=true;
+    gbuffer_velocity.voxel_resident=voxel_resident;
+    if(voxel_resident){auto c=gbuffer_velocity_frame_constants(slot);c.has_history=gbuffer_velocity.history?1u:0u;c.has_prev_world=c.has_history;gbuffer_velocity.voxel_offset=gbuffer_velocity_store(c);}
     if(gpu){
         // USE_SIMPLE_INSTANCING reads t15 per instance: the adapter resolves instance -> actor through the
         // culled references and reads the replay's previous actor rows; b0 is per frame.

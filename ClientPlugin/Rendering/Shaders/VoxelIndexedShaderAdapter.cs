@@ -37,7 +37,8 @@ public static class VoxelIndexedShaderAdapter
         if(dependencies.Any(d=>!expected.TryGetValue(d.Path,out string hash)||hash!=d.Sha256))
             throw new InvalidDataException("Voxel indexed stock source differs from its authenticated catalog snapshot.");
         bool Has(string name)=>request.Defines.ContainsKey(name);
-        if(!Has("USE_VOXEL_DATA")||Has("USE_SKINNING")||Has("USE_MERGE_INSTANCING")||Has("USE_SIMPLE_INSTANCING")||Has("USE_GENERIC_INSTANCING")||Has("ANOMALY_VELOCITY"))
+        // ANOMALY_VELOCITY (a pack's velocity voxel owner) is accepted for the bindless twin only (ApplyVelocity).
+        if(!Has("USE_VOXEL_DATA")||Has("USE_SKINNING")||Has("USE_MERGE_INSTANCING")||Has("USE_SIMPLE_INSTANCING")||Has("USE_GENERIC_INSTANCING")||(Has("ANOMALY_VELOCITY")&&!request.VoxelResident))
             throw new InvalidDataException("Unsupported voxel indexed source contract; retain the per-draw path.");
         bool vertex=request.EntryPoint=="__vertex_shader",pixel=request.EntryPoint=="__pixel_shader";
         if(!vertex&&!pixel)throw new InvalidDataException("Voxel indexed adaptation only accepts stock geometry vertex/pixel stages.");
@@ -52,14 +53,25 @@ public static class VoxelIndexedShaderAdapter
         source=Once(source,@"cbuffer\s+Object\s*:\s*register\s*\(\s*b2\s*\)\s*\{\s*ObjectConstants\s+object_\s*;\s*\}\s*;",_=>header);
         bool resident=request.VoxelResident;
         if(resident)source=ApplyBindless(source,pixel);
+        bool velocity=Has("ANOMALY_VELOCITY")&&vertex;
+        if(velocity)source=ApplyVelocity(source);
         string structure=vertex?"VertexStageOutput":Regex.IsMatch(source,@"struct\s+PixelStageInput\b")?"PixelStageInput":Regex.IsMatch(source,@"struct\s+VertexStageOutput\b")?"VertexStageOutput":null;
         if(structure==null)throw new InvalidDataException("Voxel indexed stage has no stage interface to carry the object offset.");
         source=Once(source,@"struct\s+"+structure+@"\s*\{",m=>m.Value+"\n"+Varying+"\n"+(resident?GroupVarying+"\n":""));
-        if(vertex)source=Once(source,@"void\s+__vertex_shader\s*\(([^)]*)\)\s*\{",m=>{
-            if(Regex.IsMatch(m.Groups[1].Value,@"\bSV_InstanceID\b"))throw new InvalidDataException("Voxel indexed vertex stage already reads SV_InstanceID.");
-            return "void __vertex_shader("+m.Groups[1].Value+",uint sevk_instance:SV_InstanceID){\n"+
-                (resident?"uint sevk_at=(sevk_instance&0xFFFFFFu)*16u;output.sevk_group=sevk_instance>>24;":"uint sevk_at=sevk_instance*16u;")+
-                "sevk_voxel_object(sevk_at);output.sevk_object_at=sevk_at;\n";});
+        if(vertex){
+            // Anomaly's patched stage already takes SV_InstanceID for its instanced branch. Per-draw voxel draws see 0
+            // there (one instance, firstInstance 0), so its other reads become 0 and the parameter carries the packing.
+            var signature=Regex.Match(source,@"void\s+__vertex_shader\s*\(([^)]*)\)");
+            var existing=signature.Success?Regex.Match(signature.Groups[1].Value,@"\buint\s+(\w+)\s*:\s*SV_InstanceID\b"):Match.Empty;
+            if(existing.Success){string name=existing.Groups[1].Value;
+                source=source.Substring(0,signature.Index)+signature.Value.Replace(existing.Value,"uint sevk_instance:SV_InstanceID")+Regex.Replace(source.Substring(signature.Index+signature.Length),@"\b"+name+@"\b","0u");}
+            source=Once(source,@"void\s+__vertex_shader\s*\(([^)]*)\)\s*\{",m=>{
+                bool reused=Regex.IsMatch(m.Groups[1].Value,@"\buint\s+sevk_instance\s*:\s*SV_InstanceID\b");
+                if(!reused&&Regex.IsMatch(m.Groups[1].Value,@"\bSV_InstanceID\b"))throw new InvalidDataException("Voxel indexed vertex stage reads SV_InstanceID in an unsupported form.");
+                return (velocity?VelocityRows:"")+"void __vertex_shader("+m.Groups[1].Value+(reused?"":",uint sevk_instance:SV_InstanceID")+"){\n"+
+                    (resident?"uint sevk_at=(sevk_instance&0xFFFFFFu)*16u;output.sevk_group=sevk_instance>>24;":"uint sevk_at=sevk_instance*16u;")+
+                    "sevk_voxel_object(sevk_at);"+(velocity?"sevk_voxel_velocity_rows(sevk_at);":"")+"output.sevk_object_at=sevk_at;\n";});
+        }
         else source=Once(source,@"void\s+__pixel_shader\s*\(([^)]*)\)\s*\{",m=>m.Value+"\nsevk_voxel_object(input.sevk_object_at);"+(resident?"sevk_group=input.sevk_group;":"")+"\n");
         return source;
     }
@@ -71,7 +83,29 @@ public static class VoxelIndexedShaderAdapter
     // cbuffer layout VulkanVoxelMaterials writes); VerifyMaterials checks the stock block size.
     public const string ResidentContract="VoxelResidentMaterials-3";
     public const int MaterialGroups=128,MaterialBlockBytes=30720,MaterialBytes=240;
-    public static string ContractFor(VulkanShaderRequest request)=>request.VoxelResident?ResidentContract:Contract;
+    public static string ContractFor(VulkanShaderRequest request)=>request.VoxelResident?(request.Defines!=null&&request.Defines.ContainsKey("ANOMALY_VELOCITY")?VelocityContract:ResidentContract):Contract;
+    // Velocity twin (contract VoxelResidentVelocity-1) of a pack's voxel G-buffer owner with Anomaly's velocity contract.
+    // The per-draw path gives each draw currToPrev = Prev * Invert(Curr) in b0 space2 (AnomalyPrevRow0-2,
+    // AnomalyHasPrevWorld). One indirect draw covers many parts, so native binds one frame entry (AnomalyHasPrevWorld
+    // = the frame's motion history) and the vertex stage derives each part's rows from its current Object block and
+    // last frame's block at the same offset (set 3 binding 131: the previous slot's object buffer; matching draw
+    // signatures keep offsets stable, the same rule as gbuffer_velocity_draw). Voxels are static, so this is DX11's
+    // camera-only voxel motion.
+    public const string VelocityContract="VoxelResidentVelocity-1";
+    private const string VelocityRows="void sevk_voxel_velocity_rows(uint at){\nAnomalyHasPrevWorld=0;AnomalyPrevRow0=float4(1,0,0,0);AnomalyPrevRow1=float4(0,1,0,0);AnomalyPrevRow2=float4(0,0,1,0);\n"+
+        "[branch] if(sevk_cb_AnomalyHasPrevWorld!=0){\n"+
+        "float3x3 m=float3x3(object_.matrix_row0.xyz,object_.matrix_row1.xyz,object_.matrix_row2.xyz);float3 t=float3(object_.matrix_row0.w,object_.matrix_row1.w,object_.matrix_row2.w);float det=dot(m[0],cross(m[1],m[2]));\n"+
+        "[branch] if(abs(det)>1e-12){float3x3 inv=transpose(float3x3(cross(m[1],m[2]),cross(m[2],m[0]),cross(m[0],m[1])))/det;\n"+
+        "float4 p0=asfloat(sevk_voxel_previous.Load4(at+48)),p1=asfloat(sevk_voxel_previous.Load4(at+64)),p2=asfloat(sevk_voxel_previous.Load4(at+80));\n"+
+        "float3x3 r=mul(float3x3(p0.xyz,p1.xyz,p2.xyz),inv);float3 rt=float3(p0.w,p1.w,p2.w)-mul(r,t);AnomalyPrevRow0=float4(r[0],rt.x);AnomalyPrevRow1=float4(r[1],rt.y);AnomalyPrevRow2=float4(r[2],rt.z);AnomalyHasPrevWorld=1;}}\n}\n";
+    private static string ApplyVelocity(string source)
+    {
+        if(Fields.First(f=>f.Field=="matrix_row0").Offset!=48||Fields.First(f=>f.Field=="matrix_row1").Offset!=64||Fields.First(f=>f.Field=="matrix_row2").Offset!=80)throw new InvalidDataException("Voxel velocity twin row offsets changed.");
+        source=Once(source,@"cbuffer\s+AnomalyVelocity\s*:[^{]*\{[^}]*\}\s*;",m=>Regex.Replace(m.Value,@"\b(AnomalyPrevRow[0-2]|AnomalyHasPrevWorld)\b","sevk_cb_$1")+
+            "\n[[vk::binding(131,3)]] ByteAddressBuffer sevk_voxel_previous;\nstatic float4 AnomalyPrevRow0,AnomalyPrevRow1,AnomalyPrevRow2;static uint AnomalyHasPrevWorld;\n");
+        if(Regex.IsMatch(source,@"\bAnomalyPrev(World|Bones)\s*\["))throw new InvalidDataException("Voxel velocity twin found per-instance history reads.");
+        return source;
+    }
     private const string GroupVarying="nointerpolation uint sevk_group : SEVK_GROUP;";
     private static string ApplyBindless(string source,bool pixel)
     {

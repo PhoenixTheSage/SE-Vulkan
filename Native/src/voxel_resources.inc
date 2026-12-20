@@ -18,7 +18,7 @@ void set_voxel_material(uint64_t id,const void* constants,uint32_t bytes,const u
     auto it=world.voxel_materials.find(id);if(it!=world.voxel_materials.end()){Mesh old{};old.vertices=it->second.constants;retired.push_back({next_completion,{},old});it->second=m;recycle_cached_voxel(id);}else world.voxel_materials.emplace(id,m);
     voxel_bindless_assign(id);
 }
-// Resident voxel main view (SE_VULKAN_VOXEL_BINDLESS=1): a material group keeps one bindless slot while it lives; a
+// Resident voxel main view (default; SE_VULKAN_VOXEL_BINDLESS=0 turns it off): a material group keeps one bindless slot while it lives; a
 // replacement keeps its slot. The cell emission job reads the slot table, so it is joined first. Prepared world
 // slots copy the table when its version moves (prepare_voxel_resident).
 void voxel_bindless_assign(uint64_t id){

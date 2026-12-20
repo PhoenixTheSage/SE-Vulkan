@@ -168,6 +168,8 @@ WorldPipeline build_world_pipeline(uint32_t id,const void* vertex,uint64_t vb,co
             if(indexed&&b.set==3&&b.binding==128&&b.count==1&&b.descriptor_type==SPV_REFLECT_DESCRIPTOR_TYPE_STORAGE_BUFFER)continue;
             // Resident twin: bindless material arrays (129) and constants (set 3 binding 6, 128 uniform blocks); it no longer reads set 0's 6 or 138-143.
             if(indexed&&world.voxel_resident_requested&&b.set==3&&b.binding==129&&b.count==3*128&&b.descriptor_type==SPV_REFLECT_DESCRIPTOR_TYPE_SAMPLED_IMAGE&&b.image.dim==SpvDim2D&&b.image.arrayed&&!b.image.ms)continue;
+            // Velocity twin: last frame's object buffer (131), read for each part's currToPrev rows.
+            if(indexed&&world.voxel_resident_requested&&b.set==3&&b.binding==131&&b.count==1&&b.descriptor_type==SPV_REFLECT_DESCRIPTOR_TYPE_STORAGE_BUFFER)continue;
             if(indexed&&world.voxel_resident_requested&&b.set==3&&b.binding==6&&b.count==128&&b.descriptor_type==SPV_REFLECT_DESCRIPTOR_TYPE_UNIFORM_BUFFER&&b.block.size==30720)continue;
             if(indexed&&b.binding==2&&b.set==0)throw std::runtime_error("voxel indexed twin still reads the Object uniform block");
             bool ok=b.set==0 && b.count==1 && (uniform || image || sample);
@@ -204,9 +206,10 @@ WorldPipeline build_world_pipeline(uint32_t id,const void* vertex,uint64_t vb,co
         bool velocity=false;std::array<VkFormat,7> velocity_formats{};uint32_t velocity_count=gbuffer_owner_formats(pr,admitted,velocity,velocity_formats);
         if(velocity_resources&&!velocity)throw std::runtime_error("world pipeline "+std::to_string(id)+" binds velocity resources without writing Target3");
         if(velocity)gbuffer_velocity_layouts();
-        if(indexed&&(velocity||!voxel||source_id>=32))throw std::runtime_error("voxel indexed twin outside the G-buffer voxel contract");
+        if(indexed&&(!voxel||source_id>=32||(velocity&&!world.voxel_resident_requested)))throw std::runtime_error("voxel indexed twin outside the G-buffer voxel contract");
+        if(indexed&&velocity)init_voxel_velocity_layout();
         uint32_t blend=0;if(decal){const uint32_t roles[]{1,2,3,7};blend=64+roles[(id-128)/20%4]+(((id-128)%20>=10)?8u:0u);}
-        bool shadow=source_id>=32 && source_id<64;const VkFormat highlight_format=VK_FORMAT_R16G16B16A16_SFLOAT;const VkFormat probe_formats[]{stock_probe_format,stock_probe_format};auto pipeline=world_graphics(vs,"__vertex_shader",ps,"__pixel_shader",highlight?highlights.pipeline_layout:probe?probes.material_pipeline_layout:velocity?gbuffer_velocity.pipeline_layout:indexed?world.voxel_indexed_layout:world.material_pipeline_layout,bindings,attributes,highlight?&highlight_format:probe?probe_formats:shadow?nullptr:velocity?velocity_formats.data():stock_formats.data(),highlight?1:probe?2:shadow?0:velocity?velocity_count:3,true,shadow,false,false,blend,highlight||world_cutout(id)||decal,VK_NULL_HANDLE,false,false,false,false,decal?VK_CULL_MODE_BACK_BIT:VK_CULL_MODE_NONE,decal?VK_FRONT_FACE_CLOCKWISE:VK_FRONT_FACE_COUNTER_CLOCKWISE,VK_COMPARE_OP_GREATER_OR_EQUAL,false,!voxel&&!highlight);
+        bool shadow=source_id>=32 && source_id<64;const VkFormat highlight_format=VK_FORMAT_R16G16B16A16_SFLOAT;const VkFormat probe_formats[]{stock_probe_format,stock_probe_format};auto pipeline=world_graphics(vs,"__vertex_shader",ps,"__pixel_shader",highlight?highlights.pipeline_layout:probe?probes.material_pipeline_layout:velocity&&indexed?world.voxel_velocity_layout:velocity?gbuffer_velocity.pipeline_layout:indexed?world.voxel_indexed_layout:world.material_pipeline_layout,bindings,attributes,highlight?&highlight_format:probe?probe_formats:shadow?nullptr:velocity?velocity_formats.data():stock_formats.data(),highlight?1:probe?2:shadow?0:velocity?velocity_count:3,true,shadow,false,false,blend,highlight||world_cutout(id)||decal,VK_NULL_HANDLE,false,false,false,false,decal?VK_CULL_MODE_BACK_BIT:VK_CULL_MODE_NONE,decal?VK_FRONT_FACE_CLOCKWISE:VK_FRONT_FACE_COUNTER_CLOCKWISE,VK_COMPARE_OP_GREATER_OR_EQUAL,false,!voxel&&!highlight);
         bool indirect_safe=type>=2;
         for(uint32_t i=0;i<vr.input_variable_count;++i)if(vr.input_variables[i]->decoration_flags&SPV_REFLECT_DECORATION_BUILT_IN)indirect_safe=false;
         auto& p=candidate;p={pipeline,object_bytes,type,indirect_safe&&!velocity};p.velocity=velocity;p.row0=p.row1=p.row2=0xFFFFFFFFu;reflect_motion_rows(vr,p.row0,p.row1,p.row2);if(type==1)p.bones=reflect_bone_palette(vr);
@@ -259,10 +262,18 @@ void init_voxel_indexed_layout(){
     if(world.voxel_indexed_layout)return;init_world_layouts();
     VkDescriptorSetLayoutCreateInfo empty{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};check(vkCreateDescriptorSetLayout(device,&empty,nullptr,&world.voxel_empty_layout),"create empty voxel indexed layout");
     VkDescriptorSetLayoutBinding objects[]{{128,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},
-        {129,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,3*128,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},{6,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,128,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr}};
-    VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};info.bindingCount=world.voxel_resident_requested?3:1;info.pBindings=objects;check(vkCreateDescriptorSetLayout(device,&info,nullptr,&world.voxel_objects_layout),"create voxel object storage layout");
+        {129,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,3*128,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},{6,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,128,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},
+        {131,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr}};
+    VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};info.bindingCount=world.voxel_resident_requested?4:1;info.pBindings=objects;check(vkCreateDescriptorSetLayout(device,&info,nullptr,&world.voxel_objects_layout),"create voxel object storage layout");
     VkDescriptorSetLayout sets[]{world.material_layout,world.voxel_empty_layout,world.voxel_empty_layout,world.voxel_objects_layout};
     VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};layout.setLayoutCount=4;layout.pSetLayouts=sets;check(vkCreatePipelineLayout(device,&layout,nullptr,&world.voxel_indexed_layout),"create voxel indexed pipeline layout");
+}
+// Velocity twin layout (a pack's velocity voxel owner): set 2 is the G-buffer velocity set (one frame entry at binding 0),
+// set 3 the resident objects, arrays, constants and last frame's objects.
+void init_voxel_velocity_layout(){
+    if(world.voxel_velocity_layout)return;init_voxel_indexed_layout();gbuffer_velocity_layouts();
+    VkDescriptorSetLayout sets[]{world.material_layout,world.voxel_empty_layout,gbuffer_velocity.layout,world.voxel_objects_layout};
+    VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};layout.setLayoutCount=4;layout.pSetLayouts=sets;check(vkCreatePipelineLayout(device,&layout,nullptr,&world.voxel_velocity_layout),"create voxel velocity twin layout");
 }
 // Installs the draw-index twin (and its early-depth twin) on the live stock voxel G-buffer pipeline. Called after
 // every init_world_pipeline of that id, which drops the previous twins with the pipeline. A guest-owned voxel pipeline
@@ -278,8 +289,11 @@ void init_world_voxel_indexed(uint32_t id,const void* vertex,uint64_t vb,const v
 }
 // Builds the twin (and its early-depth twin) and installs it on the live pipeline, destroying any previous twin; the
 // caller has waited for the GPU or knows the live pipeline has no twin in flight.
-void install_voxel_twin(uint32_t id,const void* vertex,uint64_t vb,const void* pixel,uint64_t pb){
-    auto& live=world.pipelines[id];init_voxel_indexed_layout();
+void install_voxel_twin(uint32_t id,const void* vertex,uint64_t vb,const void* pixel,uint64_t pb){attach_voxel_twin(world.pipelines[id],id,vertex,vb,pixel,pb);}
+// Builds the twin onto a pipeline: the live one, or a pack owner's candidate (build_geometry_generation), which
+// activation then installs with its twin.
+void attach_voxel_twin(WorldPipeline& live,uint32_t id,const void* vertex,uint64_t vb,const void* pixel,uint64_t pb){
+    init_voxel_indexed_layout();
     uint32_t fade=world.distance_fade_at;auto twin=build_world_pipeline(id,vertex,vb,pixel,pb,fade,true);
     if(live.early){std::vector<uint32_t> patched;if(spirv_with_early_tests(pixel,pb,patched)){uint32_t early_fade=world.distance_fade_at;
         try{auto early=build_world_pipeline(id,vertex,vb,patched.data(),patched.size()*4,early_fade,true);twin.early=early.handle;early.handle=VK_NULL_HANDLE;world_destroy_pipeline(early);}catch(...){world_destroy_pipeline(twin);throw;}}}
@@ -376,7 +390,7 @@ void cleanup_world() noexcept {
     for(uint32_t s=0;s<2;++s)for(uint32_t k=0;k<8;++k){if(world.spot_pools[s][k])vkDestroyCommandPool(device,world.spot_pools[s][k],nullptr);world.spot_pools[s][k]=VK_NULL_HANDLE;world.spot_commands[s][k].clear();world.spot_used[s][k]=0;}
     for(auto& p:world.pipelines){if(p.handle)vkDestroyPipeline(device,p.handle,nullptr);if(p.stock_cascade)vkDestroyPipeline(device,p.stock_cascade,nullptr);if(p.stock_spot)vkDestroyPipeline(device,p.stock_spot,nullptr);if(p.early)vkDestroyPipeline(device,p.early,nullptr);if(p.indexed)vkDestroyPipeline(device,p.indexed,nullptr);if(p.indexed_early)vkDestroyPipeline(device,p.indexed_early,nullptr);}
     for(auto p:world.other_hdr_lights)if(p)vkDestroyPipeline(device,p,nullptr);for(auto p:world.lights)if(p)vkDestroyPipeline(device,p,nullptr);if(world.compose)vkDestroyPipeline(device,world.compose,nullptr);if(world.resolve)vkDestroyPipeline(device,world.resolve,nullptr);if(world.fullscreen)vkDestroyShaderModule(device,world.fullscreen,nullptr);
-    for(auto& b:world.indirect_buffers)destroy_buffer(b);for(auto& b:world.voxel_commands)destroy_buffer(b);for(auto& b:world.voxel_resident_constants)destroy_buffer(b);for(auto& b:world.voxel_resident_streams)destroy_buffer(b);if(world.voxel_resident_pool){vkDestroyDescriptorPool(device,world.voxel_resident_pool,nullptr);world.voxel_resident_pool=VK_NULL_HANDLE;for(uint32_t s=0;s<2;++s){world.voxel_resident_sets[s]=VK_NULL_HANDLE;world.voxel_resident_versions[s]=0;}}if(world.voxel_indexed_layout)vkDestroyPipelineLayout(device,world.voxel_indexed_layout,nullptr);
+    for(auto& b:world.indirect_buffers)destroy_buffer(b);for(auto& b:world.voxel_commands)destroy_buffer(b);for(auto& b:world.voxel_resident_constants)destroy_buffer(b);for(auto& b:world.voxel_resident_streams)destroy_buffer(b);if(world.voxel_resident_pool){vkDestroyDescriptorPool(device,world.voxel_resident_pool,nullptr);world.voxel_resident_pool=VK_NULL_HANDLE;for(uint32_t s=0;s<2;++s){world.voxel_resident_sets[s]=VK_NULL_HANDLE;world.voxel_resident_versions[s]=0;}}if(world.voxel_indexed_layout)vkDestroyPipelineLayout(device,world.voxel_indexed_layout,nullptr);if(world.voxel_velocity_layout){vkDestroyPipelineLayout(device,world.voxel_velocity_layout,nullptr);world.voxel_velocity_layout=VK_NULL_HANDLE;}
     for(auto l:{world.voxel_objects_layout,world.voxel_empty_layout})if(l)vkDestroyDescriptorSetLayout(device,l,nullptr);
     for(auto& transient:world.atlas_transients){for(auto v:transient.views)vkDestroyImageView(device,v,nullptr);for(auto set:transient.sets)vkFreeDescriptorSets(device,descriptors,1,&set);}
     for(auto pipeline:world.copy_pipelines)if(pipeline)vkDestroyPipeline(device,pipeline,nullptr);if(world.copy_pipeline_layout)vkDestroyPipelineLayout(device,world.copy_pipeline_layout,nullptr);if(world.copy_layout)vkDestroyDescriptorSetLayout(device,world.copy_layout,nullptr);

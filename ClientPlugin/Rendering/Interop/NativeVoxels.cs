@@ -19,9 +19,11 @@ public sealed partial class NativeBackend
     // pipelines (20, 21) get a twin that reads its Object block from the frame's object storage buffer, so native can
     // merge consecutive cells of one material into one indirect draw. Compiled from the installed stock source on first
     // use of each quality tier and cached; any failure leaves the per-draw path.
-    // SE_VULKAN_VOXEL_BINDLESS=1 (implies the twins) builds them bindless (VoxelResidentMaterials-3): native draws the
-    // main-view voxel cells from resident per-part commands, crossing material groups.
-    public static readonly bool VoxelResidentRequested=Environment.GetEnvironmentVariable("SE_VULKAN_VOXEL_BINDLESS")=="1";
+    // Bindless twins are the default (VoxelResidentMaterials-3): native draws the main-view voxel cells from resident
+    // per-part commands, crossing material groups. SE_VULKAN_VOXEL_BINDLESS=0 keeps the per-draw path (with
+    // SE_VULKAN_VOXEL_INDEXED=1, the indexed prototype); SE_VULKAN_VOXEL_INDEXED=0 turns every voxel twin off. A native
+    // library or device without the bindless path rejects the twins and keeps the per-draw path.
+    public static readonly bool VoxelResidentRequested=Environment.GetEnvironmentVariable("SE_VULKAN_VOXEL_INDEXED")!="0"&&Environment.GetEnvironmentVariable("SE_VULKAN_VOXEL_BINDLESS")!="0";
     public static readonly bool VoxelIndexedRequested=VoxelResidentRequested||Environment.GetEnvironmentVariable("SE_VULKAN_VOXEL_INDEXED")=="1";
     public string VoxelIndexedStatus { get; private set; }="off";
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int VoxelIndexedFn(IntPtr context,uint id,byte[] vertex,ulong vertexBytes,byte[] pixel,ulong pixelBytes);

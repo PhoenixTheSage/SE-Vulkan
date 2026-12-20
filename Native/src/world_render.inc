@@ -362,7 +362,7 @@ void prepare_voxel_indexed(WorldSlot& slot){
     auto set=world_set(slot,world.voxel_objects_layout);world_write_buffer(set,128,slot.objects,slot.objects.bytes,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
     world.voxel_objects_set=set;voxel_indexed_frame=true;
 }
-// Resident voxel main view (SE_VULKAN_VOXEL_BINDLESS=1): uploads this frame's bucket streams and refreshes the slot's
+// Resident voxel main view (default; SE_VULKAN_VOXEL_BINDLESS=0 turns it off): uploads this frame's bucket streams and refreshes the slot's
 // set 3: binding 128 the frame's object buffer, 129 every bindless group's three arrays (slot*3+role; free slots repeat
 // a live array: the binding is fully read), 130 their constant blocks, copied from host copies when a group changed.
 bool voxel_resident_frame=false;
@@ -370,7 +370,7 @@ void prepare_voxel_resident(WorldSlot& slot){
     voxel_resident_frame=false;const auto& cur=world.current();
     if(!world.voxel_resident_requested||cur.voxel_resident_buckets.empty()||cur.voxel_resident_commands.empty())return;
     if(cur.voxel_resident_set_draw>=cur.draws.size()||cur.voxel_resident_draws.size()!=cur.voxel_resident_commands.size()){record_count("voxel resident stale tables",1.0);return;}
-    if(!world.voxel_resident_pool){VkDescriptorPoolSize sizes[]{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2},{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,2*3*128},{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,2*128}};
+    if(!world.voxel_resident_pool){VkDescriptorPoolSize sizes[]{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,4},{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,2*3*128},{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,2*128}};
         VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};info.maxSets=2;info.poolSizeCount=3;info.pPoolSizes=sizes;check(vkCreateDescriptorPool(device,&info,nullptr,&world.voxel_resident_pool),"create voxel resident pool");
         VkDescriptorSetLayout layouts[2]{world.voxel_objects_layout,world.voxel_objects_layout};VkDescriptorSetAllocateInfo a{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};a.descriptorPool=world.voxel_resident_pool;a.descriptorSetCount=2;a.pSetLayouts=layouts;
         check(vkAllocateDescriptorSets(device,&a,world.voxel_resident_sets),"allocate voxel resident sets");}
@@ -395,6 +395,9 @@ void prepare_voxel_resident(WorldSlot& slot){
     world_buffer(stream,bytes,VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);std::memcpy(stream.mapped,cur.voxel_resident_commands.data(),bytes);
     check(vmaFlushAllocation(allocator,stream.memory,0,bytes),"flush voxel resident commands");
     world_write_buffer(set,128,slot.objects,slot.objects.bytes,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    // Velocity twins read last frame's object block at the same offset; they only read it when the frame has motion
+    // history (matching draw signatures), so any valid buffer serves otherwise.
+    {auto& previous=world.slots[(slot_index+1)%world.slots.size()];Buffer& rows=previous.objects.handle&&previous.objects.bytes?previous.objects:slot.objects;world_write_buffer(set,131,rows,rows.bytes,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);}
     voxel_resident_frame=true;
 }
 // Records the resident buckets: one indirect draw per bucket (split at maxDrawIndirectCount). Set 0 is any voxel draw's
@@ -403,17 +406,24 @@ void prepare_voxel_resident(WorldSlot& slot){
 std::atomic<uint32_t> voxel_resident_calls{0},voxel_resident_parts{0},voxel_resident_fallbacks{0};
 uint32_t record_voxel_resident(VkCommandBuffer cmd,WorldSlot& slot,uint32_t color_count){
     if(!voxel_resident_frame)return 0;const auto& cur=world.current();
-    bool twins=color_count==3;for(const auto& b:cur.voxel_resident_buckets)twins=twins&&b.pipeline<world.pipelines.size()&&world.pipelines[b.pipeline].indexed&&!world.pipelines[b.pipeline].velocity;
+    // Stock twins draw in any G-buffer pass (unused attachments in the velocity pass); velocity twins (a pack's velocity
+    // voxel owner) need the velocity pass and its prepared frame entry.
+    bool twins=color_count==3||(color_count>3&&gbuffer_velocity_supported);for(const auto& b:cur.voxel_resident_buckets){if(b.pipeline>=world.pipelines.size()){twins=false;break;}const auto& p=world.pipelines[b.pipeline];
+        twins=twins&&p.indexed&&(!p.velocity||(color_count>3&&gbuffer_velocity.frame&&gbuffer_velocity.voxel_resident&&world.voxel_velocity_layout));}
     frame_mark("gbuffer voxels");
     if(!twins){voxel_resident_fallbacks.fetch_add(1,std::memory_order_relaxed);
         std::vector<uint32_t> selection(cur.voxel_resident_draws);std::sort(selection.begin(),selection.end());
         return record_world_selection(cmd,slot,selection,-1).commands;}
     const VkDescriptorSet material=cur.materials[cur.voxel_resident_set_draw];const uint32_t zero[2]{0,0};
-    vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,world.voxel_indexed_layout,0,1,&material,2,zero);
-    vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,world.voxel_indexed_layout,3,1,&world.voxel_resident_sets[slot_index],0,nullptr);
+    // Set 2 differs between the stock and velocity twin layouts, so a change of layout rebinds sets 0, 2 and 3.
+    VkPipelineLayout layout=VK_NULL_HANDLE;
+    auto bind=[&](bool velocity){VkPipelineLayout want=velocity?world.voxel_velocity_layout:world.voxel_indexed_layout;if(want==layout)return;layout=want;
+        vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&material,2,zero);
+        if(velocity){const uint32_t offsets[2]{gbuffer_velocity.voxel_offset,0};vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,2,1,&gbuffer_velocity.set,2,offsets);}
+        vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,3,1,&world.voxel_resident_sets[slot_index],0,nullptr);};
     uint32_t calls=0;VkPipeline bound=VK_NULL_HANDLE;VkBuffer vb=VK_NULL_HANDLE,ib=VK_NULL_HANDLE;
     for(int pass=0;pass<2;++pass)for(const auto& b:cur.voxel_resident_buckets){if(b.early!=(pass==0)||!b.count)continue;
-        const auto& p=world.pipelines[b.pipeline];VkPipeline handle=b.early&&p.indexed_early?p.indexed_early:p.indexed;
+        const auto& p=world.pipelines[b.pipeline];VkPipeline handle=b.early&&p.indexed_early?p.indexed_early:p.indexed;bind(p.velocity);
         if(handle!=bound){vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,handle);bound=handle;}
         if(vb!=b.vertices){const VkDeviceSize at0=0;vkCmdBindVertexBuffers(cmd,0,1,&b.vertices,&at0);vb=b.vertices;}
         if(ib!=b.indices){vkCmdBindIndexBuffer(cmd,b.indices,0,VK_INDEX_TYPE_UINT32);ib=b.indices;}

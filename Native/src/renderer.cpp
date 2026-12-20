@@ -402,7 +402,7 @@ struct alignas(64) WorldSubmission {
     // instanceCount 0 for draws outside the main G-buffer; voxel_run_end[k] is the last relative draw its run may
     // cover (UINT32_MAX: not a run member). Cleared with the draws.
     uint32_t voxel_first{};std::vector<WorldIndirectPlan::Command> voxel_commands;std::vector<uint32_t> voxel_run_end;
-    // Resident voxel main view (SE_VULKAN_VOXEL_BINDLESS=1, emit_voxels_into): the main-view parts of resident cells,
+    // Resident voxel main view (default; SE_VULKAN_VOXEL_BINDLESS=0 turns it off; emit_voxels_into): the main-view parts of resident cells,
     // copied from their cells' resident commands into one stream per bucket (pipeline, early, geometry page), in record
     // order; their per-part draws carry 4096 (outside main) and stay for shadows, probes and spot shadows.
     // voxel_resident_set_draw names a voxel draw whose material set binds set 0 (frame, samplers, random texture).
@@ -416,7 +416,7 @@ struct WorldState {ModelState models;
     bool lighting_diagnostics{};Image lighting_stages[3]{},lighting_terms[7]{};VkPipeline lighting_terms_pipeline{};VkSampler lighting_terms_sampler{};uint32_t lighting_stage_width{},lighting_stage_height{},lighting_stage_valid{};VkFormat lighting_stage_format{};
     // Compact per-recipe summary the world intake checks handles and spans against: the full records are
     // large and scattered, so a 3,000-draw scan of them is cache-bound.
-    // vx_*: a valid voxel recipe's resident indirect command (SE_VULKAN_VOXEL_BINDLESS=1, brief_recipe): index count, first
+    // vx_*: a valid voxel recipe's resident indirect command (bindless default, brief_recipe): index count, first
     // index and vertex offset inside its geometry pages, its pages and pipeline, and its material group's bindless slot.
     struct RecipeBrief {uint32_t generation{},object_bytes{};bool alive{},valid{},instanced{},decal{};
         bool vx_resident{};uint8_t vx_group{};uint16_t vx_pipeline{};uint32_t vx_count{},vx_first{};int32_t vx_vertex{};VkBuffer vx_vertices{},vx_indices{};};std::vector<RecipeBrief> recipe_brief;
@@ -454,12 +454,12 @@ struct WorldState {ModelState models;
     SevkIndirectStats indirect_stats{sizeof(SevkIndirectStats),SEVK_ABI_VERSION};
     Buffer indirect_buffers[2];
     // Voxel draw-index twins: set 3 holds the frame's object buffer (sets 1 and 2 empty); one command buffer per slot.
-    VkDescriptorSetLayout voxel_objects_layout{},voxel_empty_layout{};VkPipelineLayout voxel_indexed_layout{};Buffer voxel_commands[2];
+    VkDescriptorSetLayout voxel_objects_layout{},voxel_empty_layout{};VkPipelineLayout voxel_indexed_layout{},voxel_velocity_layout{};Buffer voxel_commands[2];
     bool voxel_indexed_requested{};VkDescriptorSet voxel_objects_set{};
     // The last installed draw-index twin modules of pipelines 20 and 21 (init_world_voxel_indexed): a stock-restore
     // geometry generation rebuilds 20/21 without twins, and post_activate_pending reinstalls them from these.
     std::array<std::vector<uint8_t>,2> voxel_twin_vertex,voxel_twin_pixel;
-    // Resident voxel main view (SE_VULKAN_VOXEL_BINDLESS=1): bindless material groups. A voxel material id takes a
+    // Resident voxel main view (default; SE_VULKAN_VOXEL_BINDLESS=0 turns it off): bindless material groups. A voxel material id takes a
     // slot (0..127) while it lives; each world slot keeps its own set 3 (objects, the slots' arrays at binding 129 as
     // slot*3+role, their constants at binding 130) and constants copy, refreshed at prepare when the table changed.
     bool voxel_resident_requested{};uint64_t voxel_bindless_version=1;std::unordered_map<uint64_t,uint32_t> voxel_bindless_slots;std::array<uint64_t,128> voxel_bindless_ids{};uint32_t voxel_bindless_used=0;
@@ -511,7 +511,7 @@ struct GpuOwnerState {PostStage reduction{};GpuOwnerSlot slots[2];std::vector<st
 struct GBufferVelocityConstants {float view_proj[16],prev_view_proj[16],size[2],inv_size[2];uint32_t prev_count,has_history,has_prev_world,bone_count;float rows[3][4];uint32_t instance_base,probe_mode;float padding[2],camera_delta[3],tail;};
 static_assert(sizeof(GBufferVelocityConstants)==240,"AnomalyVelocity cbuffer layout");
 constexpr uint32_t kSkinPaletteBones=60,kSkinPaletteBytes=kSkinPaletteBones*64;
-struct GBufferVelocityState {VkDescriptorSetLayout empty{},layout{};VkPipelineLayout pipeline_layout{};Buffer constants[2]{},probe{},prev_world{},prev_bones{},palettes[2]{};VkDescriptorSet set{},gpu_set{};uint32_t stride{},cursor{},capacity{},gpu_offset{},attachments{},palette_stride{},palette_cursor{},palette_capacity{};bool frame{},history{},indexed_prepared{},indexed_ready{},camera_valid{};double camera[3]{};float camera_delta[3]{};};
+struct GBufferVelocityState {VkDescriptorSetLayout empty{},layout{};VkPipelineLayout pipeline_layout{};Buffer constants[2]{},probe{},prev_world{},prev_bones{},palettes[2]{};VkDescriptorSet set{},gpu_set{};uint32_t stride{},cursor{},capacity{},gpu_offset{},attachments{},palette_stride{},palette_cursor{},palette_capacity{};bool frame{},history{},indexed_prepared{},indexed_ready{},camera_valid{};double camera[3]{};float camera_delta[3]{};uint32_t voxel_offset{};bool voxel_resident{};};
 struct HbaoState {SevkHbaoConfig config{};PostImage depth{},normal{},aoz[2]{};Image quarter_depth{},quarter_ao{};VkImageView depth_views[16]{},ao_views[16]{};Buffer constants[2]{};VkSampler border{};uint32_t width{},height{};bool initialized{},jitter_provided{};float jitter[64]{};};
 struct ProbeCube {Image image;std::vector<VkImageView> views;};
 struct ProbeState {uint64_t atmosphere_id{};float atmosphere_intensity{},atmosphere_desaturation{},sun_direction[3]{};Buffer atmosphere[2][6]{},atmosphere_view[2][6]{};VkDescriptorSetLayout material_layout{};VkPipelineLayout material_pipeline_layout{};PostStage stages[4]{};ProbeCube original[2],filtered[2],final[2];Image depth[6]{};Buffer frame[2][6]{},projection[2][6]{},forward_projection[2][6]{},constants[2][6]{};SevkProbeConfig config{};SevkProbeStats stats{sizeof(SevkProbeStats),SEVK_ABI_VERSION};uint32_t resolution{},mips{},skip_levels{},face{},stage{},work_face{},blend_kind{};bool initialized{},ready{};};
@@ -1552,8 +1552,11 @@ struct Renderer {uint32_t recipe_generation=1;
         world.indirect_supported=optional.features.multiDrawIndirect && optional.features.drawIndirectFirstInstance;
         world.indirect_limit=indirect_properties.limits.maxDrawIndirectCount;
         const char* indirect_env=std::getenv("SE_VULKAN_WORLD_INDIRECT");world.indirect_requested=indirect_env && std::strcmp(indirect_env,"1")==0;
-        {const char* voxel_env=std::getenv("SE_VULKAN_VOXEL_INDEXED");world.voxel_indexed_requested=voxel_env&&std::strcmp(voxel_env,"1")==0;
-         const char* resident_env=std::getenv("SE_VULKAN_VOXEL_BINDLESS");world.voxel_resident_requested=resident_env&&std::strcmp(resident_env,"1")==0;if(world.voxel_resident_requested)world.voxel_indexed_requested=true;}
+        // Bindless voxels are the default: SE_VULKAN_VOXEL_BINDLESS=0 keeps the per-draw path (or the indexed prototype with
+        // SE_VULKAN_VOXEL_INDEXED=1); SE_VULKAN_VOXEL_INDEXED=0 turns every voxel twin off. Managed reads the same rule.
+        {const char* voxel_env=std::getenv("SE_VULKAN_VOXEL_INDEXED");const char* resident_env=std::getenv("SE_VULKAN_VOXEL_BINDLESS");
+         const bool indexed_off=voxel_env&&std::strcmp(voxel_env,"0")==0;world.voxel_resident_requested=!indexed_off&&!(resident_env&&std::strcmp(resident_env,"0")==0);
+         world.voxel_indexed_requested=world.voxel_resident_requested||(voxel_env&&std::strcmp(voxel_env,"1")==0);}
         VkPhysicalDeviceVulkan13Features f13{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES }; f13.dynamicRendering = VK_TRUE; f13.synchronization2 = VK_TRUE; f13.shaderDemoteToHelperInvocation=VK_TRUE;
         {VkPhysicalDeviceVulkan13Features supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&supported};vkGetPhysicalDeviceFeatures2(physical,&query);f13.maintenance4=supported.maintenance4;interface_widening=supported.maintenance4!=0;}
         VkPhysicalDeviceVulkan12Features f12{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13 }; f12.timelineSemaphore = VK_TRUE; f12.scalarBlockLayout = VK_TRUE;
@@ -3461,7 +3464,7 @@ int32_t SEVK_CALL sevk_init_environment(void* ctx,uint32_t stage,const void* dat
 int32_t SEVK_CALL sevk_set_shadow_options(void* ctx,uint32_t flags){return call_deferrable(ctx,[flags](Renderer& r){if(r.recording || flags>1)throw std::runtime_error("invalid shadow options");r.shadow_blur_enabled=flags!=0;return 0;});}
 int32_t SEVK_CALL sevk_prepare_postprocess_generation(void* ctx,uint64_t expected,const SevkPostprocessModule* modules,uint32_t count,uint64_t* generation){return call(ctx,[&](Renderer& r){if(!generation)throw std::runtime_error("null postprocess generation output");*generation=r.post_prepare_generation(expected,modules,count);return 0;});}
 int32_t SEVK_CALL sevk_set_gbuffer_velocity_probe(void* ctx,uint32_t mode){return call(ctx,[&](Renderer& r){r.set_gbuffer_velocity_probe(mode);return 0;});}
-int32_t SEVK_CALL sevk_native_owner_capabilities(void* ctx,SevkNativeOwnerCapabilities* state){if(!ctx||!state||state->size!=sizeof(*state)||state->abi_version!=SEVK_ABI_VERSION)return -1;*state={sizeof(*state),SEVK_ABI_VERSION,7u|(static_cast<Renderer*>(ctx)->gbuffer_velocity_supported?8u:0u)|16u|32u|64u,8192,117};return 0;}
+int32_t SEVK_CALL sevk_native_owner_capabilities(void* ctx,SevkNativeOwnerCapabilities* state){if(!ctx||!state||state->size!=sizeof(*state)||state->abi_version!=SEVK_ABI_VERSION)return -1;*state={sizeof(*state),SEVK_ABI_VERSION,7u|(static_cast<Renderer*>(ctx)->gbuffer_velocity_supported?8u:0u)|16u|32u|64u|(static_cast<Renderer*>(ctx)->world.voxel_resident_requested?128u:0u),8192,117};return 0;}
 int32_t SEVK_CALL sevk_prepare_native_generation(void* ctx,const SevkNativeGeneration* input,uint64_t* generation){if(!input||!generation||input->size!=sizeof(*input)||input->abi_version!=SEVK_ABI_VERSION||input->flags&~1u)return -1;auto request=*input;return call(ctx,[&](Renderer& r){*generation=r.post_prepare_generation(request.expected_revision,request.modules,request.count,request.flags);return 0;});}
 int32_t SEVK_CALL sevk_activate_postprocess_generation(void* ctx,uint64_t generation){return call(ctx,[&](Renderer& r){r.post_queue_generation(generation);r.post_activate_pending();return 0;});}
 int32_t SEVK_CALL sevk_discard_postprocess_generation(void* ctx,uint64_t generation){return call(ctx,[&](Renderer& r){r.post_discard_generation(generation);return 0;});}

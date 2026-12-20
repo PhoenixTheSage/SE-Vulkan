@@ -121,6 +121,12 @@ public sealed class VulkanShaderLibrary
             Defines=new Dictionary<string,string>(variant.Defines,StringComparer.Ordinal),GpuOpaque=true,GpuOpaqueBaseModule=original.Layout.SpirvSha256,
             GpuOpaqueBaseDependencies=sourceHashes.Select(p=>new ShaderDependency{Path=p.Key,Sha256=p.Value}).ToList()};
     }
+    // Bindless twin of a pack-owned voxel G-buffer stage: the owner's source generation, checked against the stock module
+    // it replaces (VoxelIndexedShaderAdapter authenticates the stock dependency snapshot inside the generation mirror).
+    public void EnableVoxelIndexedDerivation(VulkanShaderRequest request,VulkanShaderArtifact original)
+    {
+        request.VoxelIndexed=true;request.VoxelResident=true;request.VoxelIndexedBaseModule=original.Layout.SpirvSha256;request.VoxelIndexedBaseDependencies=sourceHashes.Select(p=>new ShaderDependency{Path=p.Key,Sha256=p.Value}).ToList();
+    }
     // Voxel draw-index twin of a stock voxel variant (VoxelIndexedShaderAdapter).
     public VulkanShaderRequest VoxelIndexedRequest(string variantId,bool resident=false){
         var original=Load(variantId);var variant=variants[variantId];

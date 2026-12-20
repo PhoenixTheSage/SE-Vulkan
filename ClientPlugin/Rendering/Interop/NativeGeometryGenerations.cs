@@ -43,6 +43,30 @@ public sealed partial class NativeBackend
     // including fade-bank variants, blended static decals and voxels (20, 21; static, so their rows give camera-only motion).
     internal const ulong GBufferVelocityFeature=8;
     internal static bool GBufferVelocityOwner(uint pipeline)=>WorldShaderVariants.WithoutDistanceFade(pipeline)<22||WorldShaderVariants.IsBlendedDecal(pipeline);
+    // Bindless twins of a pack's voxel G-buffer owner (20, 21), velocity or not: native builds them onto the owner's
+    // candidate pipeline, so activation carries them. Module ids 10912 + 2 * (pipeline - 20) (+1 for the pixel stage).
+    // Best effort: a stage the adapter refuses leaves the owner on the per-draw path.
+    internal const ulong VoxelOwnerTwinFeature=128;
+    internal static uint VoxelOwnerTwinModule(uint pipeline,bool pixel)=>10912+2*(pipeline-20)+(pixel?1u:0u);
+    void VoxelOwnerTwin(uint id,Dictionary<uint,VulkanShaderArtifact> artifacts,VulkanShaderCompiler compiler,ShaderSourceGeneration generation,string identity,Dictionary<string,byte[]> sources,Dictionary<string,string> defines,uint contracts)
+    {
+        uint pipeline=(id-4096)/2;if(pipeline!=20&&pipeline!=21||!VoxelResidentRequested||(NativeOwnerFeatures()&VoxelOwnerTwinFeature)==0)return;
+        uint vertexId=4096+2*pipeline,pixelId=vertexId+1;if(!artifacts.ContainsKey(vertexId)||!artifacts.ContainsKey(pixelId))return; // after both stages
+        var twins=new Dictionary<uint,VulkanShaderArtifact>();
+        try
+        {
+            foreach(uint stage in new[]{vertexId,pixelId})
+            {
+                var original=GeometryArtifact(stage);var request=GeometryRequest(stage,identity,sources,defines,(contracts&1)!=0);
+                postprocessLibrary.EnableVoxelIndexedDerivation(request,original);
+                if((stage&1)==0)VoxelIndexedShaderAdapter.Verify(original.Layout);else VoxelIndexedShaderAdapter.VerifyMaterials(original.Layout);
+                twins.Add(VoxelOwnerTwinModule(pipeline,(stage&1)!=0),VulkanShaderArtifact.FromCompilation(compiler.Compile(request),"voxel-owner-twin-"+stage+"/"+generation.Fingerprint));
+            }
+        }
+        catch(Exception error) when(error is System.IO.InvalidDataException||error is InvalidOperationException||error is System.IO.IOException){VoxelOwnerTwinError=error.Message;return;}
+        foreach(var twin in twins)artifacts.Add(twin.Key,twin.Value);VoxelOwnerTwinError=null;
+    }
+    public string VoxelOwnerTwinError { get; private set; }
     VulkanShaderRequest GeometryRequest(uint id,string identity,Dictionary<string,byte[]> sources,Dictionary<string,string> defines,bool velocity=false)
     {
         if((GuestFeatures()&GeometryGenerationFeature)==0)throw new NotSupportedException("Update SE-Vulkan native library: stock world geometry generations require bit31.");

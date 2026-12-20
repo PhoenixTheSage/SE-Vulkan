@@ -32,24 +32,27 @@ partial class Program
         backend.BeginUploads();backend.UploadVoxelArray(948100,1,1,0,true,18,1,cm);backend.UploadVoxelArray(948101,1,1,0,false,18,1,ng);backend.UploadVoxelArray(948102,1,1,0,false,18,1,ext);backend.SetVoxelMaterial(948103,constants,new ulong[]{948100,948101,948102});backend.UploadVoxelMesh(948104,new[]{V(-1,-1),V(1,-1,1),V(0,1,2)},new uint[]{0,1,2});backend.EndUploads();
         var post=new VulkanPostprocess();post.Hbao.Enabled=false;post.Ssao.Enabled=false;post.Settings.BloomEnabled=false;post.Settings.EnableEyeAdaptation=false;
         uint frame=0;
-        // resident: the same object as a resident voxel cell (one committed part) instead of a packet. With
-        // SE_VULKAN_VOXEL_BINDLESS=1 a stock frame draws it through the bindless main view; with a velocity owner
-        // registered the frame must fall back to the per-draw path.
-        bool residentCells=false;NativeBackend.WorldRecipe cellRecipe=null;
-        (byte[] G,float[] M) Frame(int step,bool pipelined=false,bool resident=false){
+        // resident: the same object as a resident voxel cell (one committed part) instead of a packet. With bindless
+        // voxels (the default) a stock frame draws it through the bindless main view, and so does a frame with a
+        // velocity voxel owner (its velocity twin derives the part's currToPrev rows). pipe picks the cell's voxel
+        // pipeline; companion adds a per-draw packet on pipeline 20 behind it (a velocity draw once the owner is in).
+        bool residentCells=false;NativeBackend.WorldRecipe cellRecipe=null,cellRecipe21=null;
+        (byte[] G,float[] M) Frame(int step,bool pipelined=false,bool resident=false,uint pipe=20,bool companion=false){
             Call("Backend.RenderHost","PrepareShaderGenerations");backend.BeginPacketCollection();post.Configure(backend,64,64,false,view:MatrixD.Identity,projection:projection);
             if(resident){
                 if(!residentCells){backend.SetVoxelLayout(0,VoxelObjectConstants.Describe(backend.WorldLayouts[20]));backend.SetVoxelLayout(1,VoxelObjectConstants.Describe(backend.WorldLayouts[21]));residentCells=true;}
-                cellRecipe=backend.EnsureWorldRecipe(ref cellRecipe,20,948104,948103,0,0,0,VoxelObjectConstants.Size(backend.WorldLayouts[20]));
-                backend.CommitVoxelCell(948200,new List<NativeVoxelPart>{new NativeVoxelPart{Recipe=cellRecipe.NativeHandle,Layout=0}});
+                var recipe=pipe==20?backend.EnsureWorldRecipe(ref cellRecipe,20,948104,948103,0,0,0,VoxelObjectConstants.Size(backend.WorldLayouts[20])):backend.EnsureWorldRecipe(ref cellRecipe21,21,948104,948103,0,0,0,VoxelObjectConstants.Size(backend.WorldLayouts[21]));
+                backend.CommitVoxelCell(948200,new List<NativeVoxelPart>{new NativeVoxelPart{Recipe=recipe.NativeHandle,Layout=pipe==20?0u:1u}});
                 ref var r=ref backend.AddVoxelRecord();VulkanVoxels.FillRecord(ref r,948200,MatrixD.CreateTranslation(.1*step,0,0),Vector3D.Zero,0,0,null,default);r.Flags=512u;r.Cascades=0xFF;r.Radius=-1;}
-            else backend.AddWorldPacket(20,948104,948103,0,0,0,VulkanVoxelMaterials.Object(backend.WorldLayouts[20],MatrixD.CreateTranslation(.1*step,0,0),Vector3D.Zero,0,0,null,default),null,1,512u);
+            else backend.AddWorldPacket(pipe,948104,948103,0,0,0,VulkanVoxelMaterials.Object(backend.WorldLayouts[pipe],MatrixD.CreateTranslation(.1*step,0,0),Vector3D.Zero,0,0,null,default),null,1,512u);
+            if(companion)backend.AddWorldPacket(20,948104,948103,0,0,0,VulkanVoxelMaterials.Object(backend.WorldLayouts[20],MatrixD.CreateTranslation(-1.5,0,-2),Vector3D.Zero,0,0,null,default),null,1,512u);
             backend.QueueWorld(WorldConstants.Frame(backend.WorldFrameLayout,MatrixD.Identity,projection,64,64,light,postprocess:post.Settings),NativeBackend.MatrixValues(projection),NativeBackend.MatrixValues(MatrixD.Invert(projection)));
             Check(backend.BeginFrame(projection,Vector3.Forward,Vector3.One,Vector3.Zero,Color.Black),"voxel owner frame step="+step+" pipelined="+pipelined);
             Call("Backend.GuestFrame","Capture");frame=(uint)Call("Backend.GuestFrame","U32",16);Call("Backend.SceneView","Set",64,64,0d,0d,0d,0f,0f,-1f);Call("Backend.GuestPassList","SubmitFrame",submit);
             if(pipelined)backend.EndFrameAsync();else backend.EndFrame();return(backend.ReadbackGbufferColor(64,64),backend.ReadbackMotion(64,64));
         }
-        (byte[] G,float[] M) Run(bool pipelined=false,bool resident=false){(byte[],float[]) last=default;for(int step=0;step<4;++step)last=Frame(step,pipelined&&step==3,resident);return last;}
+        (byte[] G,float[] M) Run(bool pipelined=false,bool resident=false,uint pipe=20,bool companion=false){(byte[],float[]) last=default;for(int step=0;step<4;++step)last=Frame(step,pipelined&&step==3,resident,pipe,companion);return last;}
+        bool Close(float[] a,float[] b)=>a.Length==b.Length&&a.Zip(b,(x,y)=>Math.Abs(x-y)<=1e-3f).All(v=>v);
         bool bindless=NativeBackend.VoxelResidentRequested;ulong Runs()=>backend.GetVoxelCellStats().IndexedRunsTotal;
         Vector2 Analytic(){Vector4D Clip(double x){var p=Vector4D.Transform(new Vector4D(x,0,-3,1),projection);return p/p.W;}var curr=Clip(.3);var prev=Clip(.2);return new Vector2((float)((prev.X-curr.X)*.5*64),(float)((curr.Y-prev.Y)*.5*64));}
         int centre=(32*64+32)*2,corner=(2*64+2)*2,colour=(32*64+32)*4;var expected=Analytic();
@@ -74,8 +77,13 @@ partial class Program
             Check(owned.M.SequenceEqual(Run().M)&&owned.G.SequenceEqual(Frame(3).G),"voxel owner motion and material agree across recording modes");
             if(bindless)
             {
+                Check(backend.VoxelOwnerTwinError==null,"bindless: the velocity voxel owner compiles its bindless velocity twin: "+backend.VoxelOwnerTwinError);
                 ulong before=Runs();var ownedResident=Run(true,true);
-                Check(Runs()==before&&ownedResident.G.SequenceEqual(owned.G)&&ownedResident.M.SequenceEqual(owned.M),$"bindless: with a velocity voxel owner the resident cell falls back to the per-draw path with the owner's material and motion ({Runs()-before} indirect draws)");
+                Console.WriteLine("VOXEL owned resident motion="+ownedResident.M[centre]+","+ownedResident.M[centre+1]);
+                Check(Runs()>=before+4&&ownedResident.G.SequenceEqual(owned.G)&&Close(ownedResident.M,owned.M)&&Near(ownedResident.M),$"bindless: with a velocity voxel owner the resident cell stays on the bindless main view with the owner's material and motion ({Runs()-before} indirect draws)");
+                // A stock twin (pipeline 21) in a velocity frame (the owner's per-draw packet on 20 behind it).
+                var mixed=Run(true,false,21,true);before=Runs();var mixedResident=Run(true,true,21,true);
+                Check(Runs()>=before+4&&mixedResident.G.SequenceEqual(mixed.G)&&mixedResident.M.SequenceEqual(mixed.M),$"bindless: a stock voxel twin draws in a velocity frame with the per-draw pixels and motion ({Runs()-before} indirect draws)");
             }
             Register(magenta.Replace("float2 anomaly_velocity = input.anomaly_velocity;","float2 anomaly_velocity = float2(3, -2);"));var custom=Run(true);
             Check(Property("Backend.GuestPostprocessStages","Error")==null&&custom.M[centre]==3&&custom.M[centre+1]==-2&&custom.M[corner]==0,"pack-written velocity reaches Target3 from the voxel owning invocation");
