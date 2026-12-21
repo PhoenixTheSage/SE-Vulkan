@@ -7,6 +7,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Xml;
 using System.Xml.Serialization;
 using ClientPlugin.Bootstrap;
@@ -28,8 +29,25 @@ public sealed class VulkanShaderCompiler : IDisposable
     private static readonly XmlSerializer MetadataSerializer = new XmlSerializer(typeof(ShaderMetadata));
     private readonly string toolsDirectory;
     private readonly string cacheDirectory;
-    // Where DXC's inputs are staged (Jobs, Snapshots). Compiled outputs and the index stay in cacheDirectory.
+    // Where DXC's inputs are staged (JobsFolder, SnapshotsFolder). Compiled outputs and the index stay in cacheDirectory.
     private readonly string stagingDirectory;
+    // DXC cannot open paths of 258 characters or more on Windows, and every staged include sits under
+    // <staging>/<folder>/<id>/rootN/, so these names stay one letter and ids stay short.
+    public const string JobsFolder = "j", SnapshotsFolder = "s";
+    static int stagingCounter;
+    static readonly int CurrentProcessId = Process.GetCurrentProcess().Id;
+    // Unique across processes sharing the staging root (process id) and within one (counter); an id left by a
+    // crashed process with a reused id is skipped.
+    static string NewStagingDirectory(string parent)
+    {
+        Directory.CreateDirectory(parent);
+        string process = CurrentProcessId.ToString("x", CultureInfo.InvariantCulture);
+        while (true)
+        {
+            string path = Path.Combine(parent, process + "-" + Interlocked.Increment(ref stagingCounter).ToString("x", CultureInfo.InvariantCulture));
+            if (!Directory.Exists(path)) { Directory.CreateDirectory(path); return path; }
+        }
+    }
     // dxc.exe is not long-path aware: an include whose full path reaches this length is reported as
     // "file not found" (measured with the bundled DXC: from 258 characters on).
     internal const int DxcMaxPath = 258;
@@ -50,7 +68,7 @@ public sealed class VulkanShaderCompiler : IDisposable
         if (disposed) throw new ObjectDisposedException(nameof(VulkanShaderCompiler));
         var batch = new VulkanShaderCompiler(toolsDirectory, cacheDirectory, timeoutMilliseconds);
         batch.batchContentDirectory = Path.GetFullPath(contentDirectory);
-        batch.batchDirectory = Path.Combine(stagingDirectory, "Snapshots", Guid.NewGuid().ToString("N"));
+        batch.batchDirectory = NewStagingDirectory(Path.Combine(stagingDirectory, SnapshotsFolder));
         Directory.CreateDirectory(batch.batchDirectory);
         try
         {
@@ -67,7 +85,7 @@ public sealed class VulkanShaderCompiler : IDisposable
     {
         // The owner waits for all batch workers before disposing this snapshot.
         disposed = true;
-        if (batchDirectory != null && Path.GetDirectoryName(batchDirectory) == Path.Combine(stagingDirectory, "Snapshots") && Directory.Exists(batchDirectory)) Directory.Delete(batchDirectory, true);
+        if (batchDirectory != null && Path.GetDirectoryName(batchDirectory) == Path.Combine(stagingDirectory, SnapshotsFolder) && Directory.Exists(batchDirectory)) Directory.Delete(batchDirectory, true);
     }
 
     public void VerifyBatchToolchain()
@@ -151,10 +169,8 @@ public sealed class VulkanShaderCompiler : IDisposable
         VulkanShaderResult indexed = ReadIndexed(indexPath, request, profile, toolchain);
         if (indexed != null || cacheOnly) return indexed;
         StartupCacheMiss?.Invoke();
-        string jobs = Path.Combine(stagingDirectory, "Jobs");
-        Directory.CreateDirectory(jobs);
-        string job = Path.Combine(jobs, Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(job);
+        string jobs = Path.Combine(stagingDirectory, JobsFolder);
+        string job = NewStagingDirectory(jobs);
         try
         {
             var mirror = batchMirror == null ? new IncludeMirror(request, job) : batchMirror.ForSource(request.SourcePath);
@@ -592,7 +608,7 @@ public sealed class VulkanShaderCompiler : IDisposable
                 });
                 string path = Path.Combine(job, copy.Staged.Replace('/', Path.DirectorySeparatorChar));
                 if (Path.DirectorySeparatorChar == '\\' && path.Length >= DxcMaxPath)
-                    throw new PathTooLongException("Staged shader include is " + path.Length + " characters; DXC cannot open paths of " + DxcMaxPath + " or more. Shorten the TEMP folder path: " + path);
+                    throw new PathTooLongException("Staged shader include is " + path.Length + " characters; DXC cannot open paths of " + DxcMaxPath + " or more (the include tree or the TEMP folder path is too deep): " + path);
                 Directory.CreateDirectory(Path.GetDirectoryName(path));
                 File.WriteAllText(path, text, new UTF8Encoding(false));
             }

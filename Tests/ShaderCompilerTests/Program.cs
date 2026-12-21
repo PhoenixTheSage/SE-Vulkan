@@ -56,7 +56,7 @@ try
     Check(first.Metadata.ExecutionModel == 5 && first.Metadata.WorkgroupSizeX == 1 && first.Metadata.WorkgroupSizeY == 1 && first.Metadata.WorkgroupSizeZ == 1 && first.Metadata.Capabilities.Contains(1),
         "reflection records compute execution model, workgroup dimensions and required capabilities");
     Check(compiler.Compile(request).CacheHit, "identical preprocessed content reuses a validated cache entry");
-    string jobsDirectory = Path.Combine(VulkanShaderCompiler.StagingRoot(Path.Combine(testDirectory, "Cache")), "Jobs");
+    string jobsDirectory = Path.Combine(VulkanShaderCompiler.StagingRoot(Path.Combine(testDirectory, "Cache")), VulkanShaderCompiler.JobsFolder);
     Directory.Delete(jobsDirectory, true);
     Check(new VulkanShaderCompiler(toolCopy, Path.Combine(testDirectory, "Cache")).Compile(request).CacheHit && !Directory.Exists(jobsDirectory),
         "unchanged inputs resolve from the input index without a DXC job");
@@ -105,7 +105,7 @@ try
         Reject(batch.VerifyBatchToolchain, "tools changed", "batch tool mutations are detected before accepting its report");
         File.Delete(Path.Combine(toolCopy, "batch-tool-change.dll"));
     }
-    string snapshots = Path.Combine(VulkanShaderCompiler.StagingRoot(Path.Combine(testDirectory, "Cache")), "Snapshots");
+    string snapshots = Path.Combine(VulkanShaderCompiler.StagingRoot(Path.Combine(testDirectory, "Cache")), VulkanShaderCompiler.SnapshotsFolder);
     Check(!Directory.EnumerateFileSystemEntries(snapshots).Any(), "disposing a batch removes only its owned source snapshot");
     using (var batch = compiler.CreateBatch(content))
         batch.Compile(request);
@@ -203,7 +203,7 @@ try
         Check(deepVertex.Metadata.Dependencies.Count > 4 && (OperatingSystem.IsWindows() ? !VulkanShaderCompiler.StagingRoot(deepCache).StartsWith(deepCache, StringComparison.OrdinalIgnoreCase) : true),
             "a cache path near MAX_PATH stages DXC inputs outside it and still resolves installed includes");
     }
-    Check(!Directory.EnumerateFileSystemEntries(Path.Combine(VulkanShaderCompiler.StagingRoot(Path.Combine(testDirectory, "Cache")), "Jobs")).Any(), "compile workspaces are removed after success and failure");
+    Check(!Directory.EnumerateFileSystemEntries(Path.Combine(VulkanShaderCompiler.StagingRoot(Path.Combine(testDirectory, "Cache")), VulkanShaderCompiler.JobsFolder)).Any(), "compile workspaces are removed after success and failure");
     Console.WriteLine("Shader compiler checks passed: " + assertions + ".");
 }
 finally
