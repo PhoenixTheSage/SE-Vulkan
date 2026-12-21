@@ -18,6 +18,7 @@ public sealed partial class NativeBackend
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int GuestFlagsFn(IntPtr ctx, uint flags);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int GuestOwnerFn(IntPtr ctx, IntPtr id);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int GuestDropFn(IntPtr ctx);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int RegisterUpscalerFn(IntPtr owner, IntPtr callback, IntPtr user, float renderFraction);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate uint GuestFeaturesFn();
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int GuestResourceFn(IntPtr ctx, IntPtr command);
     static GuestResourceFn guestResource;
@@ -110,6 +111,8 @@ public sealed partial class NativeBackend
     static GuestFlagsFn guestFlags;
     static GuestOwnerFn guestOwner;
     static GuestDropFn guestDrop;
+    static RegisterUpscalerFn registerUpscaler;
+    static bool upscalerProbed;
     static GuestFeaturesFn guestFeatures;
 
     internal int GuestFeatures()
@@ -263,6 +266,40 @@ public sealed partial class NativeBackend
         if (context == IntPtr.Zero || farPlane < 1f) return;
         EnsureGuest();
         if (guestClip != null) Check(guestClip(context, farPlane), context);
+    }
+
+    /// <summary>True when the native library offers pack-owned upscalers and the per-frame upscale service bit (128).</summary>
+    internal static bool UpscalerServices
+    {
+        get
+        {
+            if (!upscalerProbed)
+            {
+                try
+                {
+                    EnsureLoaded();
+                    var symbol = GetSymbol("sevk_register_upscaler");
+                    if (symbol != IntPtr.Zero) registerUpscaler = Marshal.GetDelegateForFunctionPointer<RegisterUpscalerFn>(symbol);
+                }
+                catch (EntryPointNotFoundException) { /* older native library: no pack-owned upscalers */ }
+                catch (DllNotFoundException) { /* native library unavailable */ }
+                upscalerProbed = true;
+            }
+            return registerUpscaler != null;
+        }
+    }
+
+    /// <summary>
+    /// Registers (callback non-zero) or removes a pack-owned upscaler callback for an upscale owner id. The callback is a
+    /// native <c>SevkUpscaleCallback</c>; the caller keeps its delegate alive until it removes the registration.
+    /// Process-wide, so it needs no device and survives device recreation.
+    /// </summary>
+    internal static bool RegisterUpscaler(string owner, IntPtr callback, IntPtr user, float renderFraction)
+    {
+        if (string.IsNullOrEmpty(owner) || !UpscalerServices) return false;
+        var native = Marshal.StringToHGlobalAnsi(owner);
+        try { return registerUpscaler(native, callback, user, renderFraction) == 0; }
+        finally { Marshal.FreeHGlobal(native); }
     }
 
     internal void InvalidateGuestHistory()

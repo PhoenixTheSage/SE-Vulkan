@@ -246,6 +246,25 @@ int main(int argc, char** argv) {
         require(rw==1114 && rh==626,"NGX retains precedence over FSR in resolution planning");
         ok(sevk_ngx_configure(0,0,0,nullptr),context);ok(sevk_fsr_configure(0,0,.5f,nullptr),context);
         ok(sevk_set_render_fraction(context,1),context);
+        {
+            // Pack-owned upscaler (Anomaly upscale-slot contract): its scale applies only while it holds the claim.
+            auto callback=[](void*,const SevkUpscaleEvaluate*)->int32_t{return -1;};
+            SevkUpscaleCallback fn=callback;
+            require(sevk_register_upscaler("se-dlss",fn,nullptr,.5f)<0,"the renderer NGX owner id cannot be registered");
+            require(sevk_register_upscaler("fixture.upscaler",fn,nullptr,.1f)<0,"render fractions below 0.25 are rejected");
+            require(sevk_register_upscaler("",fn,nullptr,.5f)<0,"an empty owner id is rejected");
+            ok(sevk_register_upscaler("fixture.upscaler",fn,nullptr,.5f),context);resolve(1920,1080);
+            require(rw==1920 && rh==1080,"an unclaimed registered upscaler leaves the resolution alone");
+            ok(sevk_set_upscale_owner(context,"fixture.upscaler"),context);resolve(1920,1080);
+            require(rw==960 && rh==540,"the claimed upscaler sets its render fraction before frame constants");
+            ok(sevk_fsr_configure(1,1,.5f,"resolution-test-only"),context);resolve(1920,1080);
+            require(rw==1129 && rh==635,"FSR keeps precedence over a registered upscaler");
+            ok(sevk_fsr_configure(0,0,.5f,nullptr),context);
+            ok(sevk_register_upscaler("fixture.upscaler",nullptr,nullptr,0),context);
+            ok(sevk_set_render_fraction(context,1),context);resolve(1920,1080);
+            require(rw==1920 && rh==1080,"removing the upscaler restores the requested resolution");
+            ok(sevk_set_upscale_owner(context,""),context);
+        }
         require(sevk_resolve_render_resolution(context,0,1080,&rw,&rh,&fraction)<0,"zero logical render extent rejected");
         SevkGpuOpaqueCapabilities opaque_caps{sizeof(opaque_caps),SEVK_ABI_VERSION};
         ok(sevk_get_gpu_opaque_capabilities(context,&opaque_caps),context);

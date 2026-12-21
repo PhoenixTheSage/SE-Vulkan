@@ -343,7 +343,11 @@ bool fsr_evaluate(VkCommandBuffer cmd, uint32_t slot, uint32_t in_w, uint32_t in
         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     work.color = fsr_image(tonemap->image.handle, color_format, in_w, in_h, 0, 12);
-    // gbuffer[3] is an R32 color image; DEPTHTARGET usage would make FFX build a D32 depth-aspect view of it.
+    // OPEN (2026-12-21): gbuffer[3] is a D32_SFLOAT depth image (world_render.inc), not R32 color as the 2026-10-24
+    // change assumed. Read-only usage with surface format 28 (R32_FLOAT) asks FFX for an R32 color view of a D32
+    // image, which Vulkan does not allow; DEPTHTARGET usage (4) gives the matching D32 depth-aspect view. Do not
+    // switch until a validation-enabled FSR evaluate lane shows which form is clean: the October change was part of
+    // a crash fix, and no GPU test evaluates FSR yet.
     work.depth = fsr_image(world.gbuffer[3].handle, 28, in_w, in_h, 0, 12);
     work.motion = fsr_image(mv_image, 18, mv_w, mv_h, 0, 12);
     work.output = fsr_image(dest.handle, 4, out_w, out_h, 2, 2);

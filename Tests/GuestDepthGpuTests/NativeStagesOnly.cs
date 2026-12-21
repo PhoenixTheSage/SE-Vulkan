@@ -38,7 +38,7 @@ partial class Program
         if(rayFacade){int count=RayFacadeRegression(core,output,backend,projection,light);Console.WriteLine("PASS "+count+" actual-core ray facade checks");return 0;}
         if(debugLines){int count=DebugLinesRegression(backend,projection,light);Console.WriteLine("PASS "+count+" DebugDrawLine3D replay checks");return 0;}
         if(hdrTenant){int count=HdrTenantRegression(core,output,backend,projection,light);Console.WriteLine("PASS "+count+" actual-core HDR display tenant checks");return 0;}
-        if(jitterOwner){int count=JitterRegression(core,output,bin,backend,projection,light)+UpscalerServices(core);Console.WriteLine("PASS "+count+" actual-core jitter owner and upscaler service checks");return 0;}
+        if(jitterOwner){int count=JitterRegression(core,output,bin,backend,projection,light)+UpscalerServices(core)+TemporalCutRegression(core,backend,projection,light);Console.WriteLine("PASS "+count+" actual-core jitter owner, upscaler service, camera cut and pack upscaler checks");return 0;}
         if(voxelOwners){int count=VoxelOwnerRegression(core,output,bin,backend,projection,light);Console.WriteLine("PASS "+count+" actual-core voxel owner checks");return 0;}
         if(celestialProbe){int count=CelestialProbeRegression(core,output,bin,backend,projection,light);Console.WriteLine("PASS "+count+" actual-core celestial probe checks");return 0;}
         if(velocityProbe){int count=VelocityProbeRegression(core,output,bin,backend,projection,light);Console.WriteLine("PASS "+count+" actual-core velocity probe checks");return 0;}

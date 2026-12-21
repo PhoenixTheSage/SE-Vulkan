@@ -162,7 +162,10 @@ public sealed partial class NativeBackend : IDisposable
 
     public bool BeginFrame(MatrixD viewProjection, Vector3 sunDirection, Vector3 sunColor, Vector3 ambient, Color clear)
     {
-        var frame = new NativeFrame { ViewProjection = MatrixValues(viewProjection), Camera = new float[4],
+        // Transforms are camera-relative; Camera carries the absolute camera position only for the native temporal cut
+        // rule (guest frame history_valid). The guest frame's camera fields stay view-at-zero.
+        var frame = new NativeFrame { ViewProjection = MatrixValues(viewProjection),
+            Camera = new[] { (float)CameraPosition.X, (float)CameraPosition.Y, (float)CameraPosition.Z, 0f },
             SunDirection = new[] { sunDirection.X, sunDirection.Y, sunDirection.Z, 0f },
             SunColor = new[] { sunColor.X, sunColor.Y, sunColor.Z, 1f },
             Ambient = new[] { ambient.X, ambient.Y, ambient.Z, 1f }, Clear = ColorValues(clear) };

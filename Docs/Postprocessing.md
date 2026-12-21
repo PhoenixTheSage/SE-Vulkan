@@ -34,7 +34,7 @@ Highlight messages retain section/subpart/instance selection, pulse/sepia, color
 
 LDR billboards blend into an sRGB view of the encoded tone target before FXAA; PostPP billboards blend after chromatic processing. Read-only reversed depth and premultiplied alpha are preserved. Custom projection matrices are copied with the source viewport mapping. Vulkan requires matched vertex outputs for lit LDR pixel shaders; their stock lit vertex partner supplies those outputs rather than relying on DX11's permissive undefined varying behavior.
 
-DRS ports `MyDRSHeuristicProxy`, using completed Vulkan GPU timings and device presets. Internal world targets scale independently from the physical HUD/presentation extent. Upscale currently uses bilinear sampling; external temporal/vendor upscaler plugins remain subsequent ports. No per-frame config writes occur.
+DRS ports `MyDRSHeuristicProxy`, using completed Vulkan GPU timings and device presets. Internal world targets scale independently from the physical HUD/presentation extent. Without an upscaler, compose stretches the world bilinearly. DLSS (driver NGX, `ngx.inc`, for the Anomaly upscale owner `se-dlss`) and FSR (FidelityFX, `fsr.inc`) run in the renderer between AfterTonemap and AfterUpscale; any other upscaler registers a callback with `sevk_register_upscaler` (`upscaler.inc`) and records its own SDK evaluate into the renderer's command buffer while it holds the Anomaly upscale claim. History resets follow the guest frame's `history_valid`, which drops on a camera cut (jump over 40 m, turn past acos 0.82, FOV change over 0.04 rad, new render size), matching Anomaly `TemporalCut`. No per-frame config writes occur.
 
 ## Stereo applicability
 

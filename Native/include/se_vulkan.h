@@ -658,7 +658,12 @@ SEVK_API int32_t SEVK_CALL sevk_guest_replay_now(void* ctx, uint32_t mark);
 SEVK_API uint64_t SEVK_CALL sevk_guest_replay_count(void* ctx);
 /* Renderer frame for the fullscreen extras CB and FrameTemporal. size 344.
  * far_plane, output size, and service flags are appended. Flags: 1 HDR
- * swapchain, 2 extra present, 4 temporal upscale. */
+ * requested, 2 extra present, 4 temporal upscale, 8 HDR swapchain, 16 display
+ * tenant requested, 32 display grade ran, 128 the upscale owner wrote
+ * upscaledColor in the last recorded frame. history_valid is 0 on the first
+ * frame, after sevk_invalidate_guest_history, and on a camera cut (jump over
+ * 40 m, turn past acos 0.82, vertical FOV change over 0.04 rad, new render
+ * size), matching Anomaly TemporalCut on DX11. */
 typedef struct SevkGuestFrame {
     uint32_t size, abi_version;
     uint32_t width, height, frame_index, history_valid;
@@ -766,8 +771,49 @@ SEVK_API int32_t SEVK_CALL sevk_ngx_status(char* text, uint32_t capacity);
 /* Multi-line key=value snapshot for the plugin status panel. Same labels
  * the DX11 Show Status dialog prints: gpu, vendor, ready, supported, ishdr,
  * state, evals, failed, in, out, hdr, want, jitter (milli-pixels), history,
- * motion, feature. */
+ * motion, feature, plus hard (init refused for this request; no retry until
+ * it changes), frame (submitted frame of the last evaluate), source (motion
+ * vectors: anomaly, renderer or none) and reset (none, history, source or
+ * feature). */
 SEVK_API int32_t SEVK_CALL sevk_ngx_debug(char* text, uint32_t capacity);
+/* Pack-owned upscaler, the Vulkan half of Anomaly's upscale-slot contract.
+ * Register a callback for an upscale owner id (Anomaly ClaimUpscale); a null
+ * callback removes it. Registrations are process-wide. While that owner holds
+ * the claim (sevk_set_upscale_owner) and neither NGX nor FSR is enabled, the
+ * renderer calls the callback once per world frame on its recording thread,
+ * outside a render pass, after AfterTonemap and before AfterUpscale/compose.
+ * Inputs are in SHADER_READ_ONLY_OPTIMAL (depth: DEPTH aspect of a D32 image)
+ * and must stay there. The output is in GENERAL; write all of it by compute or
+ * transfer. Record only into command_buffer; do not submit or wait. Return 0
+ * when the output was written; anything else keeps the bilinear compose for
+ * that frame. render_fraction 0 keeps DRS; otherwise [0.25,1] sets the world
+ * render scale as DLSS and FSR modes do. "se-dlss" is reserved. */
+typedef struct SevkUpscaleImage {
+    uint64_t image, view;       /* VkImage, VkImageView */
+    uint32_t format, width, height, aspect; /* VkFormat, VkImageAspectFlags */
+} SevkUpscaleImage;
+typedef struct SevkUpscaleEvaluate {
+    uint32_t size, version;     /* sizeof, 1 */
+    uint64_t command_buffer, instance, physical_device, device;
+    uint64_t get_instance_proc_addr, get_device_proc_addr;
+    SevkUpscaleImage color;     /* AfterTonemap image: RGBA8 UNORM, or RGBA16F scRGB when flags & 1 */
+    SevkUpscaleImage depth;     /* reversed D32 at render size */
+    SevkUpscaleImage motion;    /* RG16F, current to previous, in motion texels */
+    SevkUpscaleImage reactive;  /* Anomaly reactiveMask at render size; image 0 when absent */
+    SevkUpscaleImage output;    /* RGBA16F at output size */
+    float jitter_x, jitter_y;   /* render pixels, as NGX Jitter.Offset */
+    float motion_scale_x, motion_scale_y; /* motion texels to render pixels */
+    float frame_seconds;
+    uint32_t reset;             /* 1: discard history (camera cut, size or motion-source change) */
+    uint32_t flags;             /* 1 HDR color, 2 reversed depth, 4 motion at render size */
+    uint32_t pad0;
+    uint64_t frame_index;
+} SevkUpscaleEvaluate;
+typedef int32_t (SEVK_CALL* SevkUpscaleCallback)(void* user, const SevkUpscaleEvaluate* evaluate);
+SEVK_API int32_t SEVK_CALL sevk_register_upscaler(const char* owner, SevkUpscaleCallback callback, void* user, float render_fraction);
+#ifdef __cplusplus
+static_assert(sizeof(SevkUpscaleImage) == 32 && sizeof(SevkUpscaleEvaluate) == 256, "upscale evaluate layout");
+#endif
 /* FidelityFX Vulkan upscaler for FRS. The plugin passes the directory that
  * contains amd_fidelityfx_vk.dll or libamd_fidelityfx_vk.so. mode is the FRS
  * quality enum (0 quality, 1 balanced, 2 performance, 3 ultra, 4 native).

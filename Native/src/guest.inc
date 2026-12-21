@@ -72,7 +72,10 @@ struct GuestState {
     GuestSnapshot hdr_snapshot{},upscale_snapshot{};
     std::vector<Image> retired_snapshots[3];
     float prev_vp[16]{}, prev_camera[3]{};
+    float prev_forward[3]{}, prev_fov{};
+    uint32_t prev_w{}, prev_h{};
     bool have_prev{};
+    uint32_t cuts{}; // camera cuts that ended history (diagnostics)
     SevkGuestFrame frame{};
     float skip_floor{.38f},skip_mul{6.f};
 } guest;
@@ -522,12 +525,40 @@ void guest_refresh_frame() {
     float width = float(std::max(1u, render_w)), height = float(std::max(1u, render_h));
     extras.render[0] = extras.scene[0] = width; extras.render[1] = extras.scene[1] = height;
     extras.inv_render[0] = extras.inv_scene[0] = 1.f / width; extras.inv_render[1] = extras.inv_scene[1] = 1.f / height;
-    extras.history_valid = guest.have_prev ? 1u : 0u; extras.has_velocity = extras.history_valid;
+    // Temporal cut rule, shared with Anomaly TemporalCut (DX11 CameraVelocityPass and SE-DLSS use the same values):
+    // a camera jump over 40 m, a turn past acos(0.82) (about 35 degrees), a vertical FOV change over 0.04 rad or a
+    // new render size ends history for this frame. DLSS/FSR Reset and every guest temporal consumer read it.
+    float forward[3]{0.f, 0.f, -1.f}, fov = 0.f;
+    if (world.current().frame.size() >= 320) {
+        float rotation[16]{}; std::memcpy(rotation, world.current().frame.data() + 256, 64);
+        float length = rotation[8]*rotation[8] + rotation[9]*rotation[9] + rotation[10]*rotation[10];
+        if (std::isfinite(length) && length > 1e-8f)
+            for (uint32_t i = 0; i < 3; ++i) forward[i] = -rotation[8 + i] / std::sqrt(length);
+    }
+    if (world.current().frame.size() >= 128) {
+        float scale_y = 0.f; std::memcpy(&scale_y, world.current().frame.data() + 64 + 5 * 4, 4);
+        if (std::isfinite(scale_y) && std::fabs(scale_y) > 1e-6f) fov = 2.f * std::atan(1.f / std::fabs(scale_y));
+    }
+    bool cut = false;
+    if (guest.have_prev) {
+        float dx = submitted_frame.camera_position[0] - guest.prev_camera[0];
+        float dy = submitted_frame.camera_position[1] - guest.prev_camera[1];
+        float dz = submitted_frame.camera_position[2] - guest.prev_camera[2];
+        float align = forward[0]*guest.prev_forward[0] + forward[1]*guest.prev_forward[1] + forward[2]*guest.prev_forward[2];
+        cut = !(dx*dx + dy*dy + dz*dz <= 40.f * 40.f) || align < .82f ||
+            (fov > 0.f && guest.prev_fov > 0.f && std::fabs(fov - guest.prev_fov) > .04f) ||
+            render_w != guest.prev_w || render_h != guest.prev_h;
+        if (cut) ++guest.cuts;
+    }
+    bool history = guest.have_prev && !cut;
+    extras.history_valid = history ? 1u : 0u; extras.has_velocity = extras.history_valid;
     extras.frame_index = uint32_t(stats.submitted_frames); extras.safety = 1.f; extras.jitter[0] = jitter.pixel[0]; extras.jitter[1] = jitter.pixel[1]; // unjittered transforms below, pixel offset here
     std::memcpy(extras.unjittered, current, 64);
-    std::memcpy(extras.prev, guest.have_prev ? guest.prev_vp : current, 64);
+    std::memcpy(extras.prev, history ? guest.prev_vp : current, 64);
     extras.camera[0] = extras.camera[5] = extras.camera[10] = 1.f;
-    extras.camera[3] = submitted_frame.camera_position[0]; extras.camera[7] = submitted_frame.camera_position[1]; extras.camera[11] = submitted_frame.camera_position[2];
+    // View-at-zero renderer: the absolute camera in submitted_frame feeds only the cut rule above, so the published
+    // camera translation and delta stay zero, as they always were (Anomaly supplies its own double-precision camera).
+    extras.camera[3] = extras.camera[7] = extras.camera[11] = 0.f;
     // QueueWorld's "projection" is the combined view-projection used for
     // depth reconstruction. Its diagonal changes sign with camera rotation.
     // Stock Frame.hlsli stores the actual projection as its second matrix.
@@ -547,14 +578,12 @@ void guest_refresh_frame() {
     frame.jitter_x = extras.jitter[0]; frame.jitter_y = extras.jitter[1]; frame.safety_scale = extras.safety; frame.sun_diffuse = extras.sun_diffuse;
     frame.sky_luma = extras.sky_luma; frame.proj_scale_x = extras.proj_scale[0]; frame.proj_scale_y = extras.proj_scale[1];
     std::memcpy(frame.sun_color, extras.sun_color, 12); std::memcpy(frame.sun_toward, extras.sun_toward, 12); std::memcpy(frame.sky_ambient, extras.sky_ambient, 12);
-    frame.camera_delta[0] = submitted_frame.camera_position[0] - guest.prev_camera[0];
-    frame.camera_delta[1] = submitted_frame.camera_position[1] - guest.prev_camera[1];
-    frame.camera_delta[2] = submitted_frame.camera_position[2] - guest.prev_camera[2];
+    frame.camera_delta[0] = frame.camera_delta[1] = frame.camera_delta[2] = 0.f;
     std::memcpy(frame.view_proj, extras.unjittered, 64); std::memcpy(frame.prev_view_proj, extras.prev, 64);
     frame.camera_to_world[0] = frame.camera_to_world[5] = frame.camera_to_world[10] = frame.camera_to_world[15] = 1.f;
     // Stock Frame.hlsli places inv_view_matrix after four 64-byte matrices.
-    // It is view-at-zero on this renderer; preserve its rotation, then supply
-    // the absolute camera translation independently below.
+    // It is view-at-zero on this renderer; preserve its rotation and keep the
+    // translation zero (Anomaly supplies the absolute camera itself).
     if (world.current().frame.size() >= 320) {
         float rotation[16]{}; std::memcpy(rotation, world.current().frame.data() + 256, 64);
         float length = rotation[0]*rotation[0] + rotation[1]*rotation[1] + rotation[2]*rotation[2];
@@ -562,13 +591,18 @@ void guest_refresh_frame() {
             for (uint32_t row = 0; row < 3; ++row)
                 for (uint32_t col = 0; col < 3; ++col) frame.camera_to_world[row*4+col] = rotation[row*4+col];
     }
-    frame.camera_to_world[12] = submitted_frame.camera_position[0]; frame.camera_to_world[13] = submitted_frame.camera_position[1]; frame.camera_to_world[14] = submitted_frame.camera_position[2];
+    frame.camera_to_world[12] = frame.camera_to_world[13] = frame.camera_to_world[14] = 0.f;
     frame.far_plane = view_far > 1.f ? view_far : 1000000.f;
     frame.output_width = float(std::max(1u,output.width));
     frame.output_height = float(std::max(1u,output.height));
-    frame.service_flags = display_flags | (hdr_active ? 8u : 0u) | (post.display_graded ? 32u : 0u);
+    // Service flags: display request bits 1/2/4/16 only (display bits 32 tearing and 64 low latency would collide
+    // with service 32 "display grade" and are not services), 8 HDR swapchain, 32 display grade, 128 the upscale owner
+    // wrote upscaledColor in the last recorded frame (DLSS, FSR or a registered upscaler; Anomaly reads it per frame).
+    frame.service_flags = (display_flags & (1u | 2u | 4u | 16u)) | (hdr_active ? 8u : 0u) | (post.display_graded ? 32u : 0u) |
+        (upscale_written.load(std::memory_order_acquire) ? 128u : 0u);
     guest.frame = frame;
-    std::memcpy(guest.prev_vp, current, 64); std::memcpy(guest.prev_camera, submitted_frame.camera_position, 12); guest.have_prev = true; guest.frame_stamp = stamp;
+    std::memcpy(guest.prev_vp, current, 64); std::memcpy(guest.prev_camera, submitted_frame.camera_position, 12);
+    std::memcpy(guest.prev_forward, forward, 12); guest.prev_fov = fov; guest.prev_w = render_w; guest.prev_h = render_h; guest.have_prev = true; guest.frame_stamp = stamp;
     guest.frame.pad0 = std::bit_cast<float>(extras.frame_index);
 }
 

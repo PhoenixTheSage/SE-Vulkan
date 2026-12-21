@@ -587,7 +587,15 @@ struct Renderer {uint32_t recipe_generation=1;
     struct NgxRuntime {
         bool ready{};
         uint64_t revision{};
+        // hard_failed: NGX init was refused (old driver, missing exports, no super sampling). Like DX11 SE-DLSS it is
+        // a session-hard miss: no retry until the request changes or the device is recreated.
+        bool hard_failed{};
         uint32_t quality{}, flags{}, in_w{}, in_h{}, out_w{}, out_h{}, fail_frames{};
+        // preset: model hint applied to caps; feature_preset: hint the live feature was created with.
+        uint32_t preset{}, feature_preset{};
+        // Motion source of the last evaluate (1 renderer motion, 2 Anomaly velocity); a switch resets history.
+        uint32_t mv_source{};
+        const char* reset{"none"}; // reason the last evaluate reset history (status only)
         void* feature{}, *caps{}, *eval_params{}, *feature_library{};
         const wchar_t* path_slot{};
         alignas(8) unsigned char info[64]{};
@@ -610,6 +618,9 @@ struct Renderer {uint32_t recipe_generation=1;
     float hdr_ldr_intensity{1.f}; // HdrRender LdrIntensity for emissive LDR billboards under display tenancy
     bool hdr_display_forced{}; // diagnostics: display tenancy without an HDR swapchain
     bool tearing_denied{},tearing_armed{};
+    // Upscale owner wrote upscaledColor in the last recorded frame; written by the recording thread after the upscale
+    // step and read by guest_refresh_frame for the next frame (guest frame service bit 128).
+    std::atomic<bool> upscale_written{};
     uint32_t display_flags{};bool hdr_active{},hdr_denied{},fg_denied{},swap_transfer{},null_descriptors{};uint32_t hdr_probe_frames{};
     std::array<uint64_t,11> opaque_compute_times{};std::array<uint64_t,3> opaque_compute_sizes{};
     SevkResolutionStats resolution_stats{sizeof(SevkResolutionStats),SEVK_ABI_VERSION};
@@ -1321,8 +1332,8 @@ struct Renderer {uint32_t recipe_generation=1;
         snapshot_published.store(true,std::memory_order_release);
     }
     // The fraction an active upscaler imposes (what ngx_apply_scale and fsr_apply_scale set), or none.
-    static std::optional<float> upscaler_fraction(){{auto& n=ngx_request();std::lock_guard l(n.mu);if(n.enabled&&!n.directory.empty())return std::clamp(ngx_scale(n.mode),.25f,1.f);}{auto& f=fsr_request();std::lock_guard l(f.mu);if(f.enabled&&!f.directory.empty())return std::clamp(fsr_scale(f.mode),.25f,1.f);}return std::nullopt;}
-    static bool upscaler_requested(){{auto& n=ngx_request();std::lock_guard l(n.mu);if(n.enabled&&!n.directory.empty())return true;}{auto& f=fsr_request();std::lock_guard l(f.mu);if(f.enabled&&!f.directory.empty())return true;}return false;}
+    static std::optional<float> upscaler_fraction(){{auto& n=ngx_request();std::lock_guard l(n.mu);if(n.enabled&&!n.directory.empty())return std::clamp(ngx_scale(n.mode),.25f,1.f);}{auto& f=fsr_request();std::lock_guard l(f.mu);if(f.enabled&&!f.directory.empty())return std::clamp(fsr_scale(f.mode),.25f,1.f);}return upscaler_external_fraction();}
+    static bool upscaler_requested(){{auto& n=ngx_request();std::lock_guard l(n.mu);if(n.enabled&&!n.directory.empty())return true;}{auto& f=fsr_request();std::lock_guard l(f.mu);if(f.enabled&&!f.directory.empty())return true;}return upscaler_external_fraction().has_value();}
     // Ordinary calls: recording finished, then deferred calls in issue order.
     void await_recording(std::unique_lock<std::mutex>& lock){wait_record(lock,[&]{return !record_pending&&!record_running;});if(record_failed){record_failed=false;throw std::runtime_error(record_error);}}
     // Deferred calls replay on the first ordinary call after recording; the pipeline report times them.
@@ -2712,8 +2723,10 @@ struct Renderer {uint32_t recipe_generation=1;
         if(opaque_stock.ready&&!world.current().queued)prepare_opaque_reference(slot.command);
         ngx_apply_scale();
         fsr_apply_scale();
+        upscaler_apply_scale();
         output_extent = present_extent.width ? present_extent : extent;
         display_state.upscale_ready = false;
+        if(!world.current().queued)upscale_written.store(false,std::memory_order_release); // no world frame, no upscale
         post.after_tonemap = nullptr; post.display_graded = false;
         // The world may render below the selected mode. The swapchain image stays
         // present_extent, and the following pass stretches the world across it.
@@ -2909,6 +2922,7 @@ struct Renderer {uint32_t recipe_generation=1;
     #include "display_info.inc"
     #include "ngx.inc"
     #include "fsr.inc"
+    #include "upscaler.inc"
     #include "voxel_resources.inc"
     #include "environment.inc"
     #include "flares.inc"
@@ -3612,6 +3626,7 @@ int32_t SEVK_CALL sevk_set_hdr_ui(void* ctx,float paper_white,float shoulder,flo
 int32_t SEVK_CALL sevk_set_upscale_owner(void* ctx,const char* id){return call(ctx,[&](Renderer& r){(void)r;return Renderer::ngx_set_owner(id);});}
 int32_t SEVK_CALL sevk_ngx_configure(uint32_t enabled,uint32_t mode,uint32_t preset,const char* directory){return Renderer::ngx_configure(enabled,mode,preset,directory);}
 int32_t SEVK_CALL sevk_ngx_set_sharpness(float sharpness){return Renderer::ngx_set_sharpness(sharpness);}
+int32_t SEVK_CALL sevk_register_upscaler(const char* owner,SevkUpscaleCallback callback,void* user,float render_fraction){return Renderer::upscaler_register(owner,callback,user,render_fraction);}
 int32_t SEVK_CALL sevk_ngx_status(char* text,uint32_t capacity){return Renderer::ngx_copy_status(text,capacity);}
 int32_t SEVK_CALL sevk_ngx_debug(char* text,uint32_t capacity){return Renderer::ngx_copy_debug(text,capacity);}
 int32_t SEVK_CALL sevk_fsr_configure(uint32_t enabled,uint32_t mode,float sharpness,const char* directory){return Renderer::fsr_configure(enabled,mode,sharpness,directory);}
@@ -3674,7 +3689,7 @@ int32_t SEVK_CALL sevk_resolve_render_resolution(void* ctx,uint32_t width,uint32
             r.deferred.push_back({[value](Renderer& renderer){renderer.render_fraction=value;return 0;},false});resolve(value);return 0;}
         resolve(r.snapshot.render_fraction);return 0;},[&](Renderer& r){
         if(r.recording)throw std::runtime_error("cannot resolve world resolution during recording");
-        r.ngx_apply_scale();r.fsr_apply_scale();resolve(r.render_fraction);return 0;
+        r.ngx_apply_scale();r.fsr_apply_scale();r.upscaler_apply_scale();resolve(r.render_fraction);return 0;
     });
 }
 int32_t SEVK_CALL sevk_get_resolution_stats(void* ctx,SevkResolutionStats* stats){if(!stats || stats->size!=sizeof(*stats) || stats->abi_version!=SEVK_ABI_VERSION)return -1;return call_snapshot(ctx,[&](Renderer& r)->std::optional<int32_t>{*stats=r.snapshot.resolution;return 0;},[&](Renderer& r){r.collect();*stats=r.resolution_stats;return 0;});}

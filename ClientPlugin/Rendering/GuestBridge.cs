@@ -187,4 +187,17 @@ public static class GuestBridge
     public static void SetViewClip(float farPlane) => current?.SetViewClip(farPlane);
 
     public static void InvalidateHistory() => current?.InvalidateGuestHistory();
+
+    /// <summary>
+    /// True when the renderer takes pack-owned upscalers and reports per-frame upscale completion in guest frame
+    /// service bit 128 (Anomaly upscale-slot contract).
+    /// </summary>
+    public static bool UpscalerServices => Interop.NativeBackend.UpscalerServices;
+
+    /// <summary>
+    /// Registers a native <c>SevkUpscaleCallback</c> for an upscale owner id; <paramref name="callback"/> zero removes it.
+    /// <paramref name="renderFraction"/> 0 keeps DRS, otherwise [0.25,1].
+    /// </summary>
+    public static bool RegisterUpscaler(string owner, System.IntPtr callback, System.IntPtr user, float renderFraction) =>
+        Interop.NativeBackend.RegisterUpscaler(owner, callback, user, renderFraction);
 }

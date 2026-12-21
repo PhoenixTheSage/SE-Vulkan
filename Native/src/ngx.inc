@@ -19,6 +19,10 @@ struct NgxRequest {
         int history{};
         uint32_t motion_w{}, motion_h{};
         int feature{};
+        int hard{};              // init refused for this request: no retry until it changes
+        uint64_t frame{};        // submitted frame of the last evaluate
+        int source{};            // motion vectors of the last evaluate: 1 renderer, 2 Anomaly velocity
+        const char* reset{"none"}; // why the last evaluate reset history: none, history, source, feature
     };
     std::mutex mu;
     bool enabled{};
@@ -221,10 +225,12 @@ static int ngx_copy_debug(char* text, uint32_t capacity) {
     auto& d = request.debug;
     std::snprintf(text, capacity,
         "gpu=%s\nvendor=%04X\nready=%d\nsupported=%d\nishdr=%d\nstate=%s\nevals=%u\nfailed=%d\n"
-        "in=%ux%u\nout=%ux%u\nhdr=%d\nwant=%d\njitter=%d,%d\nhistory=%d\nmotion=%ux%u\nfeature=%d\n",
+        "in=%ux%u\nout=%ux%u\nhdr=%d\nwant=%d\njitter=%d,%d\nhistory=%d\nmotion=%ux%u\nfeature=%d\n"
+        "hard=%d\nframe=%llu\nsource=%s\nreset=%s\n",
         d.gpu.c_str(), d.vendor, d.ready, d.supported, d.ishdr, request.status.c_str(), d.evals, d.failed,
         d.in_w, d.in_h, d.out_w, d.out_h, d.swap_hdr, d.want_hdr, d.jitter_x, d.jitter_y, d.history,
-        d.motion_w, d.motion_h, d.feature);
+        d.motion_w, d.motion_h, d.feature, d.hard, static_cast<unsigned long long>(d.frame),
+        d.source == 2 ? "anomaly" : d.source == 1 ? "renderer" : "none", d.reset);
     return 0;
 }
 
@@ -254,9 +260,15 @@ void ngx_publish(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, b
         request.debug.out_h = out_h;
     }
     if (ngx.ready) request.debug.supported = 1;
+    request.debug.hard = ngx.hard_failed ? 1 : 0;
     if (failed) request.debug.failed = 1;
     else if (count) request.debug.failed = 0;
-    if (count) ++request.debug.evals;
+    if (count) {
+        ++request.debug.evals;
+        request.debug.frame = stats.submitted_frames;
+        request.debug.source = static_cast<int>(ngx.mv_source);
+        request.debug.reset = ngx.reset;
+    }
 }
 
 static void ngx_set_status(const std::string& text) {
@@ -351,8 +363,24 @@ void ngx_release_parameters() {
     ngx.eval_params = ngx.caps = nullptr;
 }
 
+// Writes the model preset hint for every quality mode onto the capability parameters that CreateFeature reads.
+void ngx_apply_preset(uint32_t preset) {
+    if (!ngx.caps) return;
+    auto vt = *reinterpret_cast<void***>(ngx.caps);
+    auto set_uint = reinterpret_cast<void (*)(void*, const char*, unsigned)>(vt[4]);
+    if (!set_uint) return;
+    const char* names[]{"DLSS.Hint.Render.Preset.DLAA", "DLSS.Hint.Render.Preset.Quality", "DLSS.Hint.Render.Preset.Balanced", "DLSS.Hint.Render.Preset.Performance", "DLSS.Hint.Render.Preset.UltraPerformance", "DLSS.Hint.Render.Preset.UltraQuality"};
+    for (auto name : names) set_uint(ngx.caps, name, preset);
+    ngx.preset = preset;
+}
+
 bool ngx_init(const std::wstring& directory, uint32_t preset) {
-    if (ngx.ready && ngx.directory == directory) return true;
+    if (ngx.ready && ngx.directory == directory) {
+        // A model change keeps the NGX instance; the new hint takes effect when evaluate recreates the feature
+        // (feature_preset no longer matches), as DX11 SE-DLSS re-runs SetMode on a preset change.
+        if (ngx.preset != preset) ngx_apply_preset(preset);
+        return true;
+    }
     using Shutdown = int (*)(VkDevice);
     if (ngx.ready) {
         ngx_release_feature();
@@ -406,11 +434,7 @@ bool ngx_init(const std::wstring& directory, uint32_t preset) {
         ngx_publish(0, 0, 0, 0, false, false);
         ngx_set_status("NGX super sampling unavailable"); return false;
     }
-    auto set_uint = reinterpret_cast<void (*)(void*, const char*, unsigned)>(vt[4]);
-    if (set_uint) {
-        const char* names[]{"DLSS.Hint.Render.Preset.DLAA", "DLSS.Hint.Render.Preset.Quality", "DLSS.Hint.Render.Preset.Balanced", "DLSS.Hint.Render.Preset.Performance", "DLSS.Hint.Render.Preset.UltraPerformance", "DLSS.Hint.Render.Preset.UltraQuality"};
-        for (auto name : names) set_uint(caps, name, preset);
-    }
+    ngx_apply_preset(preset);
     ngx.ready = true;
     ngx_publish(0, 0, 0, 0, false, false);
     ngx_set_status(ngx.feature_library ? "NGX ready" : "NGX ready, feature library not preloaded");
@@ -454,15 +478,19 @@ bool ngx_evaluate(VkCommandBuffer cmd, uint32_t slot, uint32_t in_w, uint32_t in
         revision = request.revision;
     }
     if (directory.empty()) return false;
-    if (ngx.revision != revision) { ngx.fail_frames = 0; ngx.revision = revision; if (ngx.directory != directory) ngx.ready = false; }
+    if (ngx.revision != revision) { ngx.fail_frames = 0; ngx.hard_failed = false; ngx.revision = revision; if (ngx.directory != directory) ngx.ready = false; }
+    // Init refusals are session-hard for this request (DX11 SE-DLSS does not retry an old driver or NGX denial);
+    // re-running NVSDK_NGX_VULKAN_Init every 60 frames would hitch about once a second.
+    if (ngx.hard_failed) return false;
     if (ngx.fail_frames) { --ngx.fail_frames; return false; }
-    if (!ngx_init(directory, preset)) { ngx.fail_frames = 60; return false; }
+    if (!ngx_init(directory, preset)) { ngx.hard_failed = true; ngx_publish(0, 0, 0, 0, false, false); return false; }
     VkImageView mv_view = world.motion.view;
     VkImage mv_image = world.motion.handle;
     uint32_t mv_w = world.motion_w, mv_h = world.motion_h;
+    uint32_t mv_source = 1;
     VkImageView catalog_view{}; VkImage catalog_image{}; uint32_t catalog_w = 0, catalog_h = 0;
     if (guest_anomaly_velocity(catalog_view, catalog_image, catalog_w, catalog_h)) {
-        mv_view = catalog_view; mv_image = catalog_image; mv_w = catalog_w; mv_h = catalog_h;
+        mv_view = catalog_view; mv_image = catalog_image; mv_w = catalog_w; mv_h = catalog_h; mv_source = 2;
         barrier(cmd, mv_image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT,
             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
@@ -474,7 +502,10 @@ bool ngx_evaluate(VkCommandBuffer cmd, uint32_t slot, uint32_t in_w, uint32_t in
     int flags = 2 | 8 | 64 | (post.display_graded ? 1 : 0);
     using Create = int (*)(VkCommandBuffer, int, void*, void**);
     using Eval = int (*)(VkCommandBuffer, void*, void*, void*);
-    if (!ngx.feature || ngx.quality != static_cast<uint32_t>(quality) || ngx.flags != static_cast<uint32_t>(flags) || ngx.in_w != in_w || ngx.in_h != in_h || ngx.out_w != out_w || ngx.out_h != out_h) {
+    bool recreated = false;
+    if (!ngx.feature || ngx.quality != static_cast<uint32_t>(quality) || ngx.flags != static_cast<uint32_t>(flags) || ngx.in_w != in_w || ngx.in_h != in_h || ngx.out_w != out_w || ngx.out_h != out_h ||
+        ngx.feature_preset != ngx.preset) {
+        recreated = true;
         ngx_release_feature();
         auto vt = *reinterpret_cast<void***>(ngx.caps);
         auto set_int = reinterpret_cast<void (*)(void*, const char*, int)>(vt[3]);
@@ -500,6 +531,7 @@ bool ngx_evaluate(VkCommandBuffer cmd, uint32_t slot, uint32_t in_w, uint32_t in
         ngx.feature = handle;
         ngx.quality = static_cast<uint32_t>(quality);
         ngx.flags = static_cast<uint32_t>(flags);
+        ngx.feature_preset = ngx.preset;
         ngx.in_w = in_w; ngx.in_h = in_h; ngx.out_w = out_w; ngx.out_h = out_h;
     }
     auto& dest = display_state.color[slot & 1];
@@ -543,7 +575,11 @@ bool ngx_evaluate(VkCommandBuffer cmd, uint32_t slot, uint32_t in_w, uint32_t in
     set_float(params, "Jitter.Offset.X", jitter.pixel[0]);
     set_float(params, "Jitter.Offset.Y", jitter.pixel[1]);
     set_float(params, "Sharpness", ngx_sharpness());
-    set_int(params, "Reset", guest.frame.history_valid ? 0 : 1);
+    // DX11 SE-DLSS resets when the motion source changes; Anomaly velocity and renderer motion differ in coverage.
+    bool source_changed = ngx.mv_source != 0 && ngx.mv_source != mv_source;
+    ngx.mv_source = mv_source;
+    ngx.reset = recreated ? "feature" : !guest.frame.history_valid ? "history" : source_changed ? "source" : "none";
+    set_int(params, "Reset", guest.frame.history_valid && !source_changed ? 0 : 1);
     set_float(params, "MV.Scale.X", float(in_w) / float(mv_w));
     set_float(params, "MV.Scale.Y", float(in_h) / float(mv_h));
     set_uint(params, "DLSS.Render.Subrect.Dimensions.Width", in_w);
