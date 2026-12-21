@@ -10,10 +10,10 @@ namespace ScenePerformanceHarness;
 public sealed partial class Plugin
 {
     static bool comparePixels,compareLightPixels,compareSubmissionPixels,compareGroupPixels,compareShadingPixels;
-    static volatile bool shadingRateEnabled;static bool frameShadingRate;static bool? shadingRateApplied;static NativeShadingRateStats? shadingRateFinal;
+    static volatile bool shadingRateEnabled;static volatile float shadingRateThreshold;static bool frameShadingRate;static bool? shadingRateApplied;static float? shadingThresholdApplied;static NativeShadingRateStats? shadingRateFinal;
     // Separate method: the harness must still load against plugin builds without the shading-rate exports.
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-    static void ApplyShadingRate(NativeBackend target){frameShadingRate=shadingRateEnabled;if(shadingRateApplied!=frameShadingRate){target.SetShadingRate(frameShadingRate);shadingRateApplied=frameShadingRate;}if(frameShadingRate)shadingRateFinal=target.GetShadingRateStats();}
+    static void ApplyShadingRate(NativeBackend target){frameShadingRate=shadingRateEnabled;float threshold=shadingRateThreshold;if(shadingRateApplied!=frameShadingRate||shadingThresholdApplied!=threshold){target.SetShadingRate(frameShadingRate,threshold);shadingRateApplied=frameShadingRate;shadingThresholdApplied=threshold;}if(frameShadingRate)shadingRateFinal=target.GetShadingRateStats();}
     static bool PixelMode=>compareShadingPixels?shadingRateEnabled:compareGroupPixels?groupOcclusionEnabled:compareSubmissionPixels?submissionEnabled:compareLightPixels?lightTilesEnabled:wideEnabled;
     static void SetPixelMode(bool mode){if(compareShadingPixels)shadingRateEnabled=mode;else if(compareGroupPixels)groupOcclusionEnabled=mode;else if(compareSubmissionPixels)submissionEnabled=mode;else if(compareLightPixels)lightTilesEnabled=mode;else wideEnabled=mode;}
     sealed class PixelFrameEvidence

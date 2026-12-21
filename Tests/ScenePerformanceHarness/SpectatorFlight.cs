@@ -209,6 +209,26 @@ public sealed partial class Plugin
         if(t-phase*3>=2.5&&residentAbShot<phase){residentAbShot=phase;string[] names={"off","on","off-return"};var dir=Path.Combine(reports,"ResidentAB");Directory.CreateDirectory(dir);
             MyRenderProxy.TakeScreenshot(Vector2.One,Path.Combine(dir,names[phase]+".png"),debug:false,ignoreSprites:false,showNotification:false);}
     }
+    // SE_VULKAN_FLIGHT_SHADING_AB=1: during each still hold (rock-hold, planet-hold) variable-rate voxel shading goes
+    // full, contrast limit 0.05, limit 0.10, full again in the same process, 3 s each, with a full-frame screenshot at the
+    // end of each phase (Reports/ShadingAB/<leg>-<phase>.png) and that frame's tile mix in shading-ab.json. The two full
+    // phases are the temporal control. Holds need 12 s: set SE_VULKAN_FLIGHT_HOLD_SECONDS=13.
+    static readonly bool flightShadingAb=Environment.GetEnvironmentVariable("SE_VULKAN_FLIGHT_SHADING_AB")=="1";
+    static void FlightShadingDraw(object __instance){if(BackendField?.GetValue(__instance) is ClientPlugin.Rendering.Interop.NativeBackend target)ApplyShadingRate(target);}
+    string shadingAbLeg;int shadingAbShot=-1;readonly List<object> shadingAbShots=new();
+    static readonly (string Name,bool On,float Threshold)[] shadingAbPhases={("full",false,0),("vrs05",true,.05f),("vrs10",true,.1f),("full-return",false,0)};
+    void ShadingAb(FlightLeg leg,double t)
+    {
+        if(!flightShadingAb||expected!="Vulkan")return;
+        if(leg.Name!="rock-hold"&&leg.Name!="planet-hold"){if(shadingAbLeg!=null){shadingRateEnabled=false;shadingAbLeg=null;}return;}
+        if(shadingAbLeg!=leg.Name){shadingAbLeg=leg.Name;shadingAbShot=-1;}
+        int phase=Math.Min(shadingAbPhases.Length-1,(int)(t/3));var p=shadingAbPhases[phase];
+        shadingRateThreshold=p.On?p.Threshold:shadingRateThreshold;shadingRateEnabled=p.On;
+        if(t-phase*3>=2.5&&shadingAbShot<phase){shadingAbShot=phase;var dir=Path.Combine(reports,"ShadingAB");Directory.CreateDirectory(dir);var file=Path.Combine(dir,leg.Name+"-"+p.Name+".png");
+            MyRenderProxy.TakeScreenshot(Vector2.One,file,debug:false,ignoreSprites:false,showNotification:false);
+            shadingAbShots.Add(new{Leg=leg.Name,Phase=p.Name,p.On,p.Threshold,AppliedOn=frameShadingRate,AppliedThreshold=shadingThresholdApplied,Stats=p.On?shadingRateFinal:null,Seconds=t});
+            File.WriteAllText(Path.Combine(reports,"shading-ab.json"),JsonSerializer.Serialize(shadingAbShots,new JsonSerializerOptions{IncludeFields=true,WriteIndented=true}));}
+    }
     // DX11 runs: SE's own always-on "GPUFrame" timestamp block (MyRender11 FullDraw) per frame, averaged per leg in
     // Reports/dx11-gpu.json, so a leg's DX11 GPU frame can be set beside Vulkan's GPU pass timing.
     static readonly Dictionary<string,double[]> dx11Gpu=new();
@@ -463,7 +483,7 @@ public sealed partial class Plugin
         if(flightWindowLeg!=(leg.Record?leg.Name:null)){CloseFlightWindow();if(leg.Record){flightWindow.Reset();flightWindowLeg=leg.Name;lock(gpuChurn)gpuChurn.Clear();
             try{voxelCellsAt=VoxelCellsSnapshot();}catch(Exception e)when(e is MissingMemberException||e is TypeLoadException){voxelCellsAt=null;}
             var backend=(flightRenderer==null?null:BackendField?.GetValue(flightRenderer)) as ClientPlugin.Rendering.Interop.NativeBackend;try{legTopology=backend?.GetGpuTopologyCounts();legCosts=backend?.GetGpuCpuCosts();}catch{legTopology=legCosts=null;}}}
-        flightPhase=leg.Name;flightRecording=leg.Record;AllocationSampler.Start();AllocationSampler.Leg=leg.Record?leg.Name:null;ResidentAb(leg,t);LegShot(leg,t);Dx11GpuFrames(leg);FlightTimingReports(leg);
+        flightPhase=leg.Name;flightRecording=leg.Record;AllocationSampler.Start();AllocationSampler.Leg=leg.Record?leg.Name:null;ResidentAb(leg,t);ShadingAb(leg,t);LegShot(leg,t);Dx11GpuFrames(leg);FlightTimingReports(leg);
         var (position,forward,up)=leg.At(t);
         MySpectator.Static.Position=position;MySpectator.Static.SetTarget(position+forward,up);
     }

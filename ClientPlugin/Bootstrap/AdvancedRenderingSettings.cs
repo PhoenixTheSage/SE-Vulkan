@@ -105,8 +105,7 @@ public static class AdvancedRenderingOptions
         new("GpuOpaqueParallelMain", "Parallel main recording", "Record eligible main-view draw ranges on workers.", "GPU_OPAQUE_PARALLEL_MAIN", "Recording and visibility"),
         new("GpuOpaqueParallelSpots", "Parallel spotlight recording", "Record independent spotlight shadow commands on workers.", "GPU_OPAQUE_PARALLEL_SPOTS", "Recording and visibility"),
         new("GpuOpaqueFusedRetained", "Fuse retained shadow work", "Combine retained spotlight filtering with the opaque selection pass.", "GPU_OPAQUE_FUSED_RETAINED", "Recording and visibility"),
-        // Inverted: ticked (the default) keeps variable-rate shading off until it has a visual sign-off.
-        new("FullRateVoxelShading", "Full-rate terrain shading", "Untick to shade low-contrast voxel terrain at half rate (variable-rate shading). Saves GPU time; may soften fine terrain detail.", "SHADING_RATE", "GPU shading", "0", "1"),
+        new("VariableRateTerrainShading", "Variable-rate terrain shading", "Shade low-contrast voxel terrain at reduced rate (2x2, 2x1 or 1x2 per 16-pixel tile) to save GPU time. Other geometry keeps full rate. Needs a GPU with fragment shading rate support.", "SHADING_RATE", "GPU shading"),
     };
 
     private static readonly Dictionary<string, AdvancedRenderingOption> ById = Definitions.ToDictionary(option => option.Id, StringComparer.Ordinal);
