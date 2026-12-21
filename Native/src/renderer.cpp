@@ -108,11 +108,12 @@ int default_thread_cpu(int slot){
     (void)slot;return -1;
 #endif
 }
+#include "descriptor_sites.h"
 // Diagnostic wrappers preserve the exact Vulkan calls and return values.
 // Only sampled frames bind a thread-local collector; recording workers own
 // separate lanes and are joined before the owner reduces their counters.
 #define vkCmdBindPipeline(...) critical_profile::api(critical_profile::CommandApi,[&]{return ::vkCmdBindPipeline(__VA_ARGS__);})
-#define vkCmdBindDescriptorSets(...) critical_profile::api(critical_profile::CommandApi,[&]{return ::vkCmdBindDescriptorSets(__VA_ARGS__);})
+#define vkCmdBindDescriptorSets(c,bp,l,first,n,...) critical_profile::api(critical_profile::CommandApi,[&]{SEVK_DESCRIPTOR_SITE("bind",n);return ::vkCmdBindDescriptorSets(c,bp,l,first,n,__VA_ARGS__);})
 #define vkCmdBindVertexBuffers(...) critical_profile::api(critical_profile::CommandApi,[&]{return ::vkCmdBindVertexBuffers(__VA_ARGS__);})
 #define vkCmdBindIndexBuffer(...) critical_profile::api(critical_profile::CommandApi,[&]{return ::vkCmdBindIndexBuffer(__VA_ARGS__);})
 #define vkCmdDrawIndexed(...) critical_profile::api(critical_profile::CommandApi,[&]{return ::vkCmdDrawIndexed(__VA_ARGS__);})
@@ -121,13 +122,13 @@ int default_thread_cpu(int slot){
 #define vkCmdDraw(...) critical_profile::api(critical_profile::CommandApi,[&]{return ::vkCmdDraw(__VA_ARGS__);})
 #define vkCmdDispatch(...) critical_profile::api(critical_profile::CommandApi,[&]{return ::vkCmdDispatch(__VA_ARGS__);})
 #define vkCmdPipelineBarrier2(...) critical_profile::api(critical_profile::BarrierApi,[&]{return barrier_census::record(__VA_ARGS__);})
-#define vkUpdateDescriptorSets(...) critical_profile::api(critical_profile::DescriptorApi,[&]{return ::vkUpdateDescriptorSets(__VA_ARGS__);})
-#define vkAllocateDescriptorSets(...) critical_profile::api(critical_profile::DescriptorApi,[&]{return ::vkAllocateDescriptorSets(__VA_ARGS__);})
+#define vkUpdateDescriptorSets(d,n,...) critical_profile::api(critical_profile::DescriptorApi,[&]{SEVK_DESCRIPTOR_SITE("update",n);return ::vkUpdateDescriptorSets(d,n,__VA_ARGS__);})
+#define vkAllocateDescriptorSets(d,info,...) critical_profile::api(critical_profile::DescriptorApi,[&]{SEVK_DESCRIPTOR_SITE("allocate",(info)->descriptorSetCount);return ::vkAllocateDescriptorSets(d,info,__VA_ARGS__);})
 #define vkFreeDescriptorSets(...) critical_profile::api(critical_profile::DescriptorApi,[&]{return ::vkFreeDescriptorSets(__VA_ARGS__);})
-#define vkResetDescriptorPool(...) critical_profile::api(critical_profile::PoolApi,[&]{return ::vkResetDescriptorPool(__VA_ARGS__);})
+#define vkResetDescriptorPool(...) critical_profile::api(critical_profile::PoolApi,[&]{SEVK_DESCRIPTOR_SITE("reset",1);return ::vkResetDescriptorPool(__VA_ARGS__);})
 #define vkResetCommandPool(...) critical_profile::api(critical_profile::PoolApi,[&]{return ::vkResetCommandPool(__VA_ARGS__);})
 #define vkResetCommandBuffer(...) critical_profile::api(critical_profile::PoolApi,[&]{return ::vkResetCommandBuffer(__VA_ARGS__);})
-#define vkQueueSubmit2(...) critical_profile::api(critical_profile::SubmitApi,[&]{return ::vkQueueSubmit2(__VA_ARGS__);})
+#define vkQueueSubmit2(...) critical_profile::api(critical_profile::SubmitApi,[&]{SEVK_DESCRIPTOR_SITE("submit",1);return ::vkQueueSubmit2(__VA_ARGS__);})
 #define vkWaitSemaphores(...) critical_profile::api(critical_profile::WaitApi,[&]{return ::vkWaitSemaphores(__VA_ARGS__);})
 #define vkAcquireNextImageKHR(...) critical_profile::api(critical_profile::AcquireApi,[&]{return ::vkAcquireNextImageKHR(__VA_ARGS__);})
 #define vmaFlushAllocation(...) critical_profile::api(critical_profile::FlushApi,[&]{return ::vmaFlushAllocation(__VA_ARGS__);})
@@ -1191,7 +1192,7 @@ struct Renderer {uint32_t recipe_generation=1;
     void check_gpu(VkResult result,const char* operation){if(result==VK_ERROR_DEVICE_LOST){device_lost=true;stats.device_lost=1;throw std::runtime_error(std::string(operation)+" failed (VkResult -4, device lost)"+gpu_fault_report());}check(result,operation);}
     SevkWorkStats work{sizeof(SevkWorkStats),SEVK_ABI_VERSION};
     SevkPerformanceStats performance{sizeof(SevkPerformanceStats),SEVK_ABI_VERSION};
-    ~Renderer() { cleanup(); }
+    ~Renderer() { descriptor_sites::write(); cleanup(); }
     static VKAPI_ATTR VkBool32 VKAPI_CALL on_debug(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
         VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT* data, void* user) {
         auto* r = static_cast<Renderer*>(user);
