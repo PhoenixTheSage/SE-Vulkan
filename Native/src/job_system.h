@@ -98,6 +98,10 @@ inline uint64_t now_ns(){return uint64_t(std::chrono::duration_cast<std::chrono:
 class System;
 // Completion counter for a set of jobs. wait() rethrows the first failure;
 // the destructor joins without throwing, as std::async futures do.
+// Called whenever work changes threads (job submit/finish, stage start/finish), so per-thread deferred state (batched
+// descriptor writes) is published before another thread can depend on it.
+inline void (*handoff_hook)()=nullptr;
+inline void handoff(){if(auto hook=handoff_hook)hook();}
 class Group {
     friend class System;
     System* owner{};std::atomic<uint32_t> pending{};std::exception_ptr failure;
@@ -123,6 +127,7 @@ class System {
         // A pacing job's own fan-out inherits its priority (restored after, since a waiter may run this job).
         bool outer=tl_pacing_stage;tl_pacing_stage=task.pacing||outer;
         try{task.fn();}catch(...){std::lock_guard lock(mutex);if(!task.group->failure)task.group->failure=std::current_exception();}
+        handoff();
         tl_pacing_stage=outer;
         record(task.kind,task.queued_ns,start,now_ns(),helped);task.fn={};
         {std::lock_guard lock(mutex);task.group->pending.fetch_sub(1,std::memory_order_acq_rel);}done.notify_all();
@@ -143,7 +148,7 @@ public:
     void stop(){{std::lock_guard lock(mutex);stopping=true;}work_ready.notify_all();for(auto& thread:threads)if(thread.joinable())thread.join();threads.clear();}
     uint32_t worker_count()const{return uint32_t(threads.size());}
     void submit(Group& group,Kind kind,Priority priority,std::function<void()> fn){
-        bool wake=false;
+        handoff();bool wake=false;
         {std::lock_guard lock(mutex);if(stopping)throw std::runtime_error("job system stopped");
             if(group.owner&&group.owner!=this)throw std::runtime_error("job group belongs to another system");group.owner=this;
             bool pacing=tl_pacing_stage;if(pacing_priorities())priority=pacing?Priority::High:Priority::Normal;
@@ -189,7 +194,7 @@ inline void parallel_for(Kind kind,Priority priority,uint32_t lanes,uint32_t cou
         try{fn(index);}catch(...){std::lock_guard lock(failure_mutex);if(!failure)failure=std::current_exception();}}};
     {Group group;uint32_t helpers=count?std::min(lanes?lanes-1:0u,count-1):0u;
         for(uint32_t i=0;i<helpers;++i)shared().submit(group,kind,priority,drain);
-        drain();group.join();}
+        drain();handoff();group.join();}
     if(failure)std::rethrow_exception(failure);
 }
 
@@ -210,6 +215,7 @@ class Stage {
         if(uint64_t spin=stage_spin_ns()){uint64_t until=now_ns()+spin;while(!signal.load(std::memory_order_acquire)&&now_ns()<until)cpu_relax();}
         {std::unique_lock lock(mutex);ready.wait(lock,[&]{return stopping||queued;});if(stopping&&!queued)return;task=std::move(work);work={};queued=false;signal.store(false,std::memory_order_relaxed);}
         std::exception_ptr error;try{task();}catch(...){error=std::current_exception();}
+        handoff();
         {std::lock_guard lock(mutex);failure=error;busy=false;}completed.notify_all();}}
 public:
     Stage(){thread=std::thread([this]{worker();});shared().stage_started();}
@@ -218,6 +224,7 @@ public:
     ~Stage(){{std::lock_guard lock(mutex);stopping=true;}ready.notify_all();if(thread.joinable())thread.join();shared().stage_stopped();}
     bool pending(){std::lock_guard lock(mutex);return busy;}
     void start(std::function<void()> fn){
+        handoff();
         {std::unique_lock lock(mutex);completed.wait(lock,[&]{return !busy;});if(stopping)throw std::runtime_error("stage stopped");
             work=std::move(fn);queued=busy=true;failure=nullptr;signal.store(true,std::memory_order_release);}
         ready.notify_one();}

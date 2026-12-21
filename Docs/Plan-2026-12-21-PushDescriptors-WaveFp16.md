@@ -104,3 +104,28 @@ So descriptor management is about 0.16–0.21 ms of the roughly 3.5 ms recording
 3. #5 step 1 (device and compiler plumbing): shares the device-feature work.
 4. #5 steps 2–4, measured GPU-bound.
 5. Then mesh shading.
+
+## Results: #3 step 1, batched writes (2026-12-21)
+
+Built as `Native/src/descriptor_batch.h`, default on, `SE_VULKAN_DESCRIPTOR_BATCH=0` for the old behaviour. Rather than changing the two helpers only, the `vkUpdateDescriptorSets` wrapper queues every plain write (no copies, no `pNext`), so the inline single writes in the owners are batched too. Flush points:
+- Same thread: bind, any non-queueable update, free, pool reset or destroy, `vkEndCommandBuffer`, `vkQueueSubmit2`, and destroying image views, samplers, buffer views, buffers and images.
+- Across threads: job submit and finish, stage start and finish (`sevk_jobs::handoff`), the decoupled-present and submit-FIFO hand-offs, and the return of every exported call (`descriptor_batch::FlushOnExit` inside `call`, `call_scene` and `call_unlocked`, before the API lock is released).
+- A diagnostic reports (to stderr, up to four times) a pool reset, free or resource destruction while other threads still hold queued writes. It did not fire in the hangar run.
+
+**First attempt crashed.** Without the export-return flush, all three batched runs crashed with an access violation in `UploadWorldMesh` during loading, every time. Writes queued during one exported call stayed on the render thread and were flushed by the next upload's `vkEndCommandBuffer`, after the frame slot's pool had been reset. The export-return flush fixed it.
+
+**Timing**, hangar saved camera, `-CpuDetail -NativeCritical`, interleaved on/off/on/off, about 1,145 sampled frames each:
+
+| Phase (ms per frame) | On 1 | Off 1 | On 2 | Off 2 |
+|---|---|---|---|---|
+| Recording owner | 3.396 | 3.589 | 3.414 | 3.552 |
+| Descriptor API (calls) | 0.101 (482) | 0.173 (3,141) | 0.103 (482) | 0.171 (3,148) |
+| Lighting/post recording | 0.635 | 0.770 | 0.632 | 0.765 |
+| Command API | 2.446 | 2.433 | 2.422 | 2.417 |
+| Present interval | 3.266 | 3.302 | 3.283 | 3.275 |
+
+About 0.16 ms less recording-owner time. The present interval does not move beyond noise in this view.
+
+**Census with batching** (per frame): 1,407 queued update calls (1,487 descriptors) go out as 118 flushes, which is about one per per-frame set. 117 set allocations remain.
+
+**What is left for push descriptors:** the remaining descriptor API time is about 0.10 ms: 117 allocations plus 118 flushes. The largest per-frame sets (stock opaque view sets, native-pass forward sets) use dynamic uniform offsets, which push layouts cannot hold. So push descriptors could remove at most part of that 0.10 ms, and only by converting the smaller owners (HBAO, postprocess, probes, transparency, environment) one at a time.

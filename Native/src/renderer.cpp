@@ -113,7 +113,7 @@ int default_thread_cpu(int slot){
 // Only sampled frames bind a thread-local collector; recording workers own
 // separate lanes and are joined before the owner reduces their counters.
 #define vkCmdBindPipeline(...) critical_profile::api(critical_profile::CommandApi,[&]{return ::vkCmdBindPipeline(__VA_ARGS__);})
-#define vkCmdBindDescriptorSets(c,bp,l,first,n,...) critical_profile::api(critical_profile::CommandApi,[&]{SEVK_DESCRIPTOR_SITE("bind",n);return ::vkCmdBindDescriptorSets(c,bp,l,first,n,__VA_ARGS__);})
+#define vkCmdBindDescriptorSets(c,bp,l,first,n,...) (descriptor_batch::flush(),critical_profile::api(critical_profile::CommandApi,[&]{SEVK_DESCRIPTOR_SITE("bind",n);return ::vkCmdBindDescriptorSets(c,bp,l,first,n,__VA_ARGS__);}))
 #define vkCmdBindVertexBuffers(...) critical_profile::api(critical_profile::CommandApi,[&]{return ::vkCmdBindVertexBuffers(__VA_ARGS__);})
 #define vkCmdBindIndexBuffer(...) critical_profile::api(critical_profile::CommandApi,[&]{return ::vkCmdBindIndexBuffer(__VA_ARGS__);})
 #define vkCmdDrawIndexed(...) critical_profile::api(critical_profile::CommandApi,[&]{return ::vkCmdDrawIndexed(__VA_ARGS__);})
@@ -122,16 +122,25 @@ int default_thread_cpu(int slot){
 #define vkCmdDraw(...) critical_profile::api(critical_profile::CommandApi,[&]{return ::vkCmdDraw(__VA_ARGS__);})
 #define vkCmdDispatch(...) critical_profile::api(critical_profile::CommandApi,[&]{return ::vkCmdDispatch(__VA_ARGS__);})
 #define vkCmdPipelineBarrier2(...) critical_profile::api(critical_profile::BarrierApi,[&]{return barrier_census::record(__VA_ARGS__);})
-#define vkUpdateDescriptorSets(d,n,...) critical_profile::api(critical_profile::DescriptorApi,[&]{SEVK_DESCRIPTOR_SITE("update",n);return ::vkUpdateDescriptorSets(d,n,__VA_ARGS__);})
+#define vkUpdateDescriptorSets(d,n,...) [&]{SEVK_DESCRIPTOR_SITE(descriptor_batch::enabled()?"queue":"update",n);descriptor_batch::update(d,n,__VA_ARGS__);}()
 #define vkAllocateDescriptorSets(d,info,...) critical_profile::api(critical_profile::DescriptorApi,[&]{SEVK_DESCRIPTOR_SITE("allocate",(info)->descriptorSetCount);return ::vkAllocateDescriptorSets(d,info,__VA_ARGS__);})
-#define vkFreeDescriptorSets(...) critical_profile::api(critical_profile::DescriptorApi,[&]{return ::vkFreeDescriptorSets(__VA_ARGS__);})
-#define vkResetDescriptorPool(...) critical_profile::api(critical_profile::PoolApi,[&]{SEVK_DESCRIPTOR_SITE("reset",1);return ::vkResetDescriptorPool(__VA_ARGS__);})
+#define vkFreeDescriptorSets(...) (descriptor_batch::flush(),descriptor_batch::release_point("free sets"),critical_profile::api(critical_profile::DescriptorApi,[&]{return ::vkFreeDescriptorSets(__VA_ARGS__);}))
+#define vkResetDescriptorPool(...) (descriptor_batch::flush(),descriptor_batch::release_point("reset pool"),critical_profile::api(critical_profile::PoolApi,[&]{SEVK_DESCRIPTOR_SITE("reset",1);return ::vkResetDescriptorPool(__VA_ARGS__);}))
 #define vkResetCommandPool(...) critical_profile::api(critical_profile::PoolApi,[&]{return ::vkResetCommandPool(__VA_ARGS__);})
 #define vkResetCommandBuffer(...) critical_profile::api(critical_profile::PoolApi,[&]{return ::vkResetCommandBuffer(__VA_ARGS__);})
-#define vkQueueSubmit2(...) critical_profile::api(critical_profile::SubmitApi,[&]{SEVK_DESCRIPTOR_SITE("submit",1);return ::vkQueueSubmit2(__VA_ARGS__);})
+#define vkQueueSubmit2(...) (descriptor_batch::flush(),critical_profile::api(critical_profile::SubmitApi,[&]{SEVK_DESCRIPTOR_SITE("submit",1);return ::vkQueueSubmit2(__VA_ARGS__);}))
 #define vkWaitSemaphores(...) critical_profile::api(critical_profile::WaitApi,[&]{return ::vkWaitSemaphores(__VA_ARGS__);})
 #define vkAcquireNextImageKHR(...) critical_profile::api(critical_profile::AcquireApi,[&]{return ::vkAcquireNextImageKHR(__VA_ARGS__);})
 #define vmaFlushAllocation(...) critical_profile::api(critical_profile::FlushApi,[&]{return ::vmaFlushAllocation(__VA_ARGS__);})
+// Batched single descriptor writes must reach the driver before a set is consumed or freed (descriptor_batch.h).
+#define vkEndCommandBuffer(...) (descriptor_batch::flush(),::vkEndCommandBuffer(__VA_ARGS__))
+#define vkDestroyDescriptorPool(...) (descriptor_batch::flush(),descriptor_batch::release_point("destroy pool"),::vkDestroyDescriptorPool(__VA_ARGS__))
+#define vkDestroyImageView(...) (descriptor_batch::flush(),descriptor_batch::release_point("vkDestroyImageView"),::vkDestroyImageView(__VA_ARGS__))
+#define vkDestroySampler(...) (descriptor_batch::flush(),descriptor_batch::release_point("vkDestroySampler"),::vkDestroySampler(__VA_ARGS__))
+#define vkDestroyBufferView(...) (descriptor_batch::flush(),descriptor_batch::release_point("vkDestroyBufferView"),::vkDestroyBufferView(__VA_ARGS__))
+#define vmaDestroyBuffer(...) (descriptor_batch::flush(),descriptor_batch::release_point("vmaDestroyBuffer"),::vmaDestroyBuffer(__VA_ARGS__))
+#define vmaDestroyImage(...) (descriptor_batch::flush(),descriptor_batch::release_point("vmaDestroyImage"),::vmaDestroyImage(__VA_ARGS__))
+#include "descriptor_batch.h"
 
 namespace {
 constexpr VkFormat stock_probe_format=VK_FORMAT_B10G11R11_UFLOAT_PACK32;
@@ -860,7 +869,7 @@ struct Renderer {uint32_t recipe_generation=1;
             SetThreadDescription(GetCurrentThread(),L"Vulkan frame submit");
 #endif
             submit_worker();});}
-        {std::lock_guard lock(submit_fifo.mutex);raise_submit_error();submit_fifo.tasks.push_back(std::move(task));}submit_fifo.cv.notify_all();}
+        descriptor_batch::flush();{std::lock_guard lock(submit_fifo.mutex);raise_submit_error();submit_fifo.tasks.push_back(std::move(task));}submit_fifo.cv.notify_all();}
     void raise_submit_error()const{
         int32_t error=submit_error.load();
         if(error==VK_ERROR_DEVICE_LOST)throw std::runtime_error("asynchronous frame-queue submit failed (VkResult -4, device lost)");
@@ -886,7 +895,7 @@ struct Renderer {uint32_t recipe_generation=1;
             if(present)enqueue_decoupled(std::move(present));});}
     void enqueue_decoupled(std::function<PresentResult()> task){
         if(!decoupled.thread.joinable()){decoupled.stopping=false;decoupled.thread=std::thread([this]{decoupled_worker();});sevk_jobs::place_thread(decoupled.thread,"SE_VULKAN_PRESENT_CPU",default_thread_cpu(4));start_present_watchdog();}
-        render_wait_stage=2;std::unique_lock lock(decoupled.mutex);decoupled.cv.wait(lock,[&]{return decoupled.tasks.size()<2;});render_wait_stage=0;decoupled.tasks.push_back(std::move(task));decoupled.cv.notify_all();}
+        descriptor_batch::flush();render_wait_stage=2;std::unique_lock lock(decoupled.mutex);decoupled.cv.wait(lock,[&]{return decoupled.tasks.size()<2;});render_wait_stage=0;decoupled.tasks.push_back(std::move(task));decoupled.cv.notify_all();}
     // Applies finished presents on the calling (frame) thread; all=true waits for every queued one first.
     void drain_decoupled(bool all,bool propagate=true){std::vector<PresentResult> done;
         if(all)open_present_gate();render_wait_stage=1;{std::unique_lock lock(decoupled.mutex);if(all)decoupled.cv.wait(lock,[&]{return decoupled.tasks.empty()&&!decoupled.busy;});done.swap(decoupled.results);}render_wait_stage=0;if(all)gate_flush=false;
@@ -3025,7 +3034,7 @@ template<class Fn> int32_t call(void* context, Fn&& fn) {
     if(renderer->pipeline_census){uint64_t us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-lock_at).count());renderer->lock_wait_us+=us;
         if(us>20){renderer->lock_request_since_launch_us+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(lock_at-renderer->tl_launch).count());++renderer->lock_blocked;void* frames[4]{};CaptureStackBackTrace(0,4,frames,nullptr);for(void* frame:frames){auto& site=renderer->lock_sites[frame];++site[0];site[1]+=us;}}}
 #endif
-    try { struct Notify{Renderer* r;~Notify(){if(r->gate_waiters)r->record_cv.notify_all();}} notify{renderer};renderer->pass_frame_gate(lock);
+    try { descriptor_batch::FlushOnExit batch_exit;struct Notify{Renderer* r;~Notify(){if(r->gate_waiters)r->record_cv.notify_all();}} notify{renderer};renderer->pass_frame_gate(lock);
         if(renderer->record_pending||renderer->record_running){auto start=std::chrono::steady_clock::now();renderer->await_recording(lock);renderer->tl_waited_call=true;renderer->tl_waited_frame=true;uint64_t us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count());renderer->pipelined_wait_us+=us;++renderer->pipelined_waits;
         if(renderer->on_frame_owner()){++renderer->owner_waits;renderer->owner_wait_us+=us;}
         if(renderer->pipeline_census){auto& t=renderer->wait_threads[Renderer::thread_label()];++t.first;t.second+=us;}
@@ -3089,7 +3098,7 @@ template<class Fn> int32_t call_scene(void* context, Fn&& fn) {
     auto lock_at=std::chrono::steady_clock::now();
     std::unique_lock lock(renderer->api_mutex);
     try{
-        struct Notify{Renderer* r;~Notify(){if(r->gate_waiters)r->record_cv.notify_all();}} notify{renderer};
+        descriptor_batch::FlushOnExit batch_exit;struct Notify{Renderer* r;~Notify(){if(r->gate_waiters)r->record_cv.notify_all();}} notify{renderer};
         if(renderer->pipeline_census){uint64_t us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-lock_at).count());if(us>20){++renderer->scene_lock_waits;renderer->scene_lock_us+=us;}}
         renderer->pass_frame_gate(lock);
         auto ready=[&]{return !renderer->record_pending&&(!renderer->record_running||renderer->record_released.load(std::memory_order_acquire));};
@@ -3140,7 +3149,7 @@ template<class Fn> int32_t call_gated(void* context, Fn&& fn) {
 template<class Fn> int32_t call_unlocked(void* context, Fn&& fn) {
     if (!context) { global_error = "null Vulkan context"; return -1; }
     auto* renderer = static_cast<Renderer*>(context);renderer->note_phase_call();
-    try { return fn(*renderer); }
+    try { descriptor_batch::FlushOnExit batch_exit;return fn(*renderer); }
     catch (const std::exception& e) { global_error = e.what(); return -1; }
     catch (...) { global_error = "unknown native Vulkan error"; return -1; }
 }
@@ -3191,7 +3200,7 @@ void* active_context;
 int32_t SEVK_CALL sevk_create(const SevkCreateInfo* info, void** context) {
     if (!context) { global_error = "null output context"; return -1; } *context = nullptr;
     if (!info || info->size != sizeof(SevkCreateInfo) || info->abi_version != SEVK_ABI_VERSION) { global_error = "create ABI version/size mismatch"; return -1; }
-    auto* renderer = new Renderer();
+    descriptor_batch::install();auto* renderer = new Renderer();
     try { renderer->init(*info); *context = renderer; active_context = renderer; return 0; }
     catch (const std::exception& e) { global_error = e.what(); delete renderer; return -1; }
     catch (...) { global_error = "unknown error creating Vulkan context"; delete renderer; return -1; }
