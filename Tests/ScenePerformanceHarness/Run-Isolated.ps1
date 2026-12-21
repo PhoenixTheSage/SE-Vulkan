@@ -4,8 +4,11 @@
     [Parameter(Mandatory=$true)][string]$Bin64,
     [Parameter(Mandatory=$true)][string]$Pulsar,
     [ValidateSet('Vulkan','Dx11')][string]$Backend='Vulkan',
-    # Ordinary fullscreen at 1920x1080 (switches the display mode).
+    # Ordinary fullscreen at -Width x -Height (switches the display mode).
     [switch]$Fullscreen,
+    # Game resolution (default 1920x1080). Higher values make the GPU the limit, e.g. the display's native mode with -Fullscreen.
+    [ValidateRange(640,16384)][int]$Width=1920,
+    [ValidateRange(480,16384)][int]$Height=1080,
     # Vulkan's separate exclusive mode; also selects fullscreen in the game config.
     [switch]$ExclusiveFullscreen,
     # Lifts the render thread's frame limiter to 1000 Hz (SmoothFrames clamps its cap to the monitor refresh).
@@ -330,7 +333,7 @@ if($IdleEffects){
 $configPath=Join-Path $data 'SpaceEngineers.cfg'
 $config=[xml](Get-Content -LiteralPath $configPath -Raw)
 foreach($item in $config.SelectNodes('//dictionary/item')){
-    $value=switch($item.Key){'ScreenWidth'{'1920'} 'ScreenHeight'{'1080'} 'VerticalSync'{'0'} 'RefreshRate'{if($BenchmarkRefreshRate -gt 0){[string]$BenchmarkRefreshRate}} 'WindowMode'{if($Fullscreen){'2'}else{'0'}} 'ExperimentalMode'{'True'} 'EnableCloud'{'False'} default{$null}}
+    $value=switch($item.Key){'ScreenWidth'{[string]$Width} 'ScreenHeight'{[string]$Height} 'VerticalSync'{'0'} 'RefreshRate'{if($BenchmarkRefreshRate -gt 0){[string]$BenchmarkRefreshRate}} 'WindowMode'{if($Fullscreen){'2'}else{'0'}} 'ExperimentalMode'{'True'} 'EnableCloud'{'False'} default{$null}}
     if($null -ne $value){$item.SelectSingleNode('Value/Value').InnerText=$value}
 }
 $sevkXmlSettings=[Xml.XmlWriterSettings]::new();$sevkXmlSettings.Indent=$false
@@ -512,7 +515,7 @@ try{
     $child=Start-Process -FilePath $executable -ArgumentList $arguments -WorkingDirectory $portable -WindowStyle $windowStyle -PassThru -RedirectStandardOutput (Join-Path $runRoot 'stdout.txt') -RedirectStandardError (Join-Path $runRoot 'stderr.txt')
 }
 finally{foreach($key in $previous.Keys){[Environment]::SetEnvironmentVariable($key,$previous[$key],'Process')}}
-$manifest=[pscustomobject]@{RunRoot=$runRoot;ProcessId=$child.Id;Fullscreen=[bool]$Fullscreen;Uncapped=[bool]$Uncapped;SourceWorld=$sourceWorld;Backend=$Backend;Width=1920;Height=1080;Validation=[bool]$Validation;FrameRateCap=1000;Runtime='net10.0';PluginSha256=(Get-FileHash -LiteralPath (Join-Path $localVulkan 'plugin.dll')).Hash;NativeSha256=(Get-FileHash -LiteralPath (Join-Path $localVulkan 'Assets/Native/win-x64/se_vulkan_native.dll')).Hash;SourceCheckpointSha256=(Get-FileHash -LiteralPath (Join-Path $sourceWorld 'Sandbox.sbc')).Hash}
+$manifest=[pscustomobject]@{RunRoot=$runRoot;ProcessId=$child.Id;Fullscreen=[bool]$Fullscreen;Uncapped=[bool]$Uncapped;SourceWorld=$sourceWorld;Backend=$Backend;Width=$Width;Height=$Height;Validation=[bool]$Validation;FrameRateCap=1000;Runtime='net10.0';PluginSha256=(Get-FileHash -LiteralPath (Join-Path $localVulkan 'plugin.dll')).Hash;NativeSha256=(Get-FileHash -LiteralPath (Join-Path $localVulkan 'Assets/Native/win-x64/se_vulkan_native.dll')).Hash;SourceCheckpointSha256=(Get-FileHash -LiteralPath (Join-Path $sourceWorld 'Sandbox.sbc')).Hash}
 $manifest | Add-Member -NotePropertyName StockShadowScheduleRequested -NotePropertyValue ([bool]$StockShadowSchedule)
 $manifest | Add-Member -NotePropertyName ProductRenderingDefaults -NotePropertyValue ([bool]$ProductRenderingDefaults)
 $manifest | Add-Member -NotePropertyName UserPlugins -NotePropertyValue ([bool]$UserPlugins)
