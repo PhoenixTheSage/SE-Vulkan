@@ -17,7 +17,9 @@ VkShaderModule world_shader(const void* data,uint64_t bytes,VkShaderStageFlagBit
     auto* words=static_cast<const uint32_t*>(data);
     for(uint64_t i=5;i<bytes/4;){uint32_t n=words[i]>>16,op=words[i]&65535;
         if(!n || n>bytes/4-i)throw std::runtime_error("malformed world SPIR-V");
-        bool capability=n==2 && (words[i+1]==1 || words[i+1]==5379 || words[i+1]==50 || (words[i+1]==2 && stage==VK_SHADER_STAGE_GEOMETRY_BIT) || words[i+1]==43 || words[i+1]==44 || words[i+1]==46 || ((words[i+1]==49 || words[i+1]==47) && stage==VK_SHADER_STAGE_COMPUTE_BIT));
+        bool capability=n==2 && (words[i+1]==1 || words[i+1]==5379 || words[i+1]==50 || (words[i+1]==2 && stage==VK_SHADER_STAGE_GEOMETRY_BIT) || words[i+1]==43 || words[i+1]==44 || words[i+1]==46 || ((words[i+1]==49 || words[i+1]==47) && stage==VK_SHADER_STAGE_COMPUTE_BIT)
+            // Wave compute (wave_compute): GroupNonUniform, Vote, Arithmetic and Ballot subgroup operations; Float16 with fp16.
+            || (stage==VK_SHADER_STAGE_COMPUTE_BIT && ((wave_compute.wave && words[i+1]>=61 && words[i+1]<=64) || (wave_compute.fp16 && words[i+1]==9))));
         if(op==10 || (op==17 && !capability))throw std::runtime_error("world shader requests an extension/capability not enabled by this pass: "+std::to_string(op==17?words[i+1]:0));i+=n;}
     if(spvReflectCreateShaderModule(bytes,data,&reflected)!=SPV_REFLECT_RESULT_SUCCESS)throw std::runtime_error("world reflection failed");
     if(uint32_t(reflected.shader_stage)!=uint32_t(stage)){spvReflectDestroyShaderModule(&reflected);throw std::runtime_error("world shader stage mismatch");}

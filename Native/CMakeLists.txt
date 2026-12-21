@@ -78,8 +78,11 @@ else()
   target_link_libraries(se_vulkan_native PRIVATE dl pthread)
 endif()
 set(shader_outputs)
-foreach(shader spot_depth_copy_vs spot_depth_copy_ps sprite_vs sprite_ps line_vs line_ps mesh_vs mesh_ps shadow_vs shadow_ps world_compose_ps world_highlight_compose_ps world_highlight_compose_hdr_ps world_post_compose_ps world_shadow_ps voxel_copy_ps flare_occlusion_cs ray_query_cs display_upscale_cs display_interpolate_cs gpu_owner_production_cs gpu_opaque_reference_cs gpu_opaque_reference_vs gpu_opaque_reference_ps gpu_opaque_reference_depth_ps gpu_opaque_reference_motion_cs shading_rate_cs)
+foreach(shader spot_depth_copy_vs spot_depth_copy_ps sprite_vs sprite_ps line_vs line_ps mesh_vs mesh_ps shadow_vs shadow_ps world_compose_ps world_highlight_compose_ps world_highlight_compose_hdr_ps world_post_compose_ps world_shadow_ps voxel_copy_ps flare_occlusion_cs ray_query_cs display_upscale_cs display_interpolate_cs gpu_owner_production_cs gpu_opaque_reference_cs gpu_opaque_reference_vs gpu_opaque_reference_ps gpu_opaque_reference_depth_ps gpu_opaque_reference_motion_cs shading_rate_cs gpu_opaque_reference_cs_wave shading_rate_cs_wave)
   set(extra_flags "")
+  # *_wave variants compile the same source with subgroup operations (SEVK_WAVE); shading_rate_cs_wave also uses 16-bit
+  # floats. The renderer picks them when the device has wave compute (and fp16) support.
+  string(REGEX REPLACE "_wave$" "" source "${shader}")
   set(val_env vulkan1.4)
   if(shader MATCHES "_vs$")
     set(profile vs_6_0)
@@ -87,6 +90,12 @@ foreach(shader spot_depth_copy_vs spot_depth_copy_ps sprite_vs sprite_ps line_vs
     set(profile cs_6_5)
     set(extra_flags "-fspv-extension=SPV_KHR_ray_query")
     set(val_env vulkan1.4)
+  elseif(shader STREQUAL "shading_rate_cs_wave")
+    set(profile cs_6_2)
+    set(extra_flags -DSEVK_WAVE=1 -enable-16bit-types)
+  elseif(shader MATCHES "_cs_wave$")
+    set(profile cs_6_0)
+    set(extra_flags -DSEVK_WAVE=1)
   elseif(shader MATCHES "_cs$")
     set(profile cs_6_0)
   else()
@@ -102,7 +111,7 @@ foreach(shader spot_depth_copy_vs spot_depth_copy_ps sprite_vs sprite_ps line_vs
   if(extra_flags)
     list(APPEND dxc_cmd ${extra_flags})
   endif()
-  list(APPEND dxc_cmd -Fo "${output}" "${CMAKE_CURRENT_SOURCE_DIR}/../Assets/Shaders/${shader}.hlsl")
+  list(APPEND dxc_cmd -Fo "${output}" "${CMAKE_CURRENT_SOURCE_DIR}/../Assets/Shaders/${source}.hlsl")
   set(shader_includes)
   if(shader MATCHES "^gpu_opaque_reference_")
     list(APPEND shader_includes "${CMAKE_CURRENT_SOURCE_DIR}/../Assets/Shaders/gpu_opaque_reference.hlsli")
@@ -111,7 +120,7 @@ foreach(shader spot_depth_copy_vs spot_depth_copy_ps sprite_vs sprite_ps line_vs
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/shaders"
     COMMAND ${dxc_cmd}
     COMMAND "${sevk_validator}" --target-env ${val_env} --scalar-block-layout "${output}"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../Assets/Shaders/${shader}.hlsl" ${shader_includes} ${sevk_validator_dependency} VERBATIM)
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../Assets/Shaders/${source}.hlsl" ${shader_includes} ${sevk_validator_dependency} VERBATIM)
   list(APPEND shader_outputs "${output}")
 endforeach()
 add_custom_target(sevk_shaders ALL DEPENDS ${shader_outputs})

@@ -633,6 +633,10 @@ struct Renderer {uint32_t recipe_generation=1;
     inline static thread_local uint32_t gpu_owner_condition=UINT32_MAX;
     FlareState flares;
     ShadingRateState shading_rate;
+    // Wave (subgroup) and 16-bit compute for the owned compute shaders (*_wave variants), opt-in with SE_VULKAN_WAVE_COMPUTE=1: on the 5070 Ti it measured no gain (2026-12-21). Off keeps the
+    // groupshared variants. wave: compute-stage basic/vote/ballot/arithmetic subgroups with size control and full subgroups,
+    // subgroup size 4..64 dividing 64. fp16: shaderFloat16 (half arithmetic in workgroup memory and registers).
+    struct {bool wave{},fp16{};uint32_t min_size{},max_size{};} wave_compute;
     DecalState decals;
     ParticleState particles;
     TransparencyState transparency;
@@ -1599,6 +1603,17 @@ struct Renderer {uint32_t recipe_generation=1;
         features.features.shaderStorageImageReadWithoutFormat=features.features.shaderStorageImageWriteWithoutFormat=tenant.without_format?VK_TRUE:VK_FALSE;
         if(opaque_caps.enabled){features.features.shaderFloat64=VK_TRUE;f11.shaderDrawParameters=VK_TRUE;
             f12.drawIndirectCount=VK_TRUE;f12.runtimeDescriptorArray=VK_TRUE;f12.shaderSampledImageArrayNonUniformIndexing=VK_TRUE;}
+        {VkPhysicalDeviceVulkan13Properties p13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};VkPhysicalDeviceVulkan11Properties p11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES,&p13};
+         VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,&p11};vkGetPhysicalDeviceProperties2(physical,&props);
+         VkPhysicalDeviceVulkan13Features s13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};VkPhysicalDeviceVulkan12Features s12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,&s13};
+         VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&s12};vkGetPhysicalDeviceFeatures2(physical,&query);
+         const VkSubgroupFeatureFlags ops=VK_SUBGROUP_FEATURE_BASIC_BIT|VK_SUBGROUP_FEATURE_VOTE_BIT|VK_SUBGROUP_FEATURE_BALLOT_BIT|VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+         const uint32_t lo=p13.minSubgroupSize,hi=p13.maxSubgroupSize;
+         if(env_flag("SE_VULKAN_WAVE_COMPUTE",false)&&(p11.subgroupSupportedStages&VK_SHADER_STAGE_COMPUTE_BIT)&&(p11.subgroupSupportedOperations&ops)==ops&&
+            s13.subgroupSizeControl&&s13.computeFullSubgroups&&lo>=4&&hi<=64&&lo<=hi&&!(64%hi)){
+             wave_compute.wave=true;wave_compute.min_size=lo;wave_compute.max_size=hi;f13.subgroupSizeControl=VK_TRUE;f13.computeFullSubgroups=VK_TRUE;
+             if(s12.shaderFloat16){wave_compute.fp16=true;f12.shaderFloat16=VK_TRUE;}}
+         std::fprintf(stderr,"Wave compute: %s (subgroup %u-%u, fp16 %s)\n",wave_compute.wave?"on":"off",p13.minSubgroupSize,p13.maxSubgroupSize,wave_compute.fp16?"on":"off");}
         float priority = 1; const float priorities[2]{1,1};
         features.features.multiDrawIndirect=world.indirect_supported;features.features.drawIndirectFirstInstance=world.indirect_supported;
         // The resident voxel twin indexes its material arrays by the draw's group (dynamically uniform per draw).

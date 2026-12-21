@@ -7,7 +7,7 @@
 // shading-rate control.
 void init_shading_rate(){
     if(shading_rate.pipeline||!shading_rate.supported)return;
-    auto path=std::filesystem::path(shader_directory)/"shading_rate_cs.spv";std::ifstream f(path,std::ios::binary|std::ios::ate);
+    const bool wave=wave_compute.wave&&wave_compute.fp16;auto path=std::filesystem::path(shader_directory)/(wave?"shading_rate_cs_wave.spv":"shading_rate_cs.spv");std::ifstream f(path,std::ios::binary|std::ios::ate);
     if(!f||f.tellg()<20||f.tellg()>1024*1024||f.tellg()%4)throw std::runtime_error("shading rate shader missing/invalid");
     std::vector<uint32_t> code(static_cast<size_t>(f.tellg())/4);f.seekg(0);f.read(reinterpret_cast<char*>(code.data()),code.size()*4);
     SpvReflectShaderModule r{};auto module=world_shader(code.data(),code.size()*4,VK_SHADER_STAGE_COMPUTE_BIT,r);
@@ -23,7 +23,7 @@ void init_shading_rate(){
         VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT,0,32};
         VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pl.setLayoutCount=1;pl.pSetLayouts=&shading_rate.layout;pl.pushConstantRangeCount=1;pl.pPushConstantRanges=&range;
         check(vkCreatePipelineLayout(device,&pl,nullptr,&shading_rate.pipeline_layout),"shading rate pipeline layout");
-        VkComputePipelineCreateInfo p{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};p.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_COMPUTE_BIT,module,"main",nullptr};p.layout=shading_rate.pipeline_layout;
+        VkComputePipelineCreateInfo p{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};p.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,wave?VkPipelineShaderStageCreateFlags(VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT):0u,VK_SHADER_STAGE_COMPUTE_BIT,module,"main",nullptr};p.layout=shading_rate.pipeline_layout;
         check(vkCreateComputePipelines(device,pipeline_cache,1,&p,nullptr,&shading_rate.pipeline),"shading rate pipeline");
         VkDescriptorPoolSize sizes[]{{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,2},{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,2},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2}};
         VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pool.maxSets=2;pool.poolSizeCount=3;pool.pPoolSizes=sizes;check(vkCreateDescriptorPool(device,&pool,nullptr,&shading_rate.pool),"shading rate pool");

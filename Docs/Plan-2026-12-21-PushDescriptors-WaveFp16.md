@@ -129,3 +129,30 @@ About 0.16 ms less recording-owner time. The present interval does not move beyo
 **Census with batching** (per frame): 1,407 queued update calls (1,487 descriptors) go out as 118 flushes, which is about one per per-frame set. 117 set allocations remain.
 
 **What is left for push descriptors:** the remaining descriptor API time is about 0.10 ms: 117 allocations plus 118 flushes. The largest per-frame sets (stock opaque view sets, native-pass forward sets) use dynamic uniform offsets, which push layouts cannot hold. So push descriptors could remove at most part of that 0.10 ms, and only by converting the smaller owners (HBAO, postprocess, probes, transparency, environment) one at a time.
+
+## Results: #5, wave and 16-bit compute (2026-12-21)
+
+Built, opt-in (`SE_VULKAN_WAVE_COMPUTE=1`), off by default because it measured no gain.
+
+- **Device:** when compute subgroups support basic, vote, ballot and arithmetic operations with size control and full subgroups (size 4–64, dividing 64), the renderer enables `subgroupSizeControl` and `computeFullSubgroups`, plus `shaderFloat16` when present. It logs `Wave compute: on|off (subgroup min-max, fp16 on|off)` to stderr. On the 5070 Ti: subgroup 32–32, fp16 on.
+- **Shaders:** `gpu_opaque_reference_cs_wave` and `shading_rate_cs_wave` compile from the same sources with `SEVK_WAVE` (the second at `cs_6_2` with `-enable-16bit-types`). The pipelines use `REQUIRE_FULL_SUBGROUPS`, and the shading-rate variant runs 64x1 groups because that flag needs the X size to be a multiple of the subgroup size.
+  - The opaque prefix scan uses `WavePrefixSum` plus one groupshared pass over the subgroup totals: 2 barriers instead of 13. The result is exact.
+  - The shading-rate reductions use `WaveActiveMax`/`WaveActiveSum` and store luminance as `float16_t` in workgroup memory.
+  - Both check at run time that subgroup k holds group lanes [k·size, (k+1)·size). If any subgroup does not, the whole group takes the groupshared path, so results never depend on the driver's lane layout.
+- **Shader admission:** `world_shader` now accepts the GroupNonUniform, Vote, Arithmetic and Ballot capabilities, and Float16, in compute shaders when the device enabled them. Without this, the wave shading-rate shader was rejected and variable-rate shading silently turned itself off.
+- **LightTileShader:** left as is. It is a patched stock shader that already compacts lights with one groupshared `InterlockedOr` per light.
+
+**Tests**, under the Khronos layer, wave on and off: the GPU opaque reference passes all 137,187 checks with zero validation errors. VoxelGpuTests passes 138 checks with zero errors, and its shading-rate check gives the same tile counts and pixel differences either way. With `SE_VULKAN_SHADING_RATE=1` set, VoxelGpuTests fails "turning variable-rate shading off restores exact voxel pixels" with wave on and off alike: its full-rate reference is then drawn with variable rate on. It is a test-setup issue, so run it without that variable.
+
+**Timing:** planet-1500 flight, `-ProductRenderingDefaults -Uncapped`, `SE_VULKAN_GPU_PASS_TIMING`, interleaved on/off/on/off, about 6,500 sampled frames each:
+
+| GPU pass (ms) | On 1 | Off 1 | On 2 | Off 2 |
+|---|---|---|---|---|
+| Prepare opaque reference | 0.0636 | 0.0623 | 0.0631 | 0.0617 |
+| Shading rate | 0.0245 | 0.0247 | 0.0244 | 0.0245 |
+| Light tile selection | 0.0185 | 0.0186 | 0.0184 | 0.0185 |
+| GPU frame | 1.557 | 1.554 | 1.549 | 1.558 |
+
+The opaque pass is about 0.0014 ms slower with wave on, the same in both pairs. The scan is a small part of its nine dispatches, and the variant's other code is the same. The shading-rate pass is within 0.0002 ms. So the feature stays opt-in. The device plumbing (subgroup size control, full subgroups, fp16, capability admission) is in place for task and mesh shaders, which depend on subgroups.
+
+**Anomaly:** pack shaders get no wave or fp16 define and cannot ask for full subgroups. This is filed as Anomaly `Docs/Extensibility.md` Slice AI (2026-12-21) and `wiki/Framework-gaps.md`. DX11 (shader model 5) has no wave intrinsics.

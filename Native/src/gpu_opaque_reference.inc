@@ -203,8 +203,8 @@ void init_opaque_reference(const SevkOpaqueReferenceConfig& c,bool shared_geomet
             texture_writes[0].dstBinding=12;texture_writes[0].descriptorType=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;texture_writes[0].descriptorCount=gpu_opaque::texture_capacity;texture_writes[0].pImageInfo=images.data();
             texture_writes[1].dstBinding=13;texture_writes[1].descriptorType=VK_DESCRIPTOR_TYPE_SAMPLER;texture_writes[1].descriptorCount=1;texture_writes[1].pImageInfo=&sampling;vkUpdateDescriptorSets(device,2,texture_writes,0,nullptr);
         }
-        s.modules[0]=opaque_reference_shader("gpu_opaque_reference_cs");
-        VkComputePipelineCreateInfo compute{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};compute.layout=s.layout;compute.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,0,VK_SHADER_STAGE_COMPUTE_BIT,s.modules[0],"main",nullptr};
+        s.modules[0]=opaque_reference_shader(wave_compute.wave?"gpu_opaque_reference_cs_wave":"gpu_opaque_reference_cs");
+        VkComputePipelineCreateInfo compute{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};compute.layout=s.layout;compute.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,wave_compute.wave?VkPipelineShaderStageCreateFlags(VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT):0u,VK_SHADER_STAGE_COMPUTE_BIT,s.modules[0],"main",nullptr};
         check(vkCreateComputePipelines(device,pipeline_cache,1,&compute,nullptr,&s.compute),"create opaque resident selection/emission pipeline");
         if(!shared_geometry){s.modules[1]=opaque_reference_shader("gpu_opaque_reference_vs");s.modules[2]=opaque_reference_shader("gpu_opaque_reference_ps");s.graphics=world_graphics(s.modules[1],"main",s.modules[2],"main",s.layout,{{0,12,VK_VERTEX_INPUT_RATE_VERTEX}},{{0,0,VK_FORMAT_R32G32B32_SFLOAT,0}},&color_format,1,true);
             s.modules[3]=opaque_reference_shader("gpu_opaque_reference_depth_ps");s.depth_pipeline=world_graphics(s.modules[1],"main",s.modules[3],"main",s.layout,{{0,12,VK_VERTEX_INPUT_RATE_VERTEX}},{{0,0,VK_FORMAT_R32G32B32_SFLOAT,0}},nullptr,0,true,true);}

@@ -14,11 +14,33 @@ uint effective_spot_predicate(uint view,bool atomic_read){
         for(uint i=0;i<control.view_count;i++)if((views[i].flags&144)==144&&views[i].light==destination.light)value|=raw_spot_predicate(i,atomic_read);
     return value;
 }
-uint scan_inclusive(uint value,uint lane){
+uint scan_groupshared(uint value,uint lane){
     scan_values[lane]=value;GroupMemoryBarrierWithGroupSync();
     for(uint step=1;step<64;step*=2){uint add=lane>=step?scan_values[lane-step]:0;GroupMemoryBarrierWithGroupSync();scan_values[lane]+=add;GroupMemoryBarrierWithGroupSync();}
     return scan_values[lane];
 }
+#ifdef SEVK_WAVE
+// Wave variant (gpu_opaque_reference_cs_wave, full subgroups of 4-64 lanes): each subgroup scans in registers and one
+// groupshared pass adds the earlier subgroups' totals: two barriers instead of thirteen. The sum is exact either way.
+// The adds assume subgroup k holds group lanes [k*size, (k+1)*size); every subgroup checks that, and if any does not hold
+// it, the whole group takes the groupshared scan (scan_disorder is group-uniform after the barrier).
+groupshared uint scan_disorder;
+uint scan_inclusive(uint value,uint lane){
+    uint size=WaveGetLaneCount(),first=WaveReadLaneFirst(lane);
+    bool ordered=WaveActiveAllTrue(first+WaveGetLaneIndex()==lane&&first%size==0);
+    if(lane==0)scan_disorder=0;
+    uint inclusive=WavePrefixSum(value)+value;
+    GroupMemoryBarrierWithGroupSync();
+    if(!ordered&&WaveIsFirstLane())InterlockedOr(scan_disorder,1u);
+    if(WaveGetLaneIndex()==size-1)scan_values[lane/size]=inclusive;
+    GroupMemoryBarrierWithGroupSync();
+    if(scan_disorder){GroupMemoryBarrierWithGroupSync();return scan_groupshared(value,lane);}
+    for(uint w=0;w<lane/size;w++)inclusive+=scan_values[w];
+    return inclusive;
+}
+#else
+uint scan_inclusive(uint value,uint lane){return scan_groupshared(value,lane);}
+#endif
 struct Appearance {uint visible;uint2 colour;float4 old_colour;bool override_object;};
 Appearance appearance(uint actor,Actor a,uint material){
     Appearance result;result.visible=1;result.colour=uint2(f32tof16(a.colour.x)|(f32tof16(a.colour.y)<<16),f32tof16(a.colour.z)|(f32tof16(a.colour.w)<<16));result.old_colour=0;result.override_object=false;
