@@ -48,7 +48,11 @@ Pertam-Orbit planet-1500, `-ProductRenderingDefaults -Uncapped`, 1920x1080, four
   - Neither view shows a 2x2 block pattern: the ratio of even to odd column steps stays at 1.01 to 1.04, as at full rate.
   - 3x crops of the rock are indistinguishable by eye.
   - The default limit stays 0.05, the one that was timed.
-- **Not covered:** the planet view is at night, so its ground is nearly flat dark brown and tests little detail. Daylit planet terrain hasn't been checked, and neither has shimmer while moving, since rates come from the previous frame without reprojection. Both are worth a look in game.
+- **Sunlit terrain and motion.** With `SE_VULKAN_FLIGHT_SHADING_AB=1` the flight adds a `day` target: a point 30 degrees off the sub-solar point of the planet (sunlit desert with grass and shadows), seen from 150 m looking 25 degrees down.
+  - **`day-hold`** (still): the same four phases as the other holds. About 19% of tiles go 2x2 at either limit (1553 / 1567 of 8160). Mean difference from full rate is 1.19 (limit 0.05) and 1.22 (0.10), against 1.31 for the full-rate control. Sharpness is 10.70 / 10.68 against 10.75 / 10.68 at full rate.
+  - **`day-pan-*`** (moving at 60 m/s with 15 degrees/s of yaw): one path is replayed per arm by update tick, so every arm has the same camera at the same tick (positions match exactly in `shading-ab.json`). `day-pan-warm` loads the path's terrain first. Then full, 0.05, 0.10 and full again each take a screenshot every 30 ticks, right after the camera moves, while the rate image still comes from the previous frame.
+  - **Results:** at all ten ticks, variable rate differs from full rate less than the second full-rate pass does. On the ground band (rows 300-860) the averages are 0.88 (0.05) and 0.94 (0.10) against 0.93 for the control, and sharpness matches the control to within 0.3%. Close-ups of the foreground (grass, a tree, sand ripples) can't be told apart.
+- **Limits of the motion check:** each shot is one frame, so flicker between consecutive frames isn't measured directly. The check shows that the frames a moving camera produces match full rate at the 0-255 noise level of the game's own frame-to-frame variation.
 
 ## Checks
 

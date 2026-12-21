@@ -220,7 +220,7 @@ public sealed partial class Plugin
     void ShadingAb(FlightLeg leg,double t)
     {
         if(!flightShadingAb||expected!="Vulkan")return;
-        if(leg.Name!="rock-hold"&&leg.Name!="planet-hold"){if(shadingAbLeg!=null){shadingRateEnabled=false;shadingAbLeg=null;}return;}
+        if(leg.Name!="rock-hold"&&leg.Name!="planet-hold"&&leg.Name!="day-hold"){if(shadingAbLeg!=null){shadingRateEnabled=false;shadingAbLeg=null;}return;}
         if(shadingAbLeg!=leg.Name){shadingAbLeg=leg.Name;shadingAbShot=-1;}
         int phase=Math.Min(shadingAbPhases.Length-1,(int)(t/3));var p=shadingAbPhases[phase];
         shadingRateThreshold=p.On?p.Threshold:shadingRateThreshold;shadingRateEnabled=p.On;
@@ -228,6 +228,20 @@ public sealed partial class Plugin
             MyRenderProxy.TakeScreenshot(Vector2.One,file,debug:false,ignoreSprites:false,showNotification:false);
             shadingAbShots.Add(new{Leg=leg.Name,Phase=p.Name,p.On,p.Threshold,AppliedOn=frameShadingRate,AppliedThreshold=shadingThresholdApplied,Stats=p.On?shadingRateFinal:null,Seconds=t});
             File.WriteAllText(Path.Combine(reports,"shading-ab.json"),JsonSerializer.Serialize(shadingAbShots,new JsonSerializerOptions{IncludeFields=true,WriteIndented=true}));}
+    }
+    // Pan legs: day-pan-warm loads the path's terrain; then full, 0.05, 0.10 and full again replay it, with a screenshot every
+    // 30 update ticks taken right after the camera moves (Reports/ShadingAB/<leg>-<tick>.png). The rate image is built from
+    // the previous frame, so a moving camera shows any lag; full vs full2 is the control.
+    void ShadingPan(FlightLeg leg)
+    {
+        if(!flightShadingAb||expected!="Vulkan"||!leg.Ticked)return;
+        string arm=leg.Name.Substring("day-pan-".Length);
+        shadingRateEnabled=arm.StartsWith("vrs");if(shadingRateEnabled)shadingRateThreshold=arm=="vrs05"?.05f:.1f;
+        int tick=flightLegTicks;if(arm=="warm"||tick%30!=0||tick==0||tick>300)return;
+        var dir=Path.Combine(reports,"ShadingAB");Directory.CreateDirectory(dir);
+        MyRenderProxy.TakeScreenshot(Vector2.One,Path.Combine(dir,leg.Name+"-"+tick.ToString("000")+".png"),debug:false,ignoreSprites:false,showNotification:false);
+        shadingAbShots.Add(new{Leg=leg.Name,Tick=tick,AppliedOn=frameShadingRate,AppliedThreshold=shadingThresholdApplied,Stats=frameShadingRate?shadingRateFinal:null,Seconds=lifetime.Elapsed.TotalSeconds,Camera=MySpectator.Static.Position});
+        File.WriteAllText(Path.Combine(reports,"shading-ab.json"),JsonSerializer.Serialize(shadingAbShots,new JsonSerializerOptions{IncludeFields=true,WriteIndented=true}));
     }
     // DX11 runs: SE's own always-on "GPUFrame" timestamp block (MyRender11 FullDraw) per frame, averaged per leg in
     // Reports/dx11-gpu.json, so a leg's DX11 GPU frame can be set beside Vulkan's GPU pass timing.
@@ -404,10 +418,10 @@ public sealed partial class Plugin
 
     sealed class FlightLeg
     {
-        public string Name;public double Duration;public bool Record=true;
+        public string Name;public double Duration;public bool Record=true;public bool Ticked;
         public Func<double,(Vector3D Position,Vector3D Forward,Vector3D Up)> At;
     }
-    List<FlightLeg> flightLegs;int flightLeg;double flightLegAt;readonly List<object> flightEvidence=new();
+    List<FlightLeg> flightLegs;int flightLeg;int flightLegTicks;double flightLegAt;readonly List<object> flightEvidence=new();
 
     static double Triangle(double distance,double half){double period=4*half;double x=((distance+half)%period+period)%period;return x<2*half?x-half:3*half-x;}
     static double TriangleSign(double distance,double half){double period=4*half;double x=((distance+half)%period+period)%period;return x<2*half?1:-1;}
@@ -445,6 +459,23 @@ public sealed partial class Plugin
             legs.Add(new FlightLeg{Name="planet-500",Duration=20,At=Fly(500,travelled)});travelled+=500*20;
             legs.Add(new FlightLeg{Name="planet-1500",Duration=20,At=Fly(1500,travelled)});
             flightEvidence.Add(new{Target="planet",planet.StorageName,Center=center,planet.AverageRadius,Altitude=altitude});
+            if(flightShadingAb)
+            {
+                // Sunlit terrain for the shading A/B: a point 30 degrees off the sub-solar point (so slopes cast shadows),
+                // viewed from 150 m looking 25 degrees down. The pan legs replay one path by update tick (60 m/s and
+                // 15 degrees/s of yaw), so each arm shows the same camera at the same tick.
+                var sun=Vector3D.Normalize((Vector3D)MySector.DirectionToSunNormalized);
+                var side=Vector3D.Normalize(Vector3D.Cross(sun,Math.Abs(sun.Y)<.9?Vector3D.Up:Vector3D.Right));
+                var dayUp0=Vector3D.Normalize(sun*Math.Cos(Math.PI/6)+side*Math.Sin(Math.PI/6));var dayTangent=Vector3D.Normalize(Vector3D.Cross(dayUp0,side));
+                (Vector3D,Vector3D,Vector3D) Day(double s,double yaw){double a=s/radius;var dir=Math.Cos(a)*dayUp0+Math.Sin(a)*dayTangent;var surface=planet.GetClosestSurfacePointGlobal(center+dir*radius);var up=Vector3D.Normalize(surface-center);
+                    var ahead=Vector3D.Normalize(-Math.Sin(a)*dayUp0+Math.Cos(a)*dayTangent);var right=Vector3D.Cross(ahead,up);var heading=Vector3D.Normalize(ahead*Math.Cos(yaw)+right*Math.Sin(yaw));
+                    const double pitch=25*Math.PI/180;return (surface+up*altitude,Vector3D.Normalize(heading*Math.Cos(pitch)-up*Math.Sin(pitch)),Vector3D.Normalize(up*Math.Cos(pitch)+heading*Math.Sin(pitch)));}
+                (Vector3D,Vector3D,Vector3D) Pan(double t){t=Math.Min(t,5);return Day(t*60,t*15*Math.PI/180);}
+                legs.Add(new FlightLeg{Name="day-settle",Duration=25,Record=false,At=_=>Day(0,0)});
+                legs.Add(new FlightLeg{Name="day-hold",Duration=10,At=_=>Day(0,0)});
+                foreach(var arm in new[]{"warm","full","vrs05","vrs10","full2"})legs.Add(new FlightLeg{Name="day-pan-"+arm,Duration=6,Record=false,Ticked=true,At=Pan});
+                flightEvidence.Add(new{Target="planet-day",SunDirection=sun,Start=Day(0,0).Item1});
+            }
         }
         if(legs.Count==0)throw new Exception("No voxel maps in the flight world.");
         // SE_VULKAN_FLIGHT_LEGS=planet-hold,...: fly only these legs (each keeps its target's settle leg).
@@ -478,14 +509,16 @@ public sealed partial class Plugin
         if(t>=leg.Duration)
         {
             if(++flightLeg>=flightLegs.Count){CloseFlightWindow();FinishFlight();return;}
-            leg=flightLegs[flightLeg];flightLegAt=now;t=0;
+            leg=flightLegs[flightLeg];flightLegAt=now;t=0;flightLegTicks=0;
         }
+        if(leg.Ticked)t=flightLegTicks++/60.0;
         if(flightWindowLeg!=(leg.Record?leg.Name:null)){CloseFlightWindow();if(leg.Record){flightWindow.Reset();flightWindowLeg=leg.Name;lock(gpuChurn)gpuChurn.Clear();
             try{voxelCellsAt=VoxelCellsSnapshot();}catch(Exception e)when(e is MissingMemberException||e is TypeLoadException){voxelCellsAt=null;}
             var backend=(flightRenderer==null?null:BackendField?.GetValue(flightRenderer)) as ClientPlugin.Rendering.Interop.NativeBackend;try{legTopology=backend?.GetGpuTopologyCounts();legCosts=backend?.GetGpuCpuCosts();}catch{legTopology=legCosts=null;}}}
         flightPhase=leg.Name;flightRecording=leg.Record;AllocationSampler.Start();AllocationSampler.Leg=leg.Record?leg.Name:null;ResidentAb(leg,t);ShadingAb(leg,t);LegShot(leg,t);Dx11GpuFrames(leg);FlightTimingReports(leg);
         var (position,forward,up)=leg.At(t);
         MySpectator.Static.Position=position;MySpectator.Static.SetTarget(position+forward,up);
+        ShadingPan(leg);
     }
 
     // Native timing reports (SE_VULKAN_GPU_PASS_TIMING / SE_VULKAN_RECORD_TIMING) cover the legs named in
