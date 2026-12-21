@@ -1,6 +1,22 @@
 # SE-Vulkan changelog
 
-## Unreleased
+## 1.12.0 — 2026-12-21
+
+- Shorter shader staging paths on Windows. DXC cannot open paths of 258 characters or more, and every staged include sits under `%TEMP%\sevk\<cache>\<folder>\<job>\rootN\`. Job and snapshot folders were `Jobs\<32-digit guid>` and `Snapshots\<32-digit guid>`; they are now `j\<process>-<n>` and `s\<process>-<n>`, about 28 characters shorter. With Anomaly's cache layout an owned-stage include reached 262 characters under the default `%TEMP%` (the HDR tenant grade failed to compile in GuestDepthGpuTests), and a player with a longer user name or `TEMP` path could hit it in game. Together with Anomaly's 16-digit cache folders the same include is now about 186 characters. `rootN/` stays, because cached shader metadata records it. ShaderCompilerTests builds again (it lacked the voxel indexed adapter sources) and passes 48 checks.
+
+- Temporal history ends on a camera cut. The guest frame's `history_valid` was 0 only on the first frame or after an explicit invalidate, so DLSS, FSR and guest temporal packs kept history through teleports, camera-block switches and first/third-person toggles. It now drops for a frame on a camera jump over 40 m, a turn past acos 0.82 (about 35 degrees), a vertical FOV change over 0.04 rad, or a new render size: Anomaly's shared `TemporalCut` rule, which DX11 applies too. On a cut the previous view-projection is the current one, as on DX11. `NativeBackend.BeginFrame` now passes the absolute camera position for this rule (it sent zeros); the guest frame's camera translation and delta stay zero, as before. GuestDepthGpuTests `--jitter-only` checks each threshold from both sides.
+
+- DLSS: changing the model (preset) now takes effect without a restart. The NGX instance was kept when the feature folder was unchanged, so the new preset hint was never written and the feature was not recreated. The hint is now re-applied and the feature is recreated when its preset differs, as DX11 SE-DLSS re-runs SetMode.
+
+- DLSS: a refused NGX init (old driver, missing exports, no super sampling) is session-hard for that request, as on DX11, instead of re-running `NVSDK_NGX_VULKAN_Init` every 60 frames. `sevk_ngx_debug` reports it as `hard=1`, which SE-DLSS uses to fall back.
+
+- DLSS: history resets when the motion source switches between Anomaly velocity and renderer motion, as on DX11. `sevk_ngx_debug` adds `frame`, `source` and `reset` so Show Status no longer prints placeholders.
+
+- Pack-owned upscalers: `sevk_register_upscaler` takes a callback for an Anomaly upscale owner id. While that owner holds the claim (and neither NGX nor FSR is enabled), the renderer calls it once per world frame between AfterTonemap and AfterUpscale with the command buffer, device handles, color/depth/motion/reactive/output images, jitter, motion scale, frame time and reset, and composes its output like DLSS. It can also set the render fraction. Before, only DLSS (`se-dlss`) and FSR could upscale on Vulkan. Managed: `GuestBridge.RegisterUpscaler` / `UpscalerServices`. The `--jitter-only` lane runs a callback through Anomaly's facade with validation on (127 checks, zero errors).
+
+- Guest frame service flags carry only the display request bits 1/2/4/16. Display bits 32 (tearing) and 64 (low latency) used to leak in, so service bit 32 (display grade ran) read true whenever tearing was requested. New service bit 128: the upscale owner wrote `upscaledColor` in the last recorded frame; Anomaly reads it per frame.
+
+- Docs: `Postprocessing.md` described upscaling as bilinear only. The FSR depth input comment wrongly called the depth image R32 color; it is D32, and the read-only R32 description is recorded as open until an FSR evaluate lane runs with validation.
 
 - Wave (subgroup) and 16-bit compute variants of the GPU-opaque reference and variable-rate shading compute passes, opt-in with `SE_VULKAN_WAVE_COMPUTE=1`. The device enables subgroup size control, full subgroups and `shaderFloat16` when supported, and compute shaders may then use subgroup and Float16 capabilities. Each variant checks that subgroups cover contiguous group lanes, and otherwise falls back to the groupshared code in the same dispatch. It stays off because it measured no gain: on planet-1500 (two interleaved GPU-timed pairs) the opaque pass took 0.0636/0.0631 ms against 0.0623/0.0617 ms off, and the shading-rate pass 0.0245/0.0244 against 0.0247/0.0245 ms. The GPU opaque reference (137,187 checks) and VoxelGpuTests (138) pass with zero validation errors either way. See `Docs/Plan-2026-12-21-PushDescriptors-WaveFp16.md`.
 
