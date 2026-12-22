@@ -1008,7 +1008,9 @@ struct Renderer {uint32_t recipe_generation=1;
     bool frame_open()const{return overlap_from_caller()?false:recording;}
     const std::vector<native_pass::Group>& pass_groups(){return rec_view_active()?rec_view.groups:pass_scene.scene.render_groups();}
     const std::vector<std::shared_ptr<native_pass::InstanceStream>>& pass_streams(){return rec_view_active()?rec_view.streams:pass_scene.scene.instance_streams();}
-    bool pass_ready_now()const{return rec_view_active()?rec_view.pass_ready:pass_scene.ready;}
+    // pass_over_capacity: this frame's native pass streams passed the device bound (prepare_pass_gpu), so its groups
+    // draw nowhere this frame rather than fail it.
+    bool pass_ready_now()const{return !pass_over_capacity.load(std::memory_order_relaxed)&&(rec_view_active()?rec_view.pass_ready:pass_scene.ready);}
     uint32_t pass_spot_view(uint32_t light)const{return rec_view_active()?rec_view.spot_views[light]:pass_scene.spot_views[light];}
     uint64_t pass_static_dirty()const{return rec_view_active()?rec_view.static_dirty:pass_scene.static_dirty;}
     // Plan 4: the caller itself has a frame open. Build's GPU-scene writes are fine while another thread holds a
@@ -1115,6 +1117,16 @@ struct Renderer {uint32_t recipe_generation=1;
     // descriptorBindingVariableDescriptorCount is enabled: the stock texture layout declares the device capacity and each
     // set is allocated with the slots its publication uses (gpu_opaque::texture_capacity).
     bool opaque_variable_textures{};
+    // Pass-path world arenas (draw objects, instance streams, native pass streams, retained records, model expansion):
+    // world_capacity::arena_limit of the device's maxBufferSize; world_storage_range: maxStorageBufferRange, for the
+    // object buffer where voxel twins bind it whole. Both set at device creation. Docs/ResourceCaps.md.
+    uint64_t world_arena_limit=world_capacity::offset_limit,world_storage_range=gpu_opaque::storage_range;
+    // Recording-time content dropped past those bounds instead of failing the frame (native pass streams, cell draws).
+    // Counted, never silent: SE_VULKAN_RECORD_LAPS shows "capacity drops"; the last reason is capacity_note.
+    std::atomic<uint64_t> capacity_drops{0};std::string capacity_note;std::atomic<bool> pass_over_capacity{false};
+    void drop_for_capacity(const char* what,uint64_t needed,uint64_t limit){++capacity_drops;
+        capacity_note=std::string(what)+" past the device bound ("+std::to_string(needed)+" > "+std::to_string(limit)+")";
+        if(tl_recording_thread)record_count("capacity drops",1.0);}
     OpaqueReferenceState opaque_reference;
     IndexedMotionState indexed_motion;uint64_t opaque_source_epoch{};
     // Bumped whenever GPU-scene families, parts or stock batches change (publication, append, stock registration).
@@ -1697,6 +1709,8 @@ struct Renderer {uint32_t recipe_generation=1;
          VkPhysicalDeviceVulkan13Features s13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};VkPhysicalDeviceVulkan12Features s12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,&s13};
          VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&s12};vkGetPhysicalDeviceFeatures2(physical,&query);
          const VkSubgroupFeatureFlags ops=VK_SUBGROUP_FEATURE_BASIC_BIT|VK_SUBGROUP_FEATURE_VOTE_BIT|VK_SUBGROUP_FEATURE_BALLOT_BIT|VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+         world_arena_limit=world_capacity::arena_limit(p13.maxBufferSize);world_storage_range=props.properties.limits.maxStorageBufferRange;
+         world.object_records.budget=world_arena_limit;for(auto& submission:world.submissions)submission.instances.budget=world_arena_limit;
          const uint32_t lo=p13.minSubgroupSize,hi=p13.maxSubgroupSize;
          if(env_flag("SE_VULKAN_WAVE_COMPUTE",false)&&(p11.subgroupSupportedStages&VK_SHADER_STAGE_COMPUTE_BIT)&&(p11.subgroupSupportedOperations&ops)==ops&&
             s13.subgroupSizeControl&&s13.computeFullSubgroups&&lo>=4&&hi<=64&&lo<=hi&&!(64%hi)){

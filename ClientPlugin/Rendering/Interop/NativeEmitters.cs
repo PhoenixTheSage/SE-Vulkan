@@ -41,7 +41,6 @@ public sealed partial class NativeBackend
         if(emitter==null||!ReferenceEquals(emitter.Owner,this))throw new ArgumentException("Emitter belongs to another backend.");
         if(boundEmitter!=null)throw new InvalidOperationException("Emitters splice on the render thread.");
         if(E.MainGroup!=null||MainPart!=0||E.PacketOwner!=0||(captureLogicalSelection&&logicalOwner!=uint.MaxValue))throw new InvalidOperationException("Emitter splice inside a main-group, owner or logical scope.");
-        if(E.WorldPackets.Count+emitter.Packets.Count>65536)throw new InvalidOperationException("World packet batch exceeds 65536 draws.");
         uint baseOrder=modelSubmissionOrder;
         foreach(var source in emitter.Packets){var packet=source;packet.Order+=baseOrder;E.WorldPackets.Add(packet);}
         modelSubmissionOrder+=emitter.Orders;

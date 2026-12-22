@@ -91,7 +91,7 @@ bool gbuffer_velocity_begin(VkCommandBuffer cmd,WorldSlot& slot){
     if(palettes){world_buffer(palette,uint64_t(palettes)*gbuffer_velocity.palette_stride,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);gbuffer_velocity.palette_capacity=palettes;}
     auto set=world_set(slot,gbuffer_velocity.layout);
     // Native-cell owners index t15 in the current slot's per-instance history stream; classic owners ignore it.
-    auto& cell_history=pass_scene.history_instances[slot_index];bool cell_rows=cells&&cell_history.handle&&!pass_scene.history_offsets.empty();
+    auto& cell_history=pass_scene.history_instances[slot_index];bool cell_rows=cells&&cell_history.handle&&!pass_scene.history_offsets.empty()&&cell_history.bytes<=world_storage_range; // bound whole: past the device range, the classic rows
     VkDescriptorBufferInfo infos[]{{constants.handle,0,sizeof(GBufferVelocityConstants)},{gbuffer_velocity.probe.handle,0,16},cell_rows?VkDescriptorBufferInfo{cell_history.handle,0,cell_history.bytes}:VkDescriptorBufferInfo{gbuffer_velocity.prev_world.handle,0,64},palettes?VkDescriptorBufferInfo{palette.handle,0,kSkinPaletteBytes}:VkDescriptorBufferInfo{gbuffer_velocity.prev_bones.handle,0,64}};
     const uint32_t bindings[]{0,1,128,129};const VkDescriptorType types[]{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC};
     VkWriteDescriptorSet writes[4]{};for(uint32_t i=0;i<4;++i){writes[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};writes[i].dstSet=set;writes[i].dstBinding=bindings[i];writes[i].descriptorCount=1;writes[i].descriptorType=types[i];writes[i].pBufferInfo=&infos[i];}

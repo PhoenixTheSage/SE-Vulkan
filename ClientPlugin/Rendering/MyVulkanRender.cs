@@ -678,7 +678,13 @@ public sealed class MyVulkanRender : IMyRender
             // Stage A's captured frame inputs reach native just before the world is queued.
             if(launch.Captured)backend.ReplayBuildCapture();
             reportingLaunch=launch;
-            if(launch.WorldQueued){using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.QueueWorld))backend.QueueWorld(launch.WorldFrame,launch.Projection,launch.Inverse);FrameProfiler.Lap(FrameProfiler.Section.Queue);}
+            if(launch.WorldQueued){
+                // A world past a device or memory bound (GpuSceneCapacityException: native result -2, or a managed arena past
+                // the runtime's array bound) is refused before native publishes it. The frame then draws without its world
+                // instead of failing; the next frame queues again. Docs/ResourceCaps.md.
+                try{using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.QueueWorld))backend.QueueWorld(launch.WorldFrame,launch.Projection,launch.Inverse);}
+                catch(GpuSceneCapacityException error){NoteWorldCapacityRefusal(error);backend.DiscardQueuedWorld();}
+                FrameProfiler.Lap(FrameProfiler.Section.Queue);}
         }
         finally{
             reportingLaunch=null;ReportQueued(launch);
@@ -715,6 +721,11 @@ public sealed class MyVulkanRender : IMyRender
     // world-queue clear). Stage A seals them at its end; they replay where stage B starts (QueueWorld), and a stage A
     // that leaves early replays them itself.
     bool capturing;
+    // World queues refused for capacity (see the QueueWorld call). Logged on the first refusal and every 600th after.
+    public static int WorldCapacityRefusals { get; private set; }
+    static void NoteWorldCapacityRefusal(GpuSceneCapacityException error){
+        if(WorldCapacityRefusals++%600==0)VRage.Utils.MyLog.Default?.WriteLine($"SE-Vulkan: world frame past capacity, drawn without its world ({WorldCapacityRefusals} so far): {error.Message}");
+    }
     MyTextureQuality appliedModelTextureQuality=MyTextureQuality.HIGH;
     void SealCapture(){if(!capturing)return;capturing=false;backend.SetBuildCapture(false);backend.SealBuildCapture();}
     // The probe plan inputs of the frame being built (the plan provider is created once and reads these).

@@ -3,12 +3,10 @@
 #include <cstdint>
 #include <stdexcept>
 #include "se_gpu_opaque.h"
+#include "capacity_error.h"
 namespace gpu_opaque {
-// A publication too large for the admitted storage (reference rows, argument slots, actor/family/part tables).
-// Scene calls return capacity_result for it instead of -1, so the managed scene can hand the actors back to the
-// pass path rather than fail the frame. Thrown before any published state changes.
-struct CapacityError:std::runtime_error{using std::runtime_error::runtime_error;};
-constexpr int32_t capacity_result=-2;
+// CapacityError and capacity_result (capacity_error.h): a publication too large for the admitted storage (reference
+// rows, argument slots, actor/family/part tables). The managed scene hands the actors back to the pass path.
 // storage_range below is the admission floor (the Vulkan minimum every admitted device meets), not a scene ceiling.
 // Scene tables are bounded by binding_range: the device's own maxStorageBufferRange, kept below 4 GiB so the 32-bit
 // byte offsets in the shaders stay exact. Actor, family, part and batch counts follow from the buffers they size; each

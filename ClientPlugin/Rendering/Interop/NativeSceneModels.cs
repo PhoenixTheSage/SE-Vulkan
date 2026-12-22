@@ -53,8 +53,8 @@ public sealed partial class NativeBackend
             fixed(NativeModelPart* definitions=parts){if(ordered){registerModelOrdered??=(RegisterModelOrderedFn)Marshal.GetDelegateForFunctionPointer(GetSymbol("sevk_register_model_ordered"),typeof(RegisterModelOrderedFn));fixed(NativeOldPartOrder* rows=orders)Check(registerModelOrdered(context,(IntPtr)definitions,(IntPtr)rows,(uint)parts.Length,objects,(uint)used,out template.NativeHandle),context);}else Check(registerModel(context,(IntPtr)definitions,(uint)parts.Length,objects,(uint)used,out template.NativeHandle),context);}
             template.NativeEpoch=nativeModelEpoch;template.NativeResourceRevision=nativeModelResourceRevision;nativeModelRegistrations++;
         }
-        if(nativeModelCount>=65536)throw new InvalidOperationException("Bulk model representation budget exceeded.");
-        if(modelInstances.Length<=nativeModelCount)Array.Resize(ref modelInstances,Math.Max(256,modelInstances.Length*2));
+        // Bulk model instances grow with the scene (no count budget); the array is bounded by the runtime and memory.
+        if(modelInstances.Length<=nativeModelCount)Array.Resize(ref modelInstances,Math.Max(256,checked(modelInstances.Length*2)));
         ref var instance=ref modelInstances[nativeModelCount++];instance.Model=template.NativeHandle;instance.Order=++modelSubmissionOrder;instance.Flags=flags;instance.Cascades=cascades;instance.Cell=(uint)cell;instance.X=x;instance.Y=y;instance.Z=z;instance.OriginX=origin.X;instance.OriginY=origin.Y;instance.OriginZ=origin.Z;instance.Radius=radius;instance.Reserved=NoteMainGroupOrder(flags,instance.Order);
         fixed(float* dest=instance.Instance)fixed(byte* source=actor.Instance){Buffer.MemoryCopy(source,dest,64,64);var hsv=actor.Parts[0].Hsv;dest[12]=hsv.X;dest[13]=hsv.Y;dest[14]=hsv.Z;dest[15]=0;}
         if(captureLogicalSelection)foreach(var p in actor.Parts)NoteLogicalDraw(p.Pipeline+2,p.Mesh,1,flags|p.ViewFlags,cascades);

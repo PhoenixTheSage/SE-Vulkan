@@ -36,15 +36,24 @@ int main(int argc, char**) {
     auto capacity=arena.data.capacity();arena.clear();
     require(arena.append(a.data(),128)==0 && arena.data[0]==99,"pointer reused next frame kept stale bytes");
     require(arena.data.capacity()==capacity,"frame reset discarded storage capacity");
+    require(arena.budget==world_capacity::offset_limit,"default instance bound is not the 32-bit offset limit");
+    require(world_capacity::arena_limit(0)==world_capacity::offset_limit&&world_capacity::arena_limit(1ull<<40)==world_capacity::offset_limit
+        &&world_capacity::arena_limit((1ull<<30)+7)==(1ull<<30),"arena limit does not follow maxBufferSize under the offset bound");
     bool rejected=false;
-    try{arena.append(a.data(),uint32_t(WorldInstanceArena::budget+1));}catch(const std::runtime_error&){rejected=true;}
-    require(rejected,"oversized stream was not rejected before reading source");
+    {WorldInstanceArena small;small.budget=4096;std::vector<uint8_t> big(4097,1);
+     try{small.append(big.data(),4097);}catch(const gpu_opaque::CapacityError&){rejected=true;}
+     require(rejected&&small.data.empty(),"stream past the device bound was not refused as capacity before reading source");
+     rejected=false;require(small.append(big.data(),4096)==0,"stream at the bound was refused");}
+    // Growth past the old 256 MiB constant: a 300 MiB frame of distinct 1 MiB streams.
+    {WorldInstanceArena large;std::vector<uint8_t> block(1u<<20,5);
+     uint64_t expected=0;for(uint32_t i=0;i<300;++i){uint32_t bytes=uint32_t(block.size())-i;require(large.append(block.data(),bytes)==expected,"large frame lost an offset");expected+=bytes;}
+     require(large.data.size()==expected&&expected>256ull*1024*1024,"large frame did not grow past 256 MiB");}
     std::vector<uint8_t> many(4096*64,73);arena.clear();
     for(uint32_t i=0;i<4096;++i)require(arena.append(many.data()+i*64,64)==i*64,"flat lookup growth lost an offset");
     for(uint32_t i=4096;i--;)require(arena.append(many.data()+i*64,64)==i*64,"collision chain did not preserve an existing stream");
     auto table_capacity=arena.offsets.capacity();arena.clear();many[0]=91;
     require(arena.append(many.data(),64)==0 && arena.data[0]==91 && arena.offsets.capacity()==table_capacity,"epoch reset retained a stale snapshot or discarded lookup storage");
-    std::cout << "PASS shared stream/count identity, deep copy, frame reset, capacity reuse and budget\n";
+    std::cout << "PASS shared stream/count identity, deep copy, frame reset, capacity reuse, device bound and growth past 256 MiB\n";
     if(argc>1){
         constexpr uint32_t streams=256,instances=256,parts=8,frames=200;
         std::vector<uint8_t> source(streams*instances*64,17), expanded;

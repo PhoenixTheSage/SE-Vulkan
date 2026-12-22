@@ -1,5 +1,6 @@
 #include "../src/world_object_records.h"
 #include <iostream>
+#include <vector>
 void require(bool b,const char* text){if(!b)throw std::runtime_error(text);}
 template<class F>void rejects(F f){try{f();}catch(const std::runtime_error&){return;}throw std::runtime_error("invalid record accepted");}
 int main(){
@@ -16,5 +17,12 @@ int main(){
     require(s.records.size()==1 && s.live==17 && s.data.size()==64,"budget pressure reclaims old records and reuses ranges");
     require(s.records.at(3).revision>version,"reused offset has a new global revision");
     require(at%16==0,"record offsets aligned");rejects([&]{s.select(0,a,17);});rejects([&]{s.select(4,nullptr,17);});
-    std::cout<<"retained object ownership, changes, duplicates, reclamation and budget passed\n";
+    {WorldObjectRecords big;require(big.budget==world_capacity::offset_limit,"retained default bound is not the 32-bit offset limit");
+     std::vector<uint8_t> record(1u<<20,3);big.begin();uint64_t last=0;
+     for(uint64_t id=1;id<=300;++id)last=big.select(id,record.data(),uint32_t(record.size()));
+     require(last==299ull<<20&&big.data.size()==300ull<<20,"retained storage did not grow past 256 MiB");
+     WorldObjectRecords bound;bound.alignment=16;bound.budget=64;bound.begin();bound.select(1,a,17);bound.select(2,b,17);bool refused=false;
+     try{bound.select(3,a,17);}catch(const gpu_opaque::CapacityError&){refused=true;}
+     require(refused,"retained storage past the device bound was not refused as capacity");}
+    std::cout<<"retained object ownership, changes, duplicates, reclamation, device bound and growth past 256 MiB passed\n";
 }

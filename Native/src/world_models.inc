@@ -1,7 +1,10 @@
 static_assert(sizeof(SevkModelPart)==16 && sizeof(SevkModelInstance)==120 && sizeof(SevkModelGroupStats)==48);
 uint64_t register_model(const SevkModelPart* parts,uint32_t count,const uint8_t* objects,uint32_t bytes,const SevkOldPartOrder* orders=nullptr){
     auto& models=world.models;
-    if(recording || !parts || !count || count>4096 || !objects || bytes>16u*1024*1024 || models.definitions.size()>=65536 || models.resident_bytes+bytes>256ull*1024*1024)throw std::runtime_error("invalid/budgeted model registration");
+    // count and bytes bound one model (input validation). The definition table and its CPU-resident constants grow with
+    // the scene (mods add many distinct models); the only bound is the handle format: index + 1 in 32 bits.
+    if(recording || !parts || !count || count>4096 || !objects || bytes>16u*1024*1024)throw std::runtime_error("invalid model registration");
+    if(models.definitions.size()>=world_capacity::handle_limit)throw gpu_opaque::CapacityError("model definitions exceed the 32-bit handle format");
     ModelDefinition definition{};definition.parts.reserve(count);uint32_t cursor=0;
     for(uint32_t i=0;i<count;++i){const auto& p=parts[i];uint32_t index=uint32_t(p.recipe)-1,generation=uint32_t(p.recipe>>32);
         if(index>=world.recipes.size() || (p.reserved&~(512u|4096u|16384u|0x3c000000u)) || (p.reserved&0x18000000u)==0x18000000u || !generation)throw std::runtime_error("invalid model part recipe");
@@ -20,7 +23,7 @@ void clear_models(){
     auto& m=world.models;m.definitions.clear();m.lookup.clear();m.groups.clear();m.active.clear();m.merged.clear();m.resident_bytes=0;m.stats={sizeof(SevkModelGroupStats),SEVK_ABI_VERSION};
 }
 void append_models(const SevkModelInstance* instances,uint32_t count,const uint32_t* legacy_order,uint32_t legacy_count,uint32_t* remap){settle_cells();
-    if(recording || !world.current().queued || world.retained_objects || (!instances&&count) || count>65536 || legacy_count!=world.current().draws.size() || (legacy_count&&(!legacy_order||!remap)))throw std::runtime_error("invalid bulk model frame contract");
+    if(recording || !world.current().queued || world.retained_objects || (!instances&&count) || legacy_count!=world.current().draws.size() || (legacy_count&&(!legacy_order||!remap)))throw std::runtime_error("invalid bulk model frame contract");
     world.current().queued=false; // A failed expansion must never publish a partial frame.
     auto started=std::chrono::steady_clock::now();auto& m=world.models;
     if(m.lookup.size()>32768){m.lookup.clear();m.groups.clear();}m.active.clear();++m.frame;
@@ -41,7 +44,10 @@ void append_models(const SevkModelInstance* instances,uint32_t count,const uint3
     uint64_t object_bytes=world.current().draw_objects.size(),instance_bytes=world.current().instances.data.size(),packets=legacy_count;
     for(auto index:m.active){const auto& group=m.groups[index];const auto& definition=m.definitions[uint32_t(group.key.model)-1];packets+=definition.parts.size();instance_bytes+=group.instances.size();for(const auto& part:definition.parts){
         if(!part.recipe->alive || part.recipe->generation!=part.generation)throw std::runtime_error("retired model recipe dependency");validate_world_recipe(*part.recipe);object_bytes+=world_align(part.constants.size());}}
-    if(packets>65536 || object_bytes>256ull*1024*1024 || instance_bytes>256ull*1024*1024)throw std::runtime_error("expanded model frame exceeds bounded upload budget");
+    // The expanded frame grows with the scene: no packet limit; object and instance bytes are bounded by the device's
+    // arena bound (world_arena_limit). The queued frame is already unpublished (queued=false) when this refuses.
+    world_capacity::require(object_bytes,world_arena_limit,"expanded model frame objects");world_capacity::require(instance_bytes,world_arena_limit,"expanded model frame instances");
+    if(packets>UINT32_MAX)throw gpu_opaque::CapacityError("expanded model frame exceeds 32-bit draw indices");
     m.stats.groups=uint32_t(m.active.size());m.stats.packets=uint32_t(packets-legacy_count);m.stats.object_bytes=object_bytes-world.current().draw_objects.size();m.stats.instance_bytes=instance_bytes-world.current().instances.data.size();
     world.current().draw_objects.reserve(size_t(object_bytes));world.current().instances.data.reserve(size_t(instance_bytes));m.merged.clear();m.merged.reserve(size_t(packets));uint32_t legacy=0;
     // First-seen model groups and legacy submissions are both ordered streams.

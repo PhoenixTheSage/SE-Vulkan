@@ -184,9 +184,14 @@ void emit_voxels_into(WorldSubmission& out){
     // about 8,800 records serially took 0.9 ms a frame at a planet, and the next native call waits for it.
     // A cell's parts of one layout get identical constants (they come from the cell's record alone), so they share
     // one block: at a planet about 12 parts a cell, so a tenth of the bytes written, copied and uploaded.
+    // The frame's object bytes grow with the scene. Past the device's arena bound (world_arena_limit) the record that
+    // does not fit and every later one are dropped for this frame, counted (drop_for_capacity), instead of failing it.
+    // The voxel twins bind the object buffer whole as one storage range, so their draws also stay inside
+    // maxStorageBufferRange (and the 24-bit firstInstance offset); past either, a record keeps the per-draw path.
+    const uint64_t twin_limit=std::min<uint64_t>(1ull<<28,world_storage_range);bool over=false;
     for(const auto& r:voxels.records){
         auto found=voxels.cells.find(r.handle);if(found==voxels.cells.end()){++stale;continue;}
-        std::array<uint32_t,4> block_at;block_at.fill(UINT32_MAX);size_t record_first=items.size();bool all=true;
+        std::array<uint32_t,4> block_at;block_at.fill(UINT32_MAX);size_t record_first=items.size(),blocks_first=blocks.size();const uint64_t cursor_first=cursor;bool all=true;
         for(const auto& part:found->second){
             uint32_t index=uint32_t(part.recipe)-1,generation=uint32_t(part.recipe>>32);
             if(index>=world.recipes.size()||index>=world.recipe_brief.size()){++stale;all=false;continue;}
@@ -195,17 +200,18 @@ void emit_voxels_into(WorldSubmission& out){
             all=all&&brief->vx_resident;
             if(brief->instanced||brief->object_bytes!=voxels.layouts[part.layout].size)throw std::runtime_error("voxel cell recipe contract mismatch");
             uint32_t at;if(part.layout<block_at.size()&&block_at[part.layout]!=UINT32_MAX)at=block_at[part.layout];
-            else{at=uint32_t(cursor);blocks.push_back({&r,part.layout,at});if(part.layout<block_at.size())block_at[part.layout]=at;cursor+=world_align(brief->object_bytes);}
+            else{if(cursor+world_align(brief->object_bytes)>world_arena_limit){over=true;drop_for_capacity("voxel cell frame",cursor+world_align(brief->object_bytes),world_arena_limit);break;}
+                at=uint32_t(cursor);blocks.push_back({&r,part.layout,at});if(part.layout<block_at.size())block_at[part.layout]=at;cursor+=world_align(brief->object_bytes);}
             items.push_back({&r,part.layout,at,index,generation});
-            if(cursor>256ull*1024*1024)throw std::runtime_error("voxel cell frame exceeds bounded upload budget");
         }
+        if(over){items.resize(record_first);blocks.resize(blocks_first);cursor=cursor_first;break;}
         // firstInstance carries object offset / 16 in 24 bits.
         const bool whole=resident&&!(r.flags&4096u)&&all;const uint32_t cascades=r.cascades&255u;
-        if(shadow&&all&&cascades&&!(r.flags&(512u|8192u))&&record_first<items.size()&&cursor<=(1ull<<28)){
+        if(shadow&&all&&cascades&&!(r.flags&(512u|8192u))&&record_first<items.size()&&cursor<=twin_limit){
             if(shadow_first==UINT32_MAX)shadow_first=uint32_t(record_first);
             for(size_t k=record_first;k<items.size();++k){auto& item=items[k];item.cascades=uint8_t(cascades);const auto& b=world.recipe_brief[item.recipe];
                 for(uint32_t m=cascades;m;m&=m-1){const uint32_t bucket=shadow_bucket_of(uint32_t(std::countr_zero(m)),b);shadow_entries.push_back({uint32_t(k),bucket,shadow_buckets[bucket].count++});}}}
-        if(whole&&record_first<items.size()&&cursor<=(1ull<<28)){const bool early=r.dither<=0.f;
+        if(whole&&record_first<items.size()&&cursor<=twin_limit){const bool early=r.dither<=0.f;
             if(resident_first==UINT32_MAX)resident_first=uint32_t(record_first);
             for(size_t k=record_first;k<items.size();++k){auto& item=items[k];item.bucket=bucket_of(world.recipe_brief[item.recipe],early);item.resident=buckets[item.bucket].count++;++resident_parts;}}
     }
@@ -215,7 +221,7 @@ void emit_voxels_into(WorldSubmission& out){
      at=0;for(auto& b:shadow_buckets){b.first=at;at+=b.count;}out.voxel_shadow_commands.resize(shadow_entries.size());out.voxel_shadow_draws.resize(shadow_entries.size());}
     if(world.voxel_indexed_requested&&!world.voxel_resident_requested)voxel_group_windows(items);
     auto emit_listed=std::chrono::steady_clock::now();
-    size_t draw_start=out.draws.size();if(draw_start+items.size()>max_frame_draws)throw std::runtime_error("voxel cell draws exceed the queued frame budget ("+std::to_string(draw_start)+" + "+std::to_string(items.size())+" draws)");
+    size_t draw_start=out.draws.size();
     out.draws.resize(draw_start+items.size());WorldDraw* draws=out.draws.data()+draw_start;
     out.draw_objects.resize(size_t(cursor));uint8_t* objects=out.draw_objects.data();
     const bool indexed=world.voxel_indexed_requested&&!world.voxel_resident_requested;

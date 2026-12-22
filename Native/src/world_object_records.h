@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
+#include "capacity_error.h"
 
 // CPU-owned object bytes. GPU consumers track the global revision, never source
 // addresses or an assumed immutable handle. Offset reuse always gets a new version.
@@ -16,7 +17,10 @@ struct WorldObjectRecords {
     std::vector<uint64_t> selected;
     uint64_t frame{},revision{},live{};
     uint32_t changed{};
-    uint32_t alignment=256, budget=256*1024*1024;
+    // budget: the device's arena limit (world_capacity::arena_limit), set by the renderer at device creation. Records
+    // are bound at uint32 dynamic uniform offsets, so it never exceeds world_capacity::offset_limit. Storage grows on
+    // demand; past the bound, records unseen for three frames are reclaimed first, then the queue refuses.
+    uint32_t alignment=256;uint64_t budget=world_capacity::offset_limit;
     void reclaim(uint64_t age) {
         for(auto i=records.begin();i!=records.end();) {
             auto& r=i->second;
@@ -31,11 +35,11 @@ struct WorldObjectRecords {
         if(it!=records.end() && it->second.bytes!=bytes)throw std::runtime_error("retained object layout changed without new identity");
         if(it==records.end()) {
             uint64_t cap=(uint64_t(bytes)+alignment-1)/alignment*alignment;
-            if(cap>budget)throw std::runtime_error("retained object exceeds storage budget");
+            world_capacity::require(cap,budget,"retained object");
             if(data.size()+cap>budget && free_ranges[uint32_t(cap)].empty())reclaim(3);
             auto& free=free_ranges[uint32_t(cap)];uint32_t offset;
             if(!free.empty()){offset=free.back();free.pop_back();}
-            else {if(data.size()+cap>budget)throw std::runtime_error("retained object storage budget exhausted");offset=uint32_t(data.size());data.resize(data.size()+cap);}
+            else {world_capacity::require(data.size()+cap,budget,"retained object storage");offset=uint32_t(data.size());data.resize(data.size()+cap);}
             it=records.emplace(id,Record{offset,bytes,uint32_t(cap),0,0}).first;live+=bytes;
         }
         auto& r=it->second;

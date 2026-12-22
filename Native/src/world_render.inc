@@ -124,7 +124,7 @@ void queue_world(const void* frame,uint32_t frame_bytes,const float* projection,
     world.current().validation_stats=SevkQueueValidationStats{sizeof(SevkQueueValidationStats),SEVK_ABI_VERSION,world.texture_validation_cache?1u:0u};
     WorldTextureValidationCache<> validated_textures;
     world.current().queued=false;world.current().draws.clear();world.current().voxel_commands.clear();world.current().voxel_run_end.clear();world.current().voxel_resident_commands.clear();world.current().voxel_resident_draws.clear();world.current().voxel_resident_buckets.clear();world.current().voxel_shadow_commands.clear();world.current().voxel_shadow_draws.clear();world.current().voxel_shadow_buckets.clear();if(!frame && !count)return;
-    if(!frame || frame_bytes!=1280 || !projection || !inverse || (!draws && count) || count>65536 || !world.lights[0] || !world.lights[1] || !world.lights[2])throw std::runtime_error("world packet/assets contract mismatch");
+    if(!frame || frame_bytes!=1280 || !projection || !inverse || (!draws && count) || !world.lights[0] || !world.lights[1] || !world.lights[2])throw std::runtime_error("world packet/assets contract mismatch");
     uint32_t point_capacity;std::memcpy(&point_capacity,static_cast<const uint8_t*>(frame)+784,4);
     uint32_t point_count=0;for(uint32_t i=0;i<light_count;++i)if(!(lights[i].flags&1))++point_count;
     // maxTileLights is the per-tile list length (at most render_limits::tile_point_lights); the total is the user limit.
@@ -134,10 +134,12 @@ void queue_world(const void* frame,uint32_t frame_bytes,const float* projection,
     world.retained_objects=retained;
     if(retained){world.object_records.alignment=uint32_t(world.alignment);world.object_records.begin();}
     uint64_t object_total=0;for(uint32_t i=0;i<count;++i){const auto& d=draws[i];if(!world_surface(d.pipeline) || d.object_bytes!=world.pipelines[d.pipeline].object_bytes)throw std::runtime_error("invalid world object layout");object_total+=world_align(d.object_bytes);}
-    if(object_total>256ull*1024*1024)throw std::runtime_error("world object batch exceeds bounded upload budget");
+    // Packet count and object/instance bytes grow with the scene; the bound is the device's (world_arena_limit).
+    world_capacity::require(object_total,world_arena_limit,"world object batch");
     auto copy_at=std::chrono::steady_clock::now();bool blob=objects!=nullptr;
     if(blob){
-        if(retained || object_bytes!=object_total || instance_bytes>256u*1024*1024 || (instance_bytes && !instances))throw std::runtime_error("world blob contract mismatch");
+        if(retained || object_bytes!=object_total || (instance_bytes && !instances))throw std::runtime_error("world blob contract mismatch");
+        world_capacity::require(instance_bytes,world_arena_limit,"world instance blob");
         world.current().draw_objects.assign(objects,objects+object_bytes);
         if(instance_bytes)world.current().instances.data.assign(instances,instances+instance_bytes);
     }else if(!retained)world.current().draw_objects.resize(size_t(object_total));uint32_t object_cursor=0;
@@ -381,7 +383,11 @@ void prepare_voxel_indexed(WorldSlot& slot){
     auto& buffer=world.voxel_commands[slot_index];uint64_t bytes=cur.voxel_commands.size()*sizeof(WorldIndirectPlan::Command);
     world_buffer(buffer,bytes,VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);std::memcpy(buffer.mapped,cur.voxel_commands.data(),bytes);
     check(vmaFlushAllocation(allocator,buffer.memory,0,bytes),"flush voxel indexed commands");
-    auto set=world_set(slot,world.voxel_objects_layout);world_write_buffer(set,128,slot.objects,slot.objects.bytes,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    // The twin binds the object buffer whole as one storage range: a frame whose objects pass maxStorageBufferRange
+    // keeps the per-draw path (voxel_indexed_frame stays false).
+    const uint64_t used=world.retained_objects?world.object_records.data.size():cur.draw_objects.size();
+    if(used>world_storage_range){record_count("voxel indexed past storage range",1.0);return;}
+    auto set=world_set(slot,world.voxel_objects_layout);world_write_buffer(set,128,slot.objects,std::min(slot.objects.bytes,world_storage_range),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
     world.voxel_objects_set=set;voxel_indexed_frame=true;
 }
 // Resident voxel main view (default; SE_VULKAN_VOXEL_BINDLESS=0 turns it off): uploads this frame's bucket streams and refreshes the slot's
@@ -422,10 +428,12 @@ void prepare_voxel_resident(WorldSlot& slot){
         world_buffer(stream,bytes,VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);std::memcpy(stream.mapped,commands.data(),bytes);check(vmaFlushAllocation(allocator,stream.memory,0,bytes),what);};
     if(main)upload(world.voxel_resident_streams[slot_index],cur.voxel_resident_commands,"flush voxel resident commands");
     if(shadows)upload(world.voxel_shadow_streams[slot_index],cur.voxel_shadow_commands,"flush voxel shadow commands");
-    world_write_buffer(set,128,slot.objects,slot.objects.bytes,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    // Resident draws read objects below min(2^28, maxStorageBufferRange) only (emit_voxels_into), so the binding is
+    // clamped to the device range; the buffer itself grows past it with the frame.
+    world_write_buffer(set,128,slot.objects,std::min(slot.objects.bytes,world_storage_range),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
     // Velocity twins read last frame's object block at the same offset; they only read it when the frame has motion
     // history (matching draw signatures), so any valid buffer serves otherwise.
-    {auto& previous=world.slots[(slot_index+1)%world.slots.size()];Buffer& rows=previous.objects.handle&&previous.objects.bytes?previous.objects:slot.objects;world_write_buffer(set,131,rows,rows.bytes,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);}
+    {auto& previous=world.slots[(slot_index+1)%world.slots.size()];Buffer& rows=previous.objects.handle&&previous.objects.bytes?previous.objects:slot.objects;world_write_buffer(set,131,rows,std::min(rows.bytes,world_storage_range),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);}
     voxel_resident_frame=main;voxel_shadow_frame=shadows;
 }
 // Records the resident buckets: one indirect draw per bucket (split at maxDrawIndirectCount). Set 0 is any voxel draw's

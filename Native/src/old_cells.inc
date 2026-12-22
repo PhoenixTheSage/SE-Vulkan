@@ -117,14 +117,17 @@ void emit_old_cells_into(WorldSubmission& out){
     cells.stats=SevkCellStats{sizeof(SevkCellStats),cells.scene.live()};if(!cells.scene.ready())return;
     if(tl_recording_thread)cpu_lap("cells finish");bool counted=!cells.scene.building();cells.scene.finish();if(tl_recording_thread)cpu_lap("cells records");if(!counted)cells_emit_uncounted+=uint32_t(cells.scene.emitted().size());
     const auto& draws=cells.scene.emitted();auto camera=cells.scene.current_frame().camera;
-    if(out.draws.size()+draws.size()>max_frame_draws)throw std::runtime_error("OLD cell draws exceed the queued frame budget ("+std::to_string(out.draws.size())+" + "+std::to_string(draws.size())+" draws)");if(tl_recording_thread)record_count("cells emitted draws",double(draws.size()));
+    if(tl_recording_thread)record_count("cells emitted draws",double(draws.size()));
     std::unordered_map<const old_cells::Cell*,uint32_t> instance_at;uint64_t object_start=out.draw_objects.size(),instance_start=out.instances.data.size();
     // The draw records, validation and offsets stay serial and in order; the constant and instance bytes (most of the
     // 0.5 ms this cost the recording thread, C1) are written afterwards, on the pool for large frames.
     instance_at.reserve(draws.size());out.draws.reserve(out.draws.size()+draws.size());
     uint64_t object_cursor=object_start,instance_cursor=instance_start;std::vector<uint32_t> object_offsets;object_offsets.reserve(draws.size());
     std::vector<std::pair<const old_cells::Cell*,uint32_t>> instance_copies;
-    for(const auto& d:draws){
+    // The frame's object and instance bytes grow with the scene. Past the device's arena bound (world_arena_limit:
+    // 32-bit offsets and maxBufferSize) the draws that do not fit are dropped for this frame, counted, not thrown.
+    size_t kept=draws.size();
+    for(size_t k=0;k<draws.size();++k){const auto& d=draws[k];
         uint64_t handle=d.part->recipe;uint32_t index=uint32_t(handle)-1,generation=uint32_t(handle>>32);
         if(index>=world.recipes.size()||!generation)throw std::runtime_error("invalid OLD cell recipe");auto& recipe=world.recipes[index];if(!recipe.alive||recipe.generation!=generation)throw std::runtime_error("stale OLD cell recipe generation");
         validate_world_recipe(recipe);const auto& packet=recipe.packet;
@@ -132,9 +135,10 @@ void emit_old_cells_into(WorldSubmission& out){
         if(world_blended_decal(packet.pipeline)&&(d.flags&(512u|16384u))!=(512u|16384u))throw std::runtime_error("mesh decal recipe must exclude depth and forward passes");
         WorldDraw own{};own.packet=packet;own.packet.instance_count=d.cell->count;own.packet.flags=d.flags;own.packet.reserved=d.cascades;std::memcpy(own.packet.origin,d.origin,12);own.packet.radius=d.radius;
         own.recipe=&recipe;own.recipe_generation=generation;own.geometry=recipe.geometry;
-        own.object_at=uint32_t(object_cursor);own.object_n=packet.object_bytes;object_cursor+=world_align(packet.object_bytes);object_offsets.push_back(own.object_at);
-        if(object_cursor>256ull*1024*1024)throw std::runtime_error("OLD cell frame exceeds bounded upload budget");
-        auto found=instance_at.find(d.cell);if(found==instance_at.end()){uint32_t at=uint32_t(instance_cursor);instance_cursor+=d.cell->instances.size();if(instance_cursor>256ull*1024*1024)throw std::runtime_error("OLD cell frame exceeds bounded upload budget");instance_copies.push_back({d.cell,at});found=instance_at.emplace(d.cell,at).first;}
+        auto found=instance_at.find(d.cell);const uint64_t object_end=object_cursor+world_align(packet.object_bytes),instance_end=instance_cursor+(found==instance_at.end()?d.cell->instances.size():0);
+        if(object_end>world_arena_limit||instance_end>world_arena_limit){kept=k;drop_for_capacity("OLD cell frame",std::max(object_end,instance_end),world_arena_limit);break;}
+        own.object_at=uint32_t(object_cursor);own.object_n=packet.object_bytes;object_cursor=object_end;object_offsets.push_back(own.object_at);
+        if(found==instance_at.end()){uint32_t at=uint32_t(instance_cursor);instance_cursor=instance_end;instance_copies.push_back({d.cell,at});found=instance_at.emplace(d.cell,at).first;}
         own.instance_at=found->second;own.instance_n=d.cell->count*64;
         // The owner is the OLD order tie-break, matching managed packets.
         own.old_order=d.part->old_order;own.owner=d.cell->owner;if(own.old_order.valid&&!(own.packet.flags&0x04000000u))throw std::runtime_error("OLD metadata requires source OLD provenance");
@@ -142,10 +146,10 @@ void emit_old_cells_into(WorldSubmission& out){
     }
     if(tl_recording_thread)cpu_lap("cells bytes");out.draw_objects.resize(size_t(object_cursor));out.instances.data.resize(size_t(instance_cursor));
     uint8_t* objects=out.draw_objects.data();uint8_t* instances=out.instances.data.data();uint32_t copies=uint32_t(instance_copies.size());
-    auto write=[&](uint32_t k){if(k<draws.size())old_cells::Scene::write_constants(draws[k],camera,objects+object_offsets[k]);else{const auto& [cell,at]=instance_copies[k-draws.size()];std::memcpy(instances+at,cell->instances.data(),cell->instances.size());}};
-    uint32_t items=uint32_t(draws.size())+copies;
+    auto write=[&](uint32_t k){if(k<kept)old_cells::Scene::write_constants(draws[k],camera,objects+object_offsets[k]);else{const auto& [cell,at]=instance_copies[k-kept];std::memcpy(instances+at,cell->instances.data(),cell->instances.size());}};
+    uint32_t items=uint32_t(kept)+copies;
     if(items>=256)sevk_jobs::parallel_for(sevk_jobs::Upload,sevk_jobs::Priority::High,4,items,write);else for(uint32_t k=0;k<items;++k)write(k);
-    uint32_t n=uint32_t(draws.size());out.validation_stats.draws+=n;out.queue_work.draws+=n;out.recipe_stats.draws+=n;out.recipe_stats.geometry_reused+=n;
+    uint32_t n=uint32_t(kept);out.validation_stats.draws+=n;out.queue_work.draws+=n;out.recipe_stats.draws+=n;out.recipe_stats.geometry_reused+=n;
     cells.stats.drawn=uint32_t(instance_at.size());cells.stats.draws=n;cells.stats.object_bytes=out.draw_objects.size()-object_start;cells.stats.instance_bytes=out.instances.data.size()-instance_start;
     cells.scene.consume();
 }

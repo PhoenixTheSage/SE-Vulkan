@@ -8,7 +8,7 @@ This page is the audit of fixed limits in the Vulkan renderer: what each one is,
 
 ## Classes
 
-- **Lifted**: was a fixed constant; now follows the device. Past the device limit it refuses safely (see the safety net below).
+- **Lifted**: was a fixed constant; now follows the device. Past the device limit it refuses safely (see the safety nets below).
 - **Device-bound**: comes from a queried Vulkan limit or from memory. Fine.
 - **DX11 parity**: the same limit exists in Keen's DX11 renderer (checked in the decompiled `VRage.Render11`). Fine, unless DX11 degrades gracefully where Vulkan throws.
 - **Contract**: an ABI, shader-layout or input-validation check, not a scene-size limit. Fine.
@@ -70,28 +70,48 @@ Covered by the `GpuOpaqueStockRaster --visible-sizing-only` lane (61 checks, zer
 
 Still worst-case: the per-view argument arena (`draw_capacity` × views). It is laid out in fixed per-batch ranges, so sizing it by what is visible needs dynamic ranges. That is the next memory item for very large scenes.
 
+## The pass path's world arenas (lifted)
+
+The pass path is the fallback when the GPU scene refuses, so its own per-frame and resident arenas follow the device too. Each was a CPU vector plus a GPU upload with a fixed budget that threw (`-1`, "Exception in render!"). Each now grows on demand: the CPU vectors geometrically, the GPU slot buffers when a frame needs more (`world_buffer`).
+
+| Limit | Where | Before | Now |
+| --- | --- | --- | --- |
+| World packets per frame | `NativeWorld.cs`, `NativeEmitters.cs`, `queue_world` (`world_render.inc`), `queue_world_recipes`, `append_models` | 65536 draws | no count limit; the packet list, draw tables and per-draw GPU buffers grow with the frame |
+| Per-frame world object upload | `world_render.inc`, `world_recipes.inc` (queue and object arena) | 256 MiB | the arena bound (below) |
+| Native pass stream | `native_pass_render.inc` | 256 MiB | the arena bound |
+| Retained object records | `world_object_records.h` | 256 MiB | the arena bound; records unseen for three frames are reclaimed first at the bound, as before at 256 MiB |
+| World instance arena | `world_instance_arena.h` | 256 MiB per frame | the arena bound; per-frame instance dedup unchanged |
+| Model registration | `world_models.inc` | 65536 definitions, 256 MiB resident | definitions and their CPU-resident constants grow; the only bound is the handle format (32-bit index) |
+| Model expansion per frame | `world_models.inc` | 65536 packets, 256 MiB objects / instances | no packet limit; objects and instances at the arena bound |
+| Bulk model representations | `NativeSceneModels.cs` | 65536 | grows with the scene |
+| OLD cell / voxel cell frames | `old_cells.inc`, `voxel_cells.inc` | 256 MiB uploads, `max_frame_draws` = 2^20 | no draw limit; objects and instances at the arena bound |
+| World recipes | `world_recipes.inc` | 2^20 | grows; the only bound is the handle format (32-bit index) |
+| Managed packet arenas | `NativeWorld.cs`, `NativeWorldBlob.cs` | 256 MiB | grow geometrically to the runtime's array bound (`MaxArenaBytes`, just under 2 GiB on .NET Framework) |
+
+**The arena bound** is `world_capacity::arena_limit` (`capacity_error.h`): the device's `maxBufferSize` (maintenance4, core since Vulkan 1.3), and no more than 4 GiB − 256. The 4 GiB comes from formats, not from a budget: draw objects are bound at Vulkan dynamic uniform offsets, which are `uint32_t`, and the queue ABI's byte counts and `WorldDraw::object_at` / `instance_at` are 32-bit. That is sixteen times the old constant; past 256 MiB of objects a frame is already well over a million draws. Widening the instance-stream offsets to 64 bits would lift the bound for vertex-bound streams (instances, native pass streams) to `maxBufferSize` alone, but needs a queue ABI change.
+
+**Storage-range bindings.** The voxel twins bind the frame's whole object buffer as one storage range. That binding is clamped to the device's `maxStorageBufferRange` (`world_storage_range`); resident and shadow twin draws are admitted only below `min(2^28, maxStorageBufferRange)` (2^28 is the 24-bit `firstInstance` offset / 16), and the indexed twin keeps the per-draw path for a frame whose objects pass the range. The velocity pass's whole-buffer binding of the native-cell history stream does the same. The buffers themselves grow past the range with the frame.
+
+**Past the bound.** Nothing throws a generic failure:
+
+- Queue calls (`sevk_queue_world*`, `sevk_world_object_arena`, `sevk_append_models`, recipe and model registration) refuse with `gpu_opaque::CapacityError` (result `-2`) before the frame is published. Managed code throws `GpuSceneCapacityException`; so do the managed arenas past their array bound. The frame launch (`MyVulkanRender`) catches it, clears the queued world (`DiscardQueuedWorld`) and draws that frame without its world, logging the first refusal and every 600th (`WorldCapacityRefusals`). The next frame queues again.
+- Recording-time arenas never fail the frame. OLD cell emission keeps the draws that fit; voxel cell emission drops the record that does not fit and the rest of the frame's records; a native pass stream past the bound turns `pass_ready_now()` off for that frame. Each is counted (`Renderer::capacity_drops`, the last reason in `capacity_note`, "capacity drops" in record laps).
+
+In practice memory runs out first: `make_buffer` stays within the heap budget, then falls back to system memory, as D3D11 does. Covered by `Native/tests/world_instance_arena.cpp` and `world_object_records.cpp`, which grow past 256 MiB, check the device bound and check the refusal type.
+
 ## Other limits scene size can reach (to lift)
 
-These throw (`-1`, "Exception in render!") instead of degrading. On a large enough scene, the pass path, which is also the fallback when the GPU scene refuses, can reach them.
+These throw (`-1`, "Exception in render!") instead of degrading.
 
 | Priority | Limit | Where | Value | Hit by |
 | --- | --- | --- | --- | --- |
-| 2 | World packets per frame | `NativeWorld.cs`, `NativeEmitters.cs` | 65536 draws | pass-path frames with very many visible draws |
-| 2 | Per-frame world object upload | `world_render.inc` | 256 MiB | same |
-| 2 | Native pass stream | `native_pass_render.inc` | 256 MiB | large retained pass scenes |
-| 2 | Retained object records | `world_object_records.h` | 256 MiB | large retained scenes |
-| 2 | World instance arena | `world_instance_arena.h` | 256 MiB per frame | heavily instanced scenes |
-| 2 | Model registration | `world_models.inc` | 65536 definitions, 256 MiB resident, 65536 packets / 256 MiB per expanded frame | many distinct models (mods) |
-| 2 | Bulk model representations | `NativeSceneModels.cs` | 65536 | same |
-| 2 | OLD cell / voxel cell frames | `old_cells.inc`, `voxel_cells.inc` | 256 MiB uploads, `max_frame_draws` = 2^20 | huge voxel scenes |
-| 2 | World recipes | `world_recipes.inc` | 2^20 | very many distinct recipes |
 | 3 | Scene actors | `scene_actor_registry.h` | 1,000,000 | extreme actor counts |
 | 3 | Model / prepared instances per batch | `NativeModelBatches.cs`, `NativePreparedSubmission.cs`, `world_models.inc` | 1,000,000 | extreme instancing |
 | 3 | Glass packets per frame | `NativeTransparency.cs` | 8192 | very many glass blocks in view |
 | 3 | Transparency batch | `transparency.inc` | 256 MiB | same |
 | 3 | Actor view slices | `scene_actor_plan.h`, `VulkanNewActorViews.cs` | 12 | check before lifting: may be a view-role contract |
 
-Approach for priority 2: each is a per-frame or resident arena that is a CPU vector plus a GPU upload. Grow it geometrically and bound it by `maxBufferSize`, the binding range where it is bound as one storage range, and memory. Where a single draw call or binding truly cannot hold the data, split it into chunks. Any refusal that is left must hand the content to a fallback instead of throwing.
+The priority 2 items are lifted (see the pass path's world arenas above). The same approach applies to these: grow on demand, bound by `maxBufferSize`, the binding range where the data is bound as one storage range, and memory; split into chunks where one draw or binding truly cannot hold it; and refuse what is left with `CapacityError`, handled without failing the frame.
 
 ## User render limits (2026-12-22)
 

@@ -68,11 +68,20 @@ public sealed partial class NativeBackend
         public bool Equals(byte[] x, byte[] y) => ReferenceEquals(x, y);
         public int GetHashCode(byte[] obj) => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj);
     }
+    // Managed packet arenas grow with the frame (no packet-count or byte budget). Their bound is the runtime's: a byte[]
+    // indexed by int (just under 2 GiB on .NET Framework). Past it the queue refuses with GpuSceneCapacityException,
+    // which the frame launch handles by skipping that frame's world; native bounds arenas by the device the same way.
+    internal const int MaxArenaBytes = 0x7FFFF000;
+    internal static void RequireArena(long bytes, string what)
+    {
+        if (bytes > MaxArenaBytes) throw new GpuSceneCapacityException(what + " exceeds the managed arena bound (" + bytes + " > " + MaxArenaBytes + " bytes).");
+    }
     static void Grow(ref byte[] arena, int used, int add)
     {
-        int need = used + add;
+        long need = (long)used + add;
         if (arena.Length >= need) return;
-        int size = Math.Max(need, arena.Length == 0 ? 1 << 20 : Math.Max(need, arena.Length * 2));
+        RequireArena(need, "World packet arena");
+        int size = (int)Math.Min(MaxArenaBytes, Math.Max(need, arena.Length == 0 ? 1 << 20 : arena.Length * 2L));
         var next = new byte[size];
         if (used > 0) Buffer.BlockCopy(arena, 0, next, 0, used);
         arena = next;
@@ -345,7 +354,6 @@ public sealed partial class NativeBackend
         if(WorldShaderVariants.IsMeshDecal(pipeline))flags|=512u|16384u; // Stock mesh decals do not enter depth/forward passes.
         if(!WorldReady || !WorldLayouts.ContainsKey(pipeline))throw new InvalidOperationException("The stock world pipeline is not ready.");
         var emitter=boundEmitter;if(emitter!=null&&ReferenceEquals(emitter.Owner,this))return AddEmitterPacket(emitter,pipeline,mesh,color,normal,extensions,alpha,constants,instances,instanceCount,flags,cascadeMask,origin,radius,recycleConstants,recipe,recordLogical);
-        if(E.WorldPackets.Count>=65536)throw new InvalidOperationException("World packet batch exceeds 65536 draws.");
         if(recordLogical)NoteLogicalDraw(pipeline,mesh,instanceCount,flags,cascadeMask);
         uint order=++modelSubmissionOrder;NoteMainGroupOrder(flags,order);
 #if NET8_0_OR_GREATER
@@ -359,6 +367,9 @@ public sealed partial class NativeBackend
         E.WorldPackets.Add(new WorldPacket{Order=order,MainGroup=E.MainGroup,MainPart=MainPart,OldOrder=(flags&OldGeometryOrder)!=0?E.OldPartOrder:default,Recipe=recipe,Pipeline=pipeline,Mesh=mesh,Color=color,Normal=normal,Extensions=extensions,Alpha=alpha,Constants=constants,Instances=instances,Count=instanceCount,Flags=flags,CascadeMask=cascadeMask,Origin=origin,Radius=radius,RecycleConstants=recycleConstants,Owner=E.PacketOwner});return (uint)E.WorldPackets.Count-1;
 #endif
     }
+    // After a capacity refusal (GpuSceneCapacityException from QueueWorld): the world-queue clear, so native records this
+    // frame without a world even when the refusal came from a managed arena before any native queue call.
+    public void DiscardQueuedWorld()=>Check(WorldApi.Queue(context,null,0,null,null,null,0),context);
     public void QueueWorld(byte[] frame,float[] projection,float[] inverse)
     {
         if(frame==null || frame.Length!=1280 || projection==null || projection.Length!=16 || inverse==null || inverse.Length!=16)throw new ArgumentException("Invalid stock frame matrices/constants.");
@@ -382,7 +393,7 @@ public sealed partial class NativeBackend
                     : objectIdentities.GetValue(packet.Constants,_=>new ObjectIdentity{Id=++nextObjectIdentity}).Id;
             }
             Grow(ref constantArena,constantUsed,packet.Constants.Length);Buffer.BlockCopy(packet.Constants,0,constantArena,constantUsed,packet.Constants.Length);
-            int instanceAt=0;if(packet.Instances!=null && !instanceOffsets.TryGetValue(packet.Instances,out instanceAt)){instanceAt=instanceUsed;int bytes=checked((int)instanceBytes);Grow(ref instanceArena,instanceUsed,bytes);Buffer.BlockCopy(packet.Instances,0,instanceArena,instanceUsed,bytes);instanceUsed+=bytes;instanceOffsets.Add(packet.Instances,instanceAt);}
+            int instanceAt=0;if(packet.Instances!=null && !instanceOffsets.TryGetValue(packet.Instances,out instanceAt)){instanceAt=instanceUsed;RequireArena(instanceBytes,"World instance stream");int bytes=(int)instanceBytes;Grow(ref instanceArena,instanceUsed,bytes);Buffer.BlockCopy(packet.Instances,0,instanceArena,instanceUsed,bytes);instanceUsed+=bytes;instanceOffsets.Add(packet.Instances,instanceAt);}
             drawScratch[i]=new NativeWorldDraw{Size=WorldDrawSize,Pipeline=packet.Pipeline,Count=packet.Count,Flags=packet.Flags,Mesh=packet.Mesh,Color=packet.Color,Normal=packet.Normal,Extensions=packet.Extensions,Alpha=packet.Alpha,ConstantBytes=(uint)packet.Constants.Length,Reserved=packet.CascadeMask,OriginX=packet.Origin.X,OriginY=packet.Origin.Y,OriginZ=packet.Origin.Z,Radius=packet.Radius,
                 Constants=new IntPtr(constantUsed),Instances=new IntPtr(packet.Instances==null?-1:instanceAt)};
             constantUsed+=packet.Constants.Length;
