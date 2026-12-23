@@ -106,8 +106,8 @@ public sealed partial class Plugin
             case 5: SertWrite("sert-coverage"); Capture("sert-coverage"); sertNext = seconds + 3; break;
             case 6: SertSet("ShadowDebugView", "SelectedLightVisibility"); sertNext = seconds + 6; break;
             case 7: SertWrite("sert-light-visibility"); Capture("sert-light-visibility"); sertNext = seconds + 3; break;
-            case 8: SertSet("ShadowDebugView", "SampleValidity"); sertNext = seconds + 8; break;
-            case 9: SertWrite("sert-validity"); Capture("sert-validity"); sertNext = seconds + 3; break;
+            case 8: SertSet("ShadowDebugView", "HistoryLength"); sertNext = seconds + 8; break;
+            case 9: SertWrite("sert-history-length"); Capture("sert-history-length"); sertNext = seconds + 3; break;
             case 10: SertSet("ShadowDebugView", "DirectLighting"); sertNext = seconds + 8; break;
             case 11: SertWrite("sert-direct"); Capture("sert-direct"); sertNext = seconds + 3; break;
             case 12: SertSet("ShadowDebugView", "IndirectLighting"); sertNext = seconds + 8; break;
