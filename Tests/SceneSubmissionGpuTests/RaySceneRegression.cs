@@ -71,7 +71,27 @@ partial class Program
         Refresh(geometry,tinted);materials=Field<Array>(geometry,"Materials");var baseIndex=(int)Field<uint>(instanceRows.GetValue(at)!,"MaterialBase");
         var emission=Field<System.Numerics.Vector3>(materials.GetValue(baseIndex)!,"Emission");
         Check(Math.Abs(emission.X-3)<1e-6&&Revision(baseIndex)!=revisions[baseIndex],"Refresh applies the override and bumps that material's revision");
-        foreach(uint id in new uint[]{9001,9002,9003})scene.Process(new MyRenderMessageRemoveRenderObject{ID=id});
+        // Cube-instanced cells (all grid armor): one known instance over a mesh baked from every live cube; dithered cubes are left out.
+        scene.Process(new MyRenderMessageCreateRenderEntity{ID=9020,Model=armor,DebugName="ray cell",WorldMatrix=MatrixD.CreateTranslation(camera+new Vector3D(0,0,-20)),Flags=RenderFlags.Visible|RenderFlags.CastShadows});
+        scene.Process(new MyRenderMessageCreateRenderInstanceBuffer{ID=9021,Type=MyRenderInstanceBufferType.Cube});
+        var cubes=new List<VRage.MyCubeInstanceData>();
+        for(int c=0;c<5;c++){var cube=new VRage.MyCubeInstanceData{LocalMatrix=Matrix.CreateTranslation(c*2.5f,0,0)};if(c==4)cube.ColorMaskHSV=new Vector4(0,0,0,1);cubes.Add(cube);}
+        scene.Process(new MyRenderMessageUpdateRenderCubeInstanceBuffer{ID=9021,InstanceData=cubes,Capacity=cubes.Count});
+        scene.Process(new MyRenderMessageSetInstanceBuffer{ID=9020,InstanceBufferId=9021,InstanceCount=cubes.Count,LocalAabb=new BoundingBox(new Vector3(-2,-2,-2),new Vector3(12,2,2))});
+        var cellCapture=Capture();var cellMeshes=(object[][])cellCapture[0];var cellRow=((object[][])cellCapture[1]).Single(i=>(uint)i[0]==9020);
+        Check((int)cellRow[1]>=0,"a cube-instanced cell is captured as known geometry");
+        var cellMesh=cellMeshes[(int)cellRow[1]];var cellVerts=(float[])cellMesh[1];var cellIndices=(int[])cellMesh[2];
+        int armorTriangles=parts.Sum(p=>(int)p[1])/3;
+        Console.WriteLine("RAYSCENE cell triangles="+cellIndices.Length/3+" armor triangles="+armorTriangles);
+        Check(cellIndices.Length/3==4*armorTriangles,"the cell mesh holds the four live cubes and leaves out the dithered one");
+        float minX=float.MaxValue,maxX=float.MinValue;for(int v=0;v<cellVerts.Length;v+=16){minX=Math.Min(minX,cellVerts[v]);maxX=Math.Max(maxX,cellVerts[v]);}
+        float armorMin=float.MaxValue,armorMax=float.MinValue;for(int v=0;v<verts.Length;v+=16){armorMin=Math.Min(armorMin,verts[v]);armorMax=Math.Max(armorMax,verts[v]);}
+        Check(Math.Abs(minX-armorMin)<1e-3&&Math.Abs(maxX-(armorMax+7.5f))<1e-3,"baked cubes sit at their instance translations in the cell's space");
+        var cellGeometry=Build(Frame(cellCapture,5));var cellSources=Field<object[][]>(cellGeometry,"InstanceSources");var cellInstances=Field<Array>(cellGeometry,"Instances");
+        int cellAt=Array.FindIndex(cellSources,s=>(uint)s[0]==9020);
+        Check(cellAt>=0&&Field<uint>(cellInstances.GetValue(cellAt)!,"Root")!=uint.MaxValue,"SE-RT builds a BLAS for the cell instead of an unknown coverage box");
+        var cellAgain=Capture();Check(ReferenceEquals(((object[][])cellAgain[0])[(int)((object[][])cellAgain[1]).Single(i=>(uint)i[0]==9020)[1]],cellMesh),"an unchanged cell reuses its baked mesh");
+        foreach(uint id in new uint[]{9001,9002,9003,9020,9021})scene.Process(new MyRenderMessageRemoveRenderObject{ID=id});
         return checks;
     }
 }

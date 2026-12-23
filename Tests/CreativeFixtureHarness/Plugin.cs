@@ -117,6 +117,7 @@ public sealed partial class Plugin : IPlugin
         Directory.CreateDirectory(reports);
         RenderDocCapture.Initialize(reports);
         InitializeLightingDiagnostics();
+        InitializeSert();
         // This is a private process configuration. Never synchronize test saves or config.
         MySandboxGame.Config.EnableCloud = false;
         MySandboxGame.Config.WelcomScreenCurrentStatus = MyConfig.WelcomeScreenStatus.AlreadySeen;
@@ -365,6 +366,7 @@ public sealed partial class Plugin : IPlugin
         if(reflexTimingMode){ExerciseReflexTiming();return;}
         if(glassOverlapMode){ExerciseGlassOverlap(clock.Elapsed.TotalSeconds-spawnedAt);return;}
         if(meshDecalMode){ExerciseMeshDecals(clock.Elapsed.TotalSeconds-spawnedAt);return;}
+        if(sertMode){ExerciseSert(clock.Elapsed.TotalSeconds-spawnedAt);return;}
         // Submit through the same public game path as mods and stock effects.
         // Native counters cannot establish this acceptance without live packets.
         var square = MyStringId.GetOrCompute("Square");

@@ -19,14 +19,27 @@ namespace ClientPlugin.Rendering.Scene;
 /// variant {part, colour*emissivity[4], textures[4], bones, optics};
 /// light 16 floats {position, range, colour, falloff, direction, cone, kind, id bits, diffuse, gloss}.
 /// Texture handles are renderer texture ids, boxed once so tenants can compare them by reference.
-/// Not yet covered (retained as unknown/absent): skinned and instanced actors, voxels and billboard/GPU emitters.
+/// Instanced actors (grid cube cells, generic instance buffers, static groups) are one instance over a mesh that
+/// bakes every live instance's local matrix, cached until the instance source, range or model changes. Armor
+/// is cube-instanced, so without this the walls of a ship are not ray geometry and lamps cast no shadows.
+/// Cube bone deformation is not applied (undeformed cubes), and dithered instances (projections, fades) are left out.
+/// Not yet covered (retained as unknown/absent): skinned actors, voxels and billboard/GPU emitters.
 /// </summary>
 public sealed partial class VulkanScene
 {
     const double RayRange = 256;
+    // Baked instanced meshes above this many vertices stay unknown coverage (64 MiB of 16-float vertices).
+    const long RayInstancedVertexLimit = 1L << 20;
     static int rayMeshRevision;
     readonly ConditionalWeakTable<VulkanModel, object[]> rayMeshes = new();
+    readonly ConditionalWeakTable<ActorData, RayInstancedCache> rayInstanced = new();
     readonly Dictionary<ulong, object> rayTextures = new();
+
+    sealed class RayInstancedCache
+    {
+        public object Source; public uint Revision; public int Start, Count; public VulkanModel Model;
+        public object[] Mesh; public BoundingBox Bounds;
+    }
 
     object RayTexture(ulong id)
     {
@@ -65,6 +78,110 @@ public sealed partial class VulkanScene
         return mesh;
     }
 
+    /// <summary>
+    /// One mesh for an instanced actor: the model repeated under each live instance's local matrix, in the actor's
+    /// space. Parts stay contiguous (part-major), so the part list matches the model's and variants resolve the same.
+    /// Returns null (unknown coverage) when the actor has no instance source or the bake is over the vertex limit.
+    /// </summary>
+    object[] RayInstancedMesh(ActorData actor, VulkanModel model, out BoundingBox localBounds)
+    {
+        localBounds = BoundingBox.CreateInvalid();
+        object source; uint revision = 0; int start = 0, count; InstanceBuffer buffer = null;
+        if (actor.StaticInstances != null) { source = actor.StaticInstances; count = actor.StaticInstances.Length; }
+        else if (actor.InstanceBuffer != uint.MaxValue && instances.TryGetValue(actor.InstanceBuffer, out buffer) && (buffer.Cubes != null || buffer.Generic != null))
+        {
+            source = buffer; revision = buffer.Revision;
+            int available = buffer.Cubes?.Length ?? buffer.Generic.Length;
+            start = Math.Max(0, actor.InstanceStart);
+            count = (int)Math.Max(0, Math.Min((long)available - start, Math.Max(0, actor.InstanceCount)));
+        }
+        else return null;
+        if (rayInstanced.TryGetValue(actor, out var cached) && ReferenceEquals(cached.Source, source) && cached.Revision == revision &&
+            cached.Start == start && cached.Count == count && ReferenceEquals(cached.Model, model))
+        { localBounds = cached.Bounds; return cached.Mesh; }
+        var matrices = new List<Matrix>(count);
+        for (int i = 0; i < count; i++)
+        {
+            if (actor.StaticInstances != null) { matrices.Add(actor.StaticInstances[i]); continue; }
+            if (buffer.Cubes != null)
+            {
+                var cube = buffer.Cubes[start + i];
+                // Nonzero W dithers the cube (projections, build/fade states): not a certified blocker.
+                if (cube.ColorMaskHSV.W != 0) continue;
+                matrices.Add(cube.LocalMatrix);
+            }
+            else
+            {
+                var generic = buffer.Generic[start + i];
+                if (generic.ColorMaskHSV.ToVector4().W != 0) continue;
+                matrices.Add(generic.LocalMatrix);
+            }
+        }
+        int vertexCount = model.Vertices.Length / 8;
+        long baked = (long)vertexCount * matrices.Count;
+        object[] mesh = null;
+        if (baked <= RayInstancedVertexLimit)
+        {
+            var vertices = new float[checked((int)(baked * 16))];
+            for (int m = 0; m < matrices.Count; m++)
+            {
+                var matrix = matrices[m];
+                for (int v = 0; v < vertexCount; v++)
+                {
+                    int s = v * 8, d = (m * vertexCount + v) * 16;
+                    var position = Vector3.Transform(new Vector3(model.Vertices[s], model.Vertices[s + 1], model.Vertices[s + 2]), matrix);
+                    var normal = Vector3.TransformNormal(new Vector3(model.Vertices[s + 3], model.Vertices[s + 4], model.Vertices[s + 5]), matrix);
+                    float length = normal.Length(); if (length > 1e-8f) normal /= length;
+                    vertices[d] = position.X; vertices[d + 1] = position.Y; vertices[d + 2] = position.Z;
+                    vertices[d + 3] = normal.X; vertices[d + 4] = normal.Y; vertices[d + 5] = normal.Z;
+                    vertices[d + 6] = model.Vertices[s + 6]; vertices[d + 7] = model.Vertices[s + 7];
+                    localBounds.Include(ref position);
+                }
+            }
+            long total = 0; foreach (var part in model.Parts) total += (long)part.Indices.Length * matrices.Count;
+            var indices = new int[checked((int)total)]; var parts = new object[model.Parts.Count][]; int at = 0;
+            for (int p = 0; p < model.Parts.Count; p++)
+            {
+                var part = model.Parts[p]; int first = at;
+                for (int m = 0; m < matrices.Count; m++)
+                {
+                    int offset = m * vertexCount;
+                    for (int i = 0; i < part.Indices.Length; i++) indices[at++] = (int)part.Indices[i] + offset;
+                }
+                parts[p] = new object[] { first, at - first, 0, part.MaterialName ?? "",
+                    new[] { part.ColorTexture, part.NormalTexture, part.ExtensionTexture, part.AlphaTexture }, part.Technique.ToString() };
+            }
+            mesh = new object[] { Interlocked.Increment(ref rayMeshRevision), vertices, indices, parts, false };
+        }
+        rayInstanced.Remove(actor);
+        rayInstanced.Add(actor, new RayInstancedCache { Source = source, Revision = revision, Start = start, Count = count, Model = model, Mesh = mesh, Bounds = localBounds });
+        return mesh;
+    }
+
+    object[] RayVariants(ActorData actor, object[] mesh)
+    {
+        var parts = (object[][])mesh[3]; var variants = new object[parts.Length];
+        for (int p = 0; p < parts.Length; p++)
+        {
+            var part = parts[p]; var paths = (string[])((string[])part[4]).Clone();
+            actor.Materials.TryGetValue((string)part[3], out var material);
+            if (material?.Textures != null)
+            {
+                var change = material.Textures;
+                if (change.ColorMetalFileName != null) paths[0] = change.ColorMetalFileName;
+                if (change.NormalGlossFileName != null) paths[1] = change.NormalGlossFileName;
+                if (change.ExtensionsFileName != null) paths[2] = change.ExtensionsFileName;
+                if (change.AlphamaskFileName != null) paths[3] = change.AlphamaskFileName;
+            }
+            var tint = material?.Color?.ToVector3() ?? Vector3.One;
+            var multiplier = new[] { tint.X, tint.Y, tint.Z, material?.Emissivity ?? 1f };
+            var textures = new object[] { RayTexture(TextureCache.GetTexture(paths[0])), RayTexture(TextureCache.GetWorldNormal(paths[1])),
+                RayTexture(TextureCache.GetWorldExtensions(paths[2])), RayTexture(TextureCache.GetWorldAlpha(paths[3])) };
+            variants[p] = new object[] { part, multiplier, textures, Array.Empty<float>(), RayOptics(part) };
+        }
+        return variants;
+    }
+
     // DX11 RayMaterialOptics: thin-glass transmission for file-textured GLASS materials.
     object[] RayOptics(object[] part)
     {
@@ -92,44 +209,35 @@ public sealed partial class VulkanScene
     internal object[] CaptureRayScene()
     {
         var center = FrameView.CameraPosition;
-        var meshes = new List<object[]>(); var meshIndices = new Dictionary<VulkanModel, int>(); var instances = new List<object[]>();
+        var meshes = new List<object[]>(); var meshIndices = new Dictionary<object[], int>(); var instances = new List<object[]>();
         foreach (var actor in buildActors.Values)
         {
             if (actor.Actor == null || BuildFrameOf(actor).Destroyed || !BuildFrameOf(actor).Visible) continue;
             var model = actor.RenderModel ?? actor.Model;
             // Light and other model-less actors are not render geometry (DX11 enumerates renderable components only).
             if (model == null) continue;
-            // The actor's world AABB, as DX11 InRange uses; before its first update fall back to the model bounds.
+            bool usable = model.Vertices != null && model.Parts.Count != 0;
+            // Instance buffers (cube cells, generic) and static groups bake into one mesh per actor.
+            bool instanced = actor.StaticInstances != null || actor.InstanceBuffer != uint.MaxValue;
+            // The actor's world AABB, as DX11 InRange uses; before its first update fall back to the (baked) model bounds.
             // The scene's own box (the game's WorldAabb is refreshed by its updater a frame later, outside the actor frames).
             var bounds = BuildFrameOf(actor).Bounds;
-            if (!bounds.Valid || bounds.Size.LengthSquared() <= 0) bounds = ((BoundingBoxD)model.Bounds).TransformFast(BuildFrameOf(actor).World);
+            bool frameBounds = bounds.Valid && bounds.Size.LengthSquared() > 0;
+            if (frameBounds && bounds.DistanceSquared(center) > RayRange * RayRange) continue;
+            object[] mesh = null; var instancedBounds = BoundingBox.CreateInvalid();
+            if (usable && actor.SkinMatrices == null)
+                mesh = instanced ? RayInstancedMesh(actor, model, out instancedBounds) : RayMesh(model);
+            if (!frameBounds)
+                bounds = ((BoundingBoxD)(instanced && instancedBounds.Min.X <= instancedBounds.Max.X ? instancedBounds : model.Bounds)).TransformFast(BuildFrameOf(actor).World);
             if (!bounds.Valid || bounds.DistanceSquared(center) > RayRange * RayRange) continue;
-            // Matches DX11: instanced and unresolved geometry are present as unknown occupants.
-            bool known = model.Vertices != null && model.Parts.Count != 0 && actor.StaticInstances == null && actor.SkinMatrices == null;
+            // Every instance dithered (a projection) or none live: no geometry, and not an unknown occupant.
+            if (instanced && mesh != null && ((int[])mesh[2]).Length == 0) continue;
+            // Skinned actors, unresolved geometry and over-limit instanced bakes stay unknown occupants, as on DX11.
             int meshIndex = -1; var variants = Array.Empty<object>();
-            if (known)
+            if (mesh != null && ((object[][])mesh[3]).Length != 0 && ((int[])mesh[2]).Length != 0)
             {
-                var mesh = RayMesh(model);
-                if (!meshIndices.TryGetValue(model, out meshIndex)) { meshIndex = meshes.Count; meshIndices[model] = meshIndex; meshes.Add(mesh); }
-                var parts = (object[][])mesh[3]; variants = new object[parts.Length];
-                for (int p = 0; p < parts.Length; p++)
-                {
-                    var part = parts[p]; var paths = (string[])((string[])part[4]).Clone();
-                    actor.Materials.TryGetValue((string)part[3], out var material);
-                    if (material?.Textures != null)
-                    {
-                        var change = material.Textures;
-                        if (change.ColorMetalFileName != null) paths[0] = change.ColorMetalFileName;
-                        if (change.NormalGlossFileName != null) paths[1] = change.NormalGlossFileName;
-                        if (change.ExtensionsFileName != null) paths[2] = change.ExtensionsFileName;
-                        if (change.AlphamaskFileName != null) paths[3] = change.AlphamaskFileName;
-                    }
-                    var tint = material?.Color?.ToVector3() ?? Vector3.One;
-                    var multiplier = new[] { tint.X, tint.Y, tint.Z, material?.Emissivity ?? 1f };
-                    var textures = new object[] { RayTexture(TextureCache.GetTexture(paths[0])), RayTexture(TextureCache.GetWorldNormal(paths[1])),
-                        RayTexture(TextureCache.GetWorldExtensions(paths[2])), RayTexture(TextureCache.GetWorldAlpha(paths[3])) };
-                    variants[p] = new object[] { part, multiplier, textures, Array.Empty<float>(), RayOptics(part) };
-                }
+                if (!meshIndices.TryGetValue(mesh, out meshIndex)) { meshIndex = meshes.Count; meshIndices[mesh] = meshIndex; meshes.Add(mesh); }
+                variants = RayVariants(actor, mesh);
             }
             var world = BuildFrameOf(actor).World; world.Translation -= center;
             instances.Add(new object[] { actor.Id, meshIndex, RayMatrix((Matrix)world), variants,

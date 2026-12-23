@@ -20,6 +20,7 @@ param(
     [switch]$MeshInstanceFade,
     [switch]$Postprocessing,
     [switch]$AnomalyParity,
+    [switch]$SeRt,
     [switch]$Reflex,
     [switch]$ReflexSettings,
     [switch]$ReflexResize,
@@ -59,6 +60,7 @@ if($MeshDecalCutout -and !$MeshDecalOverlap){throw 'MeshDecalCutout requires Mes
 if($MeshDecalOverlap -and !$MeshDecals){throw 'MeshDecalOverlap requires MeshDecals.'}
 if($GlassOverlap -and ($Transparency -or $AnomalyParity -or $LightingDiagnostics -or $Postprocessing -or $Asteroids -or $Planets)){throw 'GlassOverlap is an independent, quality-pinned scene; do not combine it with other camera/effect scenarios.'}
 if($MeshDecals -and ($GlassOverlap -or $Transparency -or $AnomalyParity -or $LightingDiagnostics -or $Postprocessing -or $Asteroids -or $Planets)){throw 'MeshDecals requires its independent pinned scene.'}
+if($SeRt -and ($GlassOverlap -or $MeshDecals -or $Reflex -or $AnomalyParity -or $Backend -ne 'Vulkan')){throw 'SeRt is an independent Vulkan scene; do not combine it with other fixtures.'}
 if($LightingDiagnostics -and !$AnomalyParity){throw 'LightingDiagnostics uses the controlled AnomalyParity camera/environment scenario.'}
 if($StaticLightingDiagnostics -and !$LightingDiagnostics){throw 'StaticLightingDiagnostics requires LightingDiagnostics.'}
 if($StockShadowFit -and !$StockShadowSchedule){throw 'StockShadowFit requires StockShadowSchedule and retained cascade ownership.'}
@@ -81,12 +83,17 @@ $builtPlugin = Join-Path $repository 'ClientPlugin/bin/Release/net48/Vulkan.dll'
 if(($GlassOverlap -or $MeshDecals) -and !(Test-Path -LiteralPath (Join-Path $repository 'Native/build/Release/se_vulkan_native.dll'))){throw 'Build the current native renderer before the isolated material fixture.'}
 & dotnet build (Join-Path $repository 'ClientPlugin/ClientPlugin.csproj') -c Release -p:RunPostBuildEvent=Never
 if ($LASTEXITCODE -ne 0) { throw 'Current managed renderer build failed.' }
-if ($AnomalyParity -or $Reflex) {
+if ($AnomalyParity -or $Reflex -or $SeRt) {
     $anomalyRoot = [IO.Path]::GetFullPath((Join-Path $repository '../Anomaly'))
     & dotnet build (Join-Path $anomalyRoot 'ClientPlugin/ClientPlugin.csproj') -c Release -m:1 -p:BuildInParallel=false -p:RunPostBuildEvent=Never
     if ($LASTEXITCODE -ne 0) { throw 'Current Anomaly build failed.' }
     $requiredNative=if($Reflex){'Native/build-reflex/Release/se_vulkan_native.dll'}else{'Native/build/Release/se_vulkan_native.dll'}
     if (!(Test-Path -LiteralPath (Join-Path $repository $requiredNative))) { throw 'Build the selected current native renderer before the fixture.' }
+}
+if($SeRt) {
+    $sertRoot=[IO.Path]::GetFullPath((Join-Path $repository '../SE-RT'))
+    & dotnet build (Join-Path $sertRoot 'ClientPlugin/ClientPlugin.csproj') -c Release -p:RunPostBuildEvent=Never
+    if($LASTEXITCODE -ne 0){throw 'Current SE-RT build failed.'}
 }
 if($Reflex) {
     $reflexRoot=[IO.Path]::GetFullPath((Join-Path $repository '../SE-Reflex'))
@@ -127,14 +134,14 @@ Copy-Item -LiteralPath (Join-Path $repository 'Vulkan.xml') -Destination (Join-P
 Copy-FixtureAssets (Join-Path $repository 'Assets') (Join-Path $vulkanLocal 'Assets')
 $anomalyId = ''
 $anomalySha = ''
-if ($AnomalyParity -or $GlassOverlap -or $MeshDecals -or $Reflex) {
+if ($AnomalyParity -or $GlassOverlap -or $MeshDecals -or $Reflex -or $SeRt) {
     $nativeBuild=if($Reflex){'Native/build-reflex'}else{'Native/build'}
     Copy-Item -LiteralPath (Join-Path $repository "$nativeBuild/Release/se_vulkan_native.dll") -Destination (Join-Path $vulkanLocal 'Assets/Native/win-x64/se_vulkan_native.dll')
     # Keep private native shader interfaces paired with this build, without
     # deploying either artifact into the normal asset directory.
     Copy-Item -Path (Join-Path $repository "$nativeBuild/shaders/*.spv") -Destination (Join-Path $vulkanLocal 'Assets/Shaders/Compiled')
 }
-if ($AnomalyParity -or $Reflex) {
+if ($AnomalyParity -or $Reflex -or $SeRt) {
     $anomalyLocal = Join-Path $edition 'Local/Anomaly'
     New-Item -ItemType Directory -Force -Path $anomalyLocal | Out-Null
     $anomalyBuilt = Join-Path $anomalyRoot 'ClientPlugin/bin/Release/net48'
@@ -161,6 +168,14 @@ if($Reflex) {
     }
     $reflexIds='<string>3B11A1D9-4C54-47DA-97D5-DCF60BBAFAA2</string><string>737958D2-DAE2-4649-AC09-BAE1C7925E15</string>'
 }
+$sertId=''
+if($SeRt) {
+    $sertLocal=Join-Path $edition 'Local/SERT';New-Item -ItemType Directory -Force -Path $sertLocal | Out-Null
+    Copy-Item -LiteralPath (Join-Path $sertRoot 'ClientPlugin/bin/Release/net48/SERT.dll') -Destination (Join-Path $sertLocal 'plugin.dll')
+    Copy-Item -LiteralPath (Join-Path $sertRoot 'SERT.xml') -Destination (Join-Path $sertLocal 'plugin.xml')
+    Copy-FixtureAssets (Join-Path $sertRoot 'Assets') (Join-Path $sertLocal 'Assets')
+    $sertId='<string>A32679E6-2B84-4E8F-B560-A84BC52F3286</string>'
+}
 $observerId = ''
 if ($ObserveD3D11) {
     $observerLocal = Join-Path $edition 'Local/D3D11DeviceObserver'
@@ -171,7 +186,7 @@ if ($ObserveD3D11) {
 $profile = Join-Path $edition 'Profiles/CreativeFixture.xml'
 @"
 <?xml version="1.0" encoding="utf-8"?>
-<Profile><Name>Isolated $Backend Creative fixture</Name><GitHub /><DevFolder /><Local><string>AE72EBB8-F4A8-4ADB-A400-19CC46FDAB79</string>$anomalyId$reflexIds<string>CreativeFixtureHarness.dll</string>$observerId</Local><Mods /></Profile>
+<Profile><Name>Isolated $Backend Creative fixture</Name><GitHub /><DevFolder /><Local><string>AE72EBB8-F4A8-4ADB-A400-19CC46FDAB79</string>$anomalyId$sertId$reflexIds<string>CreativeFixtureHarness.dll</string>$observerId</Local><Mods /></Profile>
 "@ | Set-Content -LiteralPath $profile -Encoding utf8
 @'
 <?xml version="1.0" encoding="utf-8"?>
@@ -224,6 +239,7 @@ $environmentChanges = @{
     SE_VULKAN_REFLEX_FIXTURE=([int]$Reflex.IsPresent).ToString()
     SE_VULKAN_POSTPROCESS_FIXTURE=([int]$Postprocessing.IsPresent).ToString()
     SE_VULKAN_ANOMALY_PARITY=([int]$AnomalyParity.IsPresent).ToString()
+    SE_VULKAN_SERT_FIXTURE=([int]$SeRt.IsPresent).ToString()
     SE_VULKAN_LIGHTING_DIAGNOSTICS=([int]$LightingDiagnostics.IsPresent).ToString()
     SE_VULKAN_GLASS_OVERLAP_FIXTURE=([int]$GlassOverlap.IsPresent).ToString()
     SE_VULKAN_MESH_INSTANCE_FADE=([int]$MeshInstanceFade.IsPresent).ToString()
