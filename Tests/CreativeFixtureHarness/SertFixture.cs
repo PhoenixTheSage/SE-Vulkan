@@ -92,6 +92,7 @@ public sealed partial class Plugin
         SertSet("ShadowDebugView", "Lighting");
     }
 
+    // Captures are queued for the render thread: never change a setting in the step that captures.
     void ExerciseSert(double seconds)
     {
         if (seconds < sertNext) return;
@@ -105,9 +106,23 @@ public sealed partial class Plugin
             case 5: SertWrite("sert-coverage"); Capture("sert-coverage"); sertNext = seconds + 3; break;
             case 6: SertSet("ShadowDebugView", "SelectedLightVisibility"); sertNext = seconds + 6; break;
             case 7: SertWrite("sert-light-visibility"); Capture("sert-light-visibility"); sertNext = seconds + 3; break;
-            case 8: SertSet("ShadowDebugView", "Lighting"); SertSet("Enabled", false); sertNext = seconds + 8; break;
-            case 9: SertWrite("sert-native-after"); Capture("sert-native-after"); sertNext = seconds + 8; break;
-            case 10:
+            case 8: SertSet("ShadowDebugView", "SampleValidity"); sertNext = seconds + 8; break;
+            case 9: SertWrite("sert-validity"); Capture("sert-validity"); sertNext = seconds + 3; break;
+            case 10: SertSet("ShadowDebugView", "DirectLighting"); sertNext = seconds + 8; break;
+            case 11: SertWrite("sert-direct"); Capture("sert-direct"); sertNext = seconds + 3; break;
+            case 12: SertSet("ShadowDebugView", "IndirectLighting"); sertNext = seconds + 8; break;
+            case 13: SertWrite("sert-indirect"); Capture("sert-indirect"); sertNext = seconds + 3; break;
+            case 14: SertSet("ShadowDebugView", "SelectedLightKind"); sertNext = seconds + 8; break;
+            case 15: SertWrite("sert-light-kind"); Capture("sert-light-kind"); sertNext = seconds + 3; break;
+            case 16: SertSet("ShadowDebugView", "BounceSources"); sertNext = seconds + 8; break;
+            case 17: SertWrite("sert-bounce-sources"); Capture("sert-bounce-sources"); sertNext = seconds + 3; break;
+            case 18: SertSet("RefinementAllowance", 0f); SertSet("ShadowDebugView", "DirectLighting"); sertNext = seconds + 8; break;
+            case 19: SertWrite("sert-direct-no-refine"); Capture("sert-direct-no-refine"); sertNext = seconds + 3; break;
+            case 20: SertSet("ShadowDebugView", "Lighting"); sertNext = seconds + 8; break;
+            case 21: SertWrite("sert-no-refine"); Capture("sert-no-refine"); sertNext = seconds + 3; break;
+            case 22: SertSet("Enabled", false); sertNext = seconds + 8; break;
+            case 23: SertWrite("sert-native-after"); Capture("sert-native-after"); sertNext = seconds + 8; break;
+            case 24:
                 var missing = captureNames.Where(name => !File.Exists(Path.Combine(reports, name + ".png"))).ToArray();
                 if (missing.Length != 0) { sertNext = seconds + 2; return; }
                 completed = true; completedAt = clock.Elapsed.TotalSeconds;
