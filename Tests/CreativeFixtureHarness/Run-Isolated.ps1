@@ -21,6 +21,7 @@ param(
     [switch]$Postprocessing,
     [switch]$AnomalyParity,
     [switch]$SeRt,
+    [switch]$SeRtMotion,
     [switch]$Reflex,
     [switch]$ReflexSettings,
     [switch]$ReflexResize,
@@ -60,6 +61,7 @@ if($MeshDecalCutout -and !$MeshDecalOverlap){throw 'MeshDecalCutout requires Mes
 if($MeshDecalOverlap -and !$MeshDecals){throw 'MeshDecalOverlap requires MeshDecals.'}
 if($GlassOverlap -and ($Transparency -or $AnomalyParity -or $LightingDiagnostics -or $Postprocessing -or $Asteroids -or $Planets)){throw 'GlassOverlap is an independent, quality-pinned scene; do not combine it with other camera/effect scenarios.'}
 if($MeshDecals -and ($GlassOverlap -or $Transparency -or $AnomalyParity -or $LightingDiagnostics -or $Postprocessing -or $Asteroids -or $Planets)){throw 'MeshDecals requires its independent pinned scene.'}
+if($SeRtMotion -and !$SeRt){throw 'SeRtMotion needs SeRt.'}
 if($SeRt -and ($GlassOverlap -or $MeshDecals -or $Reflex -or $AnomalyParity -or $Backend -ne 'Vulkan')){throw 'SeRt is an independent Vulkan scene; do not combine it with other fixtures.'}
 if($LightingDiagnostics -and !$AnomalyParity){throw 'LightingDiagnostics uses the controlled AnomalyParity camera/environment scenario.'}
 if($StaticLightingDiagnostics -and !$LightingDiagnostics){throw 'StaticLightingDiagnostics requires LightingDiagnostics.'}
@@ -239,7 +241,7 @@ $environmentChanges = @{
     SE_VULKAN_REFLEX_FIXTURE=([int]$Reflex.IsPresent).ToString()
     SE_VULKAN_POSTPROCESS_FIXTURE=([int]$Postprocessing.IsPresent).ToString()
     SE_VULKAN_ANOMALY_PARITY=([int]$AnomalyParity.IsPresent).ToString()
-    SE_VULKAN_SERT_FIXTURE=([int]$SeRt.IsPresent).ToString()
+    SE_VULKAN_SERT_FIXTURE=$(if($SeRtMotion){'motion'}else{([int]$SeRt.IsPresent).ToString()})
     SE_VULKAN_LIGHTING_DIAGNOSTICS=([int]$LightingDiagnostics.IsPresent).ToString()
     SE_VULKAN_GLASS_OVERLAP_FIXTURE=([int]$GlassOverlap.IsPresent).ToString()
     SE_VULKAN_MESH_INSTANCE_FADE=([int]$MeshInstanceFade.IsPresent).ToString()

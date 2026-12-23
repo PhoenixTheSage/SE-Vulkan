@@ -28,7 +28,11 @@ public sealed partial class Plugin
     MyCubeGrid sertRoom;
     static readonly Vector3D SertOrigin = new Vector3D(0, 40, 60);
 
-    void InitializeSert() => sertMode = Environment.GetEnvironmentVariable("SE_VULKAN_SERT_FIXTURE") == "1";
+    void InitializeSert()
+    {
+        string fixture = Environment.GetEnvironmentVariable("SE_VULKAN_SERT_FIXTURE");
+        sertMotion = fixture == "motion"; sertMode = sertMotion || fixture == "1";
+    }
 
     void SertSet(string name, object value)
     {
@@ -95,6 +99,7 @@ public sealed partial class Plugin
     // Captures are queued for the render thread: never change a setting in the step that captures.
     void ExerciseSert(double seconds)
     {
+        if (sertMotion) { ExerciseSertMotion(seconds); return; }
         if (seconds < sertNext) return;
         switch (sertStage)
         {
