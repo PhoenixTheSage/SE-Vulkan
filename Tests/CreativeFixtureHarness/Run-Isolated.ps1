@@ -22,6 +22,9 @@ param(
     [switch]$AnomalyParity,
     [switch]$SeRt,
     [switch]$SeRtMotion,
+    [string]$SeRtWorld,
+    [ValidateRange(640,7680)][int]$Width = 640,
+    [ValidateRange(480,4320)][int]$Height = 480,
     [switch]$Reflex,
     [switch]$ReflexSettings,
     [switch]$ReflexResize,
@@ -37,6 +40,7 @@ param(
     [switch]$StockShadowFit,
     [switch]$StockActorLods,
     [switch]$StockNewActorViews,
+    [switch]$NoValidation, # real frame rates: the validation layer slows a station to a few frames per second
     [switch]$PrepareOnly,
     [string]$LoadFixtureWorld,
     [string]$ValidationLayerPath,
@@ -62,6 +66,7 @@ if($MeshDecalOverlap -and !$MeshDecals){throw 'MeshDecalOverlap requires MeshDec
 if($GlassOverlap -and ($Transparency -or $AnomalyParity -or $LightingDiagnostics -or $Postprocessing -or $Asteroids -or $Planets)){throw 'GlassOverlap is an independent, quality-pinned scene; do not combine it with other camera/effect scenarios.'}
 if($MeshDecals -and ($GlassOverlap -or $Transparency -or $AnomalyParity -or $LightingDiagnostics -or $Postprocessing -or $Asteroids -or $Planets)){throw 'MeshDecals requires its independent pinned scene.'}
 if($SeRtMotion -and !$SeRt){throw 'SeRtMotion needs SeRt.'}
+if($SeRtWorld -and (!$SeRt -or $SeRtMotion -or $LoadFixtureWorld)){throw 'SeRtWorld needs SeRt and runs on its own.'}
 if($SeRt -and ($GlassOverlap -or $MeshDecals -or $Reflex -or $AnomalyParity -or $Backend -ne 'Vulkan')){throw 'SeRt is an independent Vulkan scene; do not combine it with other fixtures.'}
 if($LightingDiagnostics -and !$AnomalyParity){throw 'LightingDiagnostics uses the controlled AnomalyParity camera/environment scenario.'}
 if($StaticLightingDiagnostics -and !$LightingDiagnostics){throw 'StaticLightingDiagnostics requires LightingDiagnostics.'}
@@ -206,7 +211,7 @@ Copy-Item -LiteralPath (Join-Path $pulsarSource 'Legacy/config.xml') -Destinatio
 <item><Key>RefreshRate</Key><Value><Value xsi:type="xsd:string">60000</Value></Value></item>
 <item><Key>WindowMode</Key><Value><Value xsi:type="xsd:string">0</Value></Value></item>
 </dictionary></Data></MyObjectBuilder_ConfigData>
-'@ | Set-Content -LiteralPath (Join-Path $gameData 'SpaceEngineers.cfg') -Encoding utf8
+'@.Replace('">640<',"`">$Width<").Replace('">480<',"`">$Height<") | Set-Content -LiteralPath (Join-Path $gameData 'SpaceEngineers.cfg') -Encoding utf8
 if($Reflex) {
     $fixtureConfig=Join-Path $gameData 'SpaceEngineers.cfg'
     [xml]$fixtureXml=Get-Content -LiteralPath $fixtureConfig -Raw
@@ -231,7 +236,7 @@ if($LightingDiagnostics -or $GlassOverlap -or $MeshDecals) {
 }
 @"
 <?xml version="1.0" encoding="utf-8"?>
-<VulkanConfig><RequestedBackend>$Backend</RequestedBackend><EnableValidation>true</EnableValidation><RecoveryRequired>false</RecoveryRequired><RetryGeneration>0</RetryGeneration><LastFailure /></VulkanConfig>
+<VulkanConfig><RequestedBackend>$Backend</RequestedBackend><EnableValidation>$((!$NoValidation).ToString().ToLowerInvariant())</EnableValidation><RecoveryRequired>false</RecoveryRequired><RetryGeneration>0</RetryGeneration><LastFailure /></VulkanConfig>
 "@ | Set-Content -LiteralPath (Join-Path $gameData 'Storage/Vulkan.cfg') -Encoding utf8
 $gameData | Set-Content -LiteralPath (Join-Path $gameData '.se-vulkan-creative-fixture') -Encoding utf8
 if (!$ValidationLayerPath) { $ValidationLayerPath = Join-Path $repository 'Native/build/validation/Bin' }
@@ -241,7 +246,7 @@ $environmentChanges = @{
     SE_VULKAN_REFLEX_FIXTURE=([int]$Reflex.IsPresent).ToString()
     SE_VULKAN_POSTPROCESS_FIXTURE=([int]$Postprocessing.IsPresent).ToString()
     SE_VULKAN_ANOMALY_PARITY=([int]$AnomalyParity.IsPresent).ToString()
-    SE_VULKAN_SERT_FIXTURE=$(if($SeRtMotion){'motion'}else{([int]$SeRt.IsPresent).ToString()})
+    SE_VULKAN_SERT_FIXTURE=$(if($SeRtMotion){'motion'}elseif($SeRtWorld){'world'}else{([int]$SeRt.IsPresent).ToString()})
     SE_VULKAN_LIGHTING_DIAGNOSTICS=([int]$LightingDiagnostics.IsPresent).ToString()
     SE_VULKAN_GLASS_OVERLAP_FIXTURE=([int]$GlassOverlap.IsPresent).ToString()
     SE_VULKAN_MESH_INSTANCE_FADE=([int]$MeshInstanceFade.IsPresent).ToString()
@@ -270,6 +275,19 @@ $environmentChanges = @{
     SE_VULKAN_ASSET_DIR=(Join-Path $vulkanLocal 'Assets')
     VK_LAYER_PATH=$layerDirectory
     VK_LAYER_ENABLES='VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT'
+}
+if ($NoValidation) { $environmentChanges.Remove('VK_LAYER_ENABLES') }
+if ($SeRtWorld) {
+    # Copy the save (not its backups) into this run, rename and mark the copy; the source is only read.
+    $worldCopy = Join-Path $gameData 'FixtureBaseline'; New-Item -ItemType Directory -Force -Path $worldCopy | Out-Null
+    Get-ChildItem -LiteralPath $SeRtWorld -File | Copy-Item -Destination $worldCopy
+    foreach($file in 'Sandbox.sbc','Sandbox_config.sbc') {
+        $path = Join-Path $worldCopy $file; if(!(Test-Path -LiteralPath $path)){continue}
+        $text = [IO.File]::ReadAllText($path) -replace '<SessionName>[^<]*</SessionName>','<SessionName>SE-Vulkan Isolated Creative Fixture</SessionName>' -replace '<OnlineMode>[^<]*</OnlineMode>','<OnlineMode>OFFLINE</OnlineMode>' -replace '<AutoSaveInMinutes>[^<]*</AutoSaveInMinutes>','<AutoSaveInMinutes>0</AutoSaveInMinutes>'
+        [IO.File]::WriteAllText($path, $text)
+    }
+    'SE-Vulkan Isolated Creative Fixture' | Set-Content -LiteralPath (Join-Path $worldCopy '.se-vulkan-private-fixture-world') -Encoding ascii
+    $environmentChanges.SE_VULKAN_CREATIVE_LOAD_WORLD = $worldCopy
 }
 if ($LoadFixtureWorld) {
     $fixtureSource = [IO.Path]::GetFullPath($LoadFixtureWorld)

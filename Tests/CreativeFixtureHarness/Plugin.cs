@@ -293,6 +293,7 @@ public sealed partial class Plugin : IPlugin
 
     private void Restore()
     {
+        if (sertWorld) { RestoreSertWorld(); return; }
         if (!MySession.Static.CreativeMode || MySession.Static.Name != WorldName || !IsWithin(MySession.Static.CurrentPath, userData))
             throw new InvalidOperationException("Reloaded save is not the isolated Creative fixture.");
         platform = MyEntities.GetEntities().OfType<MyCubeGrid>().FirstOrDefault(grid => grid.DisplayName == "Vulkan large-grid platform");
@@ -624,7 +625,7 @@ public sealed partial class Plugin : IPlugin
         MyRenderProxy.TakeScreenshot(Vector2.One, Path.Combine(reports, name + ".png"), debug: false, ignoreSprites: false, showNotification: false);
         File.AppendAllText(Path.Combine(reports, "capture-requests.txt"), name + " " + DateTime.UtcNow.ToString("u") + "\n");
         File.AppendAllText(Path.Combine(reports, "capture-camera.txt"), name + "; camera=" + MySector.MainCamera.Position
-            + "; controller=" + MySession.Static.CameraController.GetType().FullName + "; astronaut=" + astronaut.PositionComp.GetPosition() + "\n");
+            + "; controller=" + MySession.Static.CameraController.GetType().FullName + "; astronaut=" + astronaut?.PositionComp.GetPosition() + "\n");
     }
     private void WriteFixture(string phase)
     {

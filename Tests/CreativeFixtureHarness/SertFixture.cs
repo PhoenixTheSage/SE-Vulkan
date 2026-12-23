@@ -31,7 +31,7 @@ public sealed partial class Plugin
     void InitializeSert()
     {
         string fixture = Environment.GetEnvironmentVariable("SE_VULKAN_SERT_FIXTURE");
-        sertMotion = fixture == "motion"; sertMode = sertMotion || fixture == "1";
+        sertMotion = fixture == "motion"; sertWorld = fixture == "world"; sertMode = sertMotion || sertWorld || fixture == "1";
     }
 
     void SertSet(string name, object value)
@@ -100,6 +100,7 @@ public sealed partial class Plugin
     void ExerciseSert(double seconds)
     {
         if (sertMotion) { ExerciseSertMotion(seconds); return; }
+        if (sertWorld) { ExerciseSertWorld(seconds); return; }
         if (seconds < sertNext) return;
         switch (sertStage)
         {

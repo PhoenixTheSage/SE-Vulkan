@@ -1,0 +1,136 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text;
+using System.Xml.Linq;
+using ClientPlugin.Bootstrap;
+using ClientPlugin.Diagnostics;
+using ClientPlugin.Rendering;
+using Sandbox;
+using Sandbox.Common.ObjectBuilders;
+using Sandbox.Definitions;
+using Sandbox.Engine.Utils;
+using Sandbox.Engine.Voxels;
+using Sandbox.Game.World.Generator;
+using Sandbox.Game.Entities;
+using Sandbox.Game.Entities.Blocks;
+using Sandbox.Game.Entities.Character;
+using Sandbox.Game.GameSystems;
+using Sandbox.Game.Gui;
+using Sandbox.Game.Screens;
+using Sandbox.Game.World;
+using Sandbox.Graphics.GUI;
+using SpaceEngineers.Game.Entities.Blocks;
+using SpaceEngineers.Game.EntityComponents.Renders;
+using VRage;
+using VRage.FileSystem;
+using VRage.Game;
+using VRage.Game.GUI.TextPanel;
+using VRage.Library.Utils;
+using VRage.ObjectBuilders;
+using VRage.Plugins;
+using VRage.Utils;
+using VRageMath;
+using VRageRender;
+using VRageRender.Messages;
+using Sandbox.Game.SessionComponents;
+
+namespace CreativeFixtureHarness;
+
+/// <summary>
+/// SE-RT in a real save (Run-Isolated -SeRt -SeRtWorld &lt;save folder&gt;): loads a private copy, looks from the saved
+/// spectator camera, then from inside the light of nearby lamps. The room scene is too small and too still to show
+/// scene limits or constant rebuilding. Writes SE-RT's report every second to sert-world.txt.
+/// </summary>
+public sealed partial class Plugin
+{
+    bool sertWorld;
+    int sertView = -1;
+    double sertSampled;
+#if NETFRAMEWORK
+    ThreadWatch sertWatch;
+#endif
+    MyLightingBlock[] sertLamps = Array.Empty<MyLightingBlock>();
+
+    void RestoreSertWorld()
+    {
+        if (MySession.Static.Name != WorldName || !IsWithin(MySession.Static.CurrentPath, userData)) throw new InvalidOperationException("The loaded save is not the private copy.");
+        sertAssembly = AppDomain.CurrentDomain.GetAssemblies().SingleOrDefault(a => a.GetName().Name == "SERT") ?? throw new InvalidOperationException("The SE-RT profile did not load SERT.");
+        sertConfig = sertAssembly.GetType("ClientPlugin.Config", true).GetField("Current").GetValue(null);
+        SertSet("Enabled", false); SertSet("HardwareAcceleration", true); SertSet("RayTracedShadows", true); SertSet("ShadowDebugView", "Lighting");
+        var position = MySpectator.Static.Position; var target = position + MySpectator.Static.Orientation.Forward * 10;
+        Camera(position, target);
+        sertLamps = MyEntities.GetEntities().OfType<MyCubeGrid>().SelectMany(g => g.GetFatBlocks().OfType<MyLightingBlock>())
+            .Where(l => l.IsWorking).OrderBy(l => Vector3D.DistanceSquared(l.PositionComp.GetPosition(), position)).ToArray();
+        File.WriteAllLines(Path.Combine(reports, "sert-lamps.txt"), sertLamps.Take(40).Select(l => l.CubeGrid.DisplayName + "; " + l.BlockDefinition.Id.SubtypeName + "; " +
+            Vector3D.Distance(l.PositionComp.GetPosition(), position).ToString("F1") + " m; range " + l.Radius + " reflector " + l.ReflectorRadius + "; intensity " + l.Intensity));
+        spawned = true; spawnedAt = clock.Elapsed.TotalSeconds;
+#if NETFRAMEWORK
+        sertWatch = new ThreadWatch(System.Threading.Thread.CurrentThread, MyRenderProxy.RenderThread.SystemThread, reports);
+#endif
+        Report("Private copy of the save loaded; " + sertLamps.Length + " working lamps.");
+    }
+
+    // Stands clear of a lamp and looks across its light, so blocks near it should cast visible shadows.
+    bool SertLampView(int index)
+    {
+        if (index >= sertLamps.Length) return false;
+        var lamp = sertLamps[index]; var at = lamp.PositionComp.GetPosition(); var best = at; double clear = 0; Vector3D look = default;
+        for (int i = 0; i < 26; ++i)
+        {
+            var d = Vector3D.Normalize(new Vector3D(i * 7 % 3 - 1, i / 3 % 3 - 1, i / 9 - 1) + new Vector3D(.01, .02, .03));
+            var hit = MyEntities.GetIntersectionWithLine(ref Line(at + d * .6, at + d * 9), null, null);
+            double free = hit.HasValue ? Vector3D.Distance(at, hit.Value.IntersectionPointInWorldSpace) : 9;
+            if (free > clear) { clear = free; best = at + d * Math.Max(.7, free * .8); look = at - d * 2; }
+        }
+        Camera(best, look); return true;
+    }
+    long SertFrames()
+    {
+#if NETFRAMEWORK
+        return sertWatch.Frames;
+#else
+        return -1;
+#endif
+    }
+    LineD sertLine;
+    ref LineD Line(Vector3D from, Vector3D to) { sertLine = new LineD(from, to); return ref sertLine; }
+
+    void ExerciseSertWorld(double seconds)
+    {
+#if NETFRAMEWORK
+        // The first view's frames, without SE-RT and once it draws.
+        sertWatch.Beat(); sertWatch.Sample(sertView >= 0 ? null : sertStage == 1 ? "native" : sertStage == 3 && seconds > sertNext - 8 ? "sert" : null); if (completed) sertWatch.Stop();
+#endif
+        if (seconds >= sertSampled) { sertSampled = seconds + 1; File.AppendAllText(Path.Combine(reports, "sert-world.txt"), "=== " + seconds.ToString("F1") + " stage " + sertStage + " frames " + SertFrames() + "\n" + SertReport() + "\n\n"); }
+        if (seconds < sertNext) return;
+        string view = sertView < 0 ? "saved" : "lamp" + sertView;
+        switch (sertStage)
+        {
+            case 0: sertNext = seconds + (sertView < 0 ? 15 : 3); break;
+            case 1: Capture(view + "-native"); sertNext = seconds + 2; break;
+            case 2: SertSet("Enabled", true); sertNext = seconds + (sertView < 0 ? 25 : 8); break;
+            case 3: Capture(view + "-sert"); sertNext = seconds + 2; break;
+            case 4: SertSet("ShadowDebugView", "SelectedLightVisibility"); sertNext = seconds + 2; break;
+            case 5: Capture(view + "-visibility"); sertNext = seconds + 2; break;
+            case 6: SertSet("ShadowDebugView", "SampleValidity"); sertNext = seconds + 2; break;
+            case 7: Capture(view + "-validity"); sertNext = seconds + 2; break;
+            case 8: SertSet("ShadowDebugView", "DirectLighting"); sertNext = seconds + 3; break;
+            case 9: Capture(view + "-direct"); sertNext = seconds + 2; break;
+            case 10:
+                SertSet("ShadowDebugView", "Lighting"); SertSet("Enabled", false);
+                if (++sertView < 3 && SertLampView(sertView * 3)) { sertStage = 0; sertNext = seconds + 1; return; }
+                sertNext = seconds + 2; break;
+            case 11:
+                if (captureNames.Any(name => !File.Exists(Path.Combine(reports, name + ".png")))) { sertNext = seconds + 2; return; }
+                completed = true; completedAt = clock.Elapsed.TotalSeconds;
+                File.WriteAllText(Path.Combine(reports, "fixture-completed.txt"), DateTime.UtcNow.ToString("u"));
+                break;
+        }
+        sertStage++;
+    }
+}

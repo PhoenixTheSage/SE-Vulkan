@@ -21,7 +21,10 @@ partial class Program
             EntryPoint=profile==0?"__vertex_shader":profile==1?"__pixel_shader":"__compute_shader",Profile=profile==0?"vs_5_0":profile==1?"ps_5_0":profile==4?"cs_6_5":"cs_5_0",
             ContentDirectory=shaders,IncludeDirectories=new List<string>{Path.GetDirectoryName(path)!,shaders}}).SpirvPath));
         var hostType=sert.GetType("SERT.Integration.AnomalyHost",true)!;var host=Activator.CreateInstance(hostType,new object[]{(Func<string,int,byte[]>)Compile})!;
-        var softwareType=sert.GetType("SERT.Rendering.SoftwareVulkan",true)!;var software=Activator.CreateInstance(softwareType,host,(Func<string>)(()=>assets),false,false)!;
+        var softwareType=sert.GetType("SERT.Rendering.SoftwareVulkan",true)!;
+        // Tiny pieces, so even this small scene arrives over several frames as a station does.
+        softwareType.GetField("stagePiece",System.Reflection.BindingFlags.Static|System.Reflection.BindingFlags.NonPublic)!.SetValue(null,4096L);softwareType.GetField("stageBytes",System.Reflection.BindingFlags.Static|System.Reflection.BindingFlags.NonPublic)!.SetValue(null,8192L);
+        var software=Activator.CreateInstance(softwareType,host,(Func<string>)(()=>assets),false,false)!;
         var settingsType=sert.GetType("SERT.Core.ShadowSettings",true)!;var debugType=sert.GetType("SERT.Core.ShadowDebugView",true)!;
         void View(string name){var s=settingsType.GetProperty("Default")!.GetValue(null)!;settingsType.GetField("DebugView")!.SetValue(s,Enum.Parse(debugType,name));softwareType.GetMethod("SetShadowSettings")!.Invoke(software,new[]{s});}
         var assembler=sert.GetType("SERT.Core.SceneAssembler",true)!;var capture=typeof(VulkanScene).GetMethod("CaptureRayScene",BindingFlags.Instance|BindingFlags.NonPublic)!;

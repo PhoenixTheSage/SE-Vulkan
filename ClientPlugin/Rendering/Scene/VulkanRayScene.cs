@@ -16,7 +16,7 @@ namespace ClientPlugin.Rendering.Scene;
 /// mesh {revision, float[16/vertex] position/normal/uv/bones/weights, int[] indices, part[], voxel};
 /// part {start, count, baseVertex, material, paths[4], technique[, scales]};
 /// instance {actor id, mesh (-1 unknown), camera-relative row-major world, variant[], camera-relative bounds};
-/// variant {part, colour*emissivity[4], textures[4], bones, optics};
+/// variant {part, colour*emissivity[4], textures[4], bones, optics, texture paths[4]};
 /// light 16 floats {position, range, colour, falloff, direction, cone, kind, id bits, diffuse, gloss}.
 /// Texture handles are renderer texture ids, boxed once so tenants can compare them by reference.
 /// Instanced actors (grid cube cells, generic instance buffers, static groups) are one instance over a mesh that
@@ -34,6 +34,40 @@ public sealed partial class VulkanScene
     readonly ConditionalWeakTable<VulkanModel, object[]> rayMeshes = new();
     readonly ConditionalWeakTable<ActorData, RayInstancedCache> rayInstanced = new();
     readonly Dictionary<ulong, object> rayTextures = new();
+    // What each captured actor resolved to. Looking every texture up again for a station takes over 10 ms a frame, so an
+    // unchanged actor keeps its records (the same objects, which tells tenants nothing changed). When some texture loads or
+    // is replaced, and for glass, actors are checked again over the next few frames rather than all at once.
+    const uint RayCheckInterval = 16;
+    Dictionary<uint, RayActor> rayActors = new(), rayActorsNext = new();
+    uint rayCapture;
+
+    sealed class RayActor
+    {
+        public VulkanModel Model; public object[] Mesh, Variants, VariantMesh; public RayInstancedCache Instanced;
+        public uint Materials; public long Textures; public bool Glass;
+    }
+    object[] RayRecords(ActorData actor, object[] mesh, RayActor entry)
+    {
+        entry.Mesh = mesh; long generation = TextureCache.Generation;
+        bool same = ReferenceEquals(entry.VariantMesh, mesh) && entry.Materials == actor.MaterialRevision;
+        if (same && (!entry.Glass && entry.Textures == generation || (rayCapture + actor.Id) % RayCheckInterval != 0)) return entry.Variants;
+        var variants = RayVariants(actor, mesh); entry.Textures = generation;
+        if (same && SameRecords(variants, entry.Variants)) return entry.Variants;
+        entry.VariantMesh = mesh; entry.Materials = actor.MaterialRevision; entry.Glass = Array.Exists(variants, v => ((object[])v)[4] != null);
+        return entry.Variants = variants;
+    }
+    // Part, multiplier and paths follow from the mesh and the actor's materials; textures and glass optics can change on their own.
+    static bool SameRecords(object[] a, object[] b)
+    {
+        for (int p = 0; p < a.Length; p++)
+        {
+            var x = (object[])a[p]; var y = (object[])b[p]; var s = (object[])x[2]; var t = (object[])y[2];
+            for (int i = 0; i < 4; i++) if (!Equals(s[i], t[i])) return false;
+            var o = (object[])x[4]; var q = (object[])y[4]; if (o == null != (q == null)) return false;
+            if (o != null && ((uint)o[4] != (uint)q[4] || !Equals(o[2], q[2]) || (bool)o[5] != (bool)q[5])) return false;
+        }
+        return true;
+    }
 
     sealed class RayInstancedCache
     {
@@ -83,7 +117,7 @@ public sealed partial class VulkanScene
     /// space. Parts stay contiguous (part-major), so the part list matches the model's and variants resolve the same.
     /// Returns null (unknown coverage) when the actor has no instance source or the bake is over the vertex limit.
     /// </summary>
-    object[] RayInstancedMesh(ActorData actor, VulkanModel model, out BoundingBox localBounds)
+    object[] RayInstancedMesh(ActorData actor, VulkanModel model, RayActor entry, out BoundingBox localBounds)
     {
         localBounds = BoundingBox.CreateInvalid();
         object source; uint revision = 0; int start = 0, count; InstanceBuffer buffer = null;
@@ -96,9 +130,11 @@ public sealed partial class VulkanScene
             count = (int)Math.Max(0, Math.Min((long)available - start, Math.Max(0, actor.InstanceCount)));
         }
         else return null;
-        if (rayInstanced.TryGetValue(actor, out var cached) && ReferenceEquals(cached.Source, source) && cached.Revision == revision &&
+        // The entry spares the table's lock; the table keeps a bake for an actor that leaves and returns.
+        var cached = entry.Instanced; if (cached == null) rayInstanced.TryGetValue(actor, out cached);
+        if (cached != null && ReferenceEquals(cached.Source, source) && cached.Revision == revision &&
             cached.Start == start && cached.Count == count && ReferenceEquals(cached.Model, model))
-        { localBounds = cached.Bounds; return cached.Mesh; }
+        { entry.Instanced = cached; localBounds = cached.Bounds; return cached.Mesh; }
         var matrices = new List<Matrix>(count);
         for (int i = 0; i < count; i++)
         {
@@ -154,7 +190,7 @@ public sealed partial class VulkanScene
             mesh = new object[] { Interlocked.Increment(ref rayMeshRevision), vertices, indices, parts, false };
         }
         rayInstanced.Remove(actor);
-        rayInstanced.Add(actor, new RayInstancedCache { Source = source, Revision = revision, Start = start, Count = count, Model = model, Mesh = mesh, Bounds = localBounds });
+        rayInstanced.Add(actor, entry.Instanced = new RayInstancedCache { Source = source, Revision = revision, Start = start, Count = count, Model = model, Mesh = mesh, Bounds = localBounds });
         return mesh;
     }
 
@@ -177,7 +213,7 @@ public sealed partial class VulkanScene
             var multiplier = new[] { tint.X, tint.Y, tint.Z, material?.Emissivity ?? 1f };
             var textures = new object[] { RayTexture(TextureCache.GetTexture(paths[0])), RayTexture(TextureCache.GetWorldNormal(paths[1])),
                 RayTexture(TextureCache.GetWorldExtensions(paths[2])), RayTexture(TextureCache.GetWorldAlpha(paths[3])) };
-            variants[p] = new object[] { part, multiplier, textures, Array.Empty<float>(), RayOptics(part) };
+            variants[p] = new object[] { part, multiplier, textures, Array.Empty<float>(), RayOptics(part), paths };
         }
         return variants;
     }
@@ -209,10 +245,12 @@ public sealed partial class VulkanScene
     internal object[] CaptureRayScene()
     {
         var center = FrameView.CameraPosition;
-        var meshes = new List<object[]>(); var meshIndices = new Dictionary<object[], int>(); var instances = new List<object[]>();
+        var meshes = new List<object[]>(); var meshIndices = new Dictionary<object[], int>(); var instances = new List<object[]>(rayActors.Count);
+        rayCapture++; rayActorsNext.Clear();
         foreach (var actor in buildActors.Values)
         {
-            if (actor.Actor == null || BuildFrameOf(actor).Destroyed || !BuildFrameOf(actor).Visible) continue;
+            if (actor.Actor == null) continue;
+            var actorFrame = BuildFrameOf(actor); if (actorFrame.Destroyed || !actorFrame.Visible) continue;
             var model = actor.RenderModel ?? actor.Model;
             // Light and other model-less actors are not render geometry (DX11 enumerates renderable components only).
             if (model == null) continue;
@@ -221,14 +259,17 @@ public sealed partial class VulkanScene
             bool instanced = actor.StaticInstances != null || actor.InstanceBuffer != uint.MaxValue;
             // The actor's world AABB, as DX11 InRange uses; before its first update fall back to the (baked) model bounds.
             // The scene's own box (the game's WorldAabb is refreshed by its updater a frame later, outside the actor frames).
-            var bounds = BuildFrameOf(actor).Bounds;
+            var bounds = actorFrame.Bounds;
             bool frameBounds = bounds.Valid && bounds.Size.LengthSquared() > 0;
             if (frameBounds && bounds.DistanceSquared(center) > RayRange * RayRange) continue;
+            if (!rayActors.TryGetValue(actor.Id, out var known)) known = new RayActor();
+            rayActorsNext[actor.Id] = known;
             object[] mesh = null; var instancedBounds = BoundingBox.CreateInvalid();
             if (usable && actor.SkinMatrices == null)
-                mesh = instanced ? RayInstancedMesh(actor, model, out instancedBounds) : RayMesh(model);
+                mesh = instanced ? RayInstancedMesh(actor, model, known, out instancedBounds) : ReferenceEquals(known.Model, model) && known.Mesh != null ? known.Mesh : RayMesh(model);
+            if (instanced || !ReferenceEquals(known.Model, model)) { known.Model = instanced ? null : model; known.Mesh = null; }
             if (!frameBounds)
-                bounds = ((BoundingBoxD)(instanced && instancedBounds.Min.X <= instancedBounds.Max.X ? instancedBounds : model.Bounds)).TransformFast(BuildFrameOf(actor).World);
+                bounds = ((BoundingBoxD)(instanced && instancedBounds.Min.X <= instancedBounds.Max.X ? instancedBounds : model.Bounds)).TransformFast(actorFrame.World);
             if (!bounds.Valid || bounds.DistanceSquared(center) > RayRange * RayRange) continue;
             // Every instance dithered (a projection) or none live: no geometry, and not an unknown occupant.
             if (instanced && mesh != null && ((int[])mesh[2]).Length == 0) continue;
@@ -237,13 +278,15 @@ public sealed partial class VulkanScene
             if (mesh != null && ((object[][])mesh[3]).Length != 0 && ((int[])mesh[2]).Length != 0)
             {
                 if (!meshIndices.TryGetValue(mesh, out meshIndex)) { meshIndex = meshes.Count; meshIndices[mesh] = meshIndex; meshes.Add(mesh); }
-                variants = RayVariants(actor, mesh);
+                variants = RayRecords(actor, mesh, known);
             }
-            var world = BuildFrameOf(actor).World; world.Translation -= center;
+            var world = actorFrame.World; world.Translation -= center;
             instances.Add(new object[] { actor.Id, meshIndex, RayMatrix((Matrix)world), variants,
                 new[] { (float)(bounds.Min.X - center.X), (float)(bounds.Min.Y - center.Y), (float)(bounds.Min.Z - center.Z),
                     (float)(bounds.Max.X - center.X), (float)(bounds.Max.Y - center.Y), (float)(bounds.Max.Z - center.Z) } });
         }
+        // Actors out of range drop their records with their meshes.
+        (rayActors, rayActorsNext) = (rayActorsNext, rayActors); rayActorsNext.Clear();
         var lightValues = new List<float>(); var origins = new List<float>(); var cookies = new List<object[]>();
         var lightFrame = buildLights;
         for (int i = 0; i < lightFrame.Count; i++)
