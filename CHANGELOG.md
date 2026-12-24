@@ -6,6 +6,10 @@
 
 - Fix an access violation at exit after DLSS had run: the driver's NGX device shutdown damaged the Vulkan device object before it was destroyed.
 
+- `sevk_restart_guest_history` drops temporal history for the open frame only. Anomaly uses it when a pack first requests a temporal product, which used to cost two frames of history on Vulkan and one on DX11.
+
+- Publishing the compiled stock shader catalog retries for about 1.3 seconds when Windows refuses the folder rename because another program briefly holds a file in it open. A single refusal used to discard the whole compile.
+
 ## 1.12.0 — 2026-12-21
 
 - Shorter shader staging paths on Windows. DXC cannot open paths of 258 characters or more, and every staged include sits under `%TEMP%\sevk\<cache>\<folder>\<job>\rootN\`. Job and snapshot folders were `Jobs\<32-digit guid>` and `Snapshots\<32-digit guid>`; they are now `j\<process>-<n>` and `s\<process>-<n>`, about 28 characters shorter. With Anomaly's cache layout an owned-stage include reached 262 characters under the default `%TEMP%` (the HDR tenant grade failed to compile in GuestDepthGpuTests), and a player with a longer user name or `TEMP` path could hit it in game. Together with Anomaly's 16-digit cache folders the same include is now about 186 characters. `rootN/` stays, because cached shader metadata records it. ShaderCompilerTests builds again (it lacked the voxel indexed adapter sources) and passes 48 checks.

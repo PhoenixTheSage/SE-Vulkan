@@ -18,6 +18,20 @@ foreach (string relative in new[] { "catalog.xml.gz", "coverage.xml", "Extra/man
     Directory.CreateDirectory(Path.GetDirectoryName(target));
     File.Copy(Path.Combine(shippedFull, relative), target);
 }
+// A folder with an open file cannot be renamed; publishing waits out a brief hold and reports a lasting one.
+{
+    var publish = typeof(StockShaderCatalogBuilder).GetMethod("Publish", BindingFlags.NonPublic | BindingFlags.Static).CreateDelegate<Action<string, string>>();
+    string from = Path.Combine(work, "HeldFrom"), to = Path.Combine(work, "HeldTo"), file = Path.Combine(from, "module.spv");
+    Directory.CreateDirectory(from); File.WriteAllText(file, "module");
+    bool Refused(Action move) { try { move(); return false; } catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return true; } }
+    var hold = File.OpenRead(file);
+    if (!Refused(() => Directory.Move(from, to))) throw new Exception("The held folder was expected to refuse a plain rename.");
+    if (!Refused(() => publish(from, to)) || !File.Exists(file)) throw new Exception("A lasting hold must be reported and keep the build.");
+    var release = Task.Run(() => { Thread.Sleep(150); hold.Dispose(); });
+    publish(from, to); release.Wait();
+    if (!File.Exists(Path.Combine(to, "module.spv")) || Directory.Exists(from)) throw new Exception("The catalog was not published after a brief hold.");
+    Console.WriteLine("Publishing survives a brief hold and reports a lasting one");
+}
 var timing = Stopwatch.StartNew();
 string root = StockShaderCatalogBuilder.Ensure(manifestsOnly, content, Path.Combine(work, "UserData"), Console.WriteLine);
 Console.WriteLine($"Built {root} in {timing.Elapsed.TotalSeconds:F0} s");

@@ -606,6 +606,17 @@ void guest_refresh_frame() {
     guest.frame.pad0 = std::bit_cast<float>(extras.frame_index);
 }
 
+// Drops history for the open frame only. A consumer that starts mid-frame cannot use what earlier frames left, but
+// this frame's camera was captured normally, so the next frame may use it. sevk_invalidate_guest_history also drops
+// the next frame. The published values equal those of a frame without a predecessor, as on DX11.
+void guest_restart_history() {
+    if(!recording || !guest.resources_open)throw std::runtime_error("guest history restart requires the open frame callback");
+    guest_refresh_frame();
+    guest.frame.history_valid=0;guest.frame.safety_scale=1.f;
+    std::memcpy(guest.frame.prev_view_proj,guest.frame.view_proj,64);
+    std::memset(guest.frame.camera_delta,0,12);
+}
+
 void guest_frame_environment(const SevkGuestEnvironment& input) {
     if(!recording || !guest.resources_open)throw std::runtime_error("guest environment requires the open frame callback");
     guest_refresh_frame();

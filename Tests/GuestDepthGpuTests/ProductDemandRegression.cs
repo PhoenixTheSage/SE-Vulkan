@@ -53,14 +53,18 @@ partial class Program
         }
         Check(!GuestBridge.SetProductDemand(GuestBridge.ResourceEpoch+1,0,0),"managed boundary rejects stale device epoch");
         var before=Executions();
+        double turn=0;byte[] startFrame=null;
         for(int frame=0;frame<10;frame++)
         {
             bool enabled=(frame%5)>=1 && (frame%5)<=3;
+            // Turn between the enabled frames, so the previous and current matrices differ.
+            if(enabled)turn+=.02;
+            var viewProjection=MatrixD.CreateRotationY(turn)*projection;
             Call("Buffers.BufferCatalog","SetConsumerDemand","fixture.native-stage",enabled?
                 new[]{"velocity","linearDepth","hiZ","historyColor","historyDepth","reactiveMask","litMips"}:Array.Empty<string>());
             backend.BeginPacketCollection();
-            backend.QueueWorld(WorldConstants.Frame(backend.WorldFrameLayout,MatrixD.Identity,projection,64,64,light),NativeBackend.MatrixValues(projection),NativeBackend.MatrixValues(MatrixD.Invert(projection)));
-            Check(backend.BeginFrame(projection,Vector3.Forward,Vector3.One,Vector3.Zero,Color.Black),"demand frame begins "+frame);
+            backend.QueueWorld(WorldConstants.Frame(backend.WorldFrameLayout,MatrixD.Identity,projection,64,64,light),NativeBackend.MatrixValues(viewProjection),NativeBackend.MatrixValues(MatrixD.Invert(viewProjection)));
+            Check(backend.BeginFrame(viewProjection,Vector3.Forward,Vector3.One,Vector3.Zero,Color.Black),"demand frame begins "+frame);
             if(!legacy && frame%5==0)
             {
                 GuestBridge.Reset();var fallback=GuestBridge.ProductDemandState();
@@ -106,6 +110,20 @@ partial class Program
             for(int i=0;i<products.Length-1;i++)Check(after[i]-before[i]==(enabled?1UL:0UL),products[i]+" execution demand="+enabled+" frame="+frame);
             Check((Call("Buffers.BufferCatalog","Active","litMips")!=null)==enabled,"mip-chain publication follows demand");
             if(frame%5==1)Check(Call("Backend.GuestFrame","get_History") is false,"first resumed frame rejects old temporal history");
+            // A demand start costs exactly the frame it happens in, as on DX11. The preserved older library loses one more.
+            var packet=new byte[344];Check((bool)Call("Backend.GuestFrame","TryCopy",packet),"frame packet available "+frame);
+            var native=new byte[344];Check(GuestBridge.TryGetFrame(native) && native.AsSpan(20,4).SequenceEqual(packet.AsSpan(20,4)) && native.AsSpan(200,64).SequenceEqual(packet.AsSpan(200,64)),"native and managed history agree "+frame);
+            if(!legacy && frame%5==1)
+            {
+                startFrame=packet;
+                Check(packet.AsSpan(136,64).SequenceEqual(packet.AsSpan(200,64)),"demand start publishes the current matrix as previous");
+            }
+            if(!legacy && frame%5==2)
+            {
+                Check(Call("Backend.GuestFrame","get_History") is true,"second demanded frame has valid temporal history");
+                Check(packet.AsSpan(200,64).SequenceEqual(startFrame.AsSpan(136,64)) && !packet.AsSpan(136,64).SequenceEqual(packet.AsSpan(200,64)),"second demanded frame reprojects from the first one's camera");
+                Check((ulong)core.GetType("ClientPlugin.Backend.GuestBridgeClient",true).GetField("colorHistoryImage",flags).GetValue(null)!=0,"second demanded frame reads the first one's color");
+            }
             if(frame%5==3)Check(Call("Backend.GuestFrame","get_History") is true,"continuous demand recovers valid temporal history");
             if(!enabled)
                 foreach(string name in new[]{"velocity","linearDepth","hiZ","historyColor","historyDepth","reactiveMask","litMips"})

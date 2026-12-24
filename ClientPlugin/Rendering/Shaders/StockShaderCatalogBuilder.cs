@@ -57,7 +57,7 @@ public static class StockShaderCatalogBuilder
                 int count = Build(shipped, Path.GetFullPath(contentDirectory), work, cache);
                 File.WriteAllText(Path.Combine(work, MarkerName), identity);
                 if (Directory.Exists(final)) Directory.Delete(final, true);
-                Directory.Move(work, final);
+                Publish(work, final);
                 report?.Invoke($"Stock shader catalog: compiled {count} modules from the installed game in {timing.ElapsedMilliseconds} ms");
             }
             finally
@@ -69,6 +69,17 @@ public static class StockShaderCatalogBuilder
             foreach (string old in Directory.EnumerateDirectories(catalogs))
                 if (!string.Equals(Path.GetFullPath(old), Path.GetFullPath(final), StringComparison.OrdinalIgnoreCase)) TryDelete(old);
             return final;
+        }
+    }
+
+    // Windows refuses to rename a folder while another program (a virus scanner, an indexer) has a file in it open.
+    // Such holds are brief, and giving up would discard the whole compile.
+    internal static void Publish(string work, string final)
+    {
+        for (int delay = 10; ; delay *= 2)
+        {
+            try { Directory.Move(work, final); return; }
+            catch (Exception error) when ((error is IOException || error is UnauthorizedAccessException) && delay <= 640) { Thread.Sleep(delay); }
         }
     }
 

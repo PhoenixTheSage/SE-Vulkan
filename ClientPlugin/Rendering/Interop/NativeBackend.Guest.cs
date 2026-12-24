@@ -302,6 +302,19 @@ public sealed partial class NativeBackend
         finally { Marshal.FreeHGlobal(native); }
     }
 
+    static GuestDropFn guestRestart;
+    static bool guestRestartMissing;
+
+    // False on a native library without the export; the caller then invalidates instead.
+    internal bool RestartGuestHistory()
+    {
+        if (context == IntPtr.Zero || guestRestartMissing) return false;
+        try { guestRestart ??= Marshal.GetDelegateForFunctionPointer<GuestDropFn>(GetSymbol("sevk_restart_guest_history")); }
+        catch (EntryPointNotFoundException) { guestRestartMissing = true; return false; }
+        Check(guestRestart(context), context);
+        return true;
+    }
+
     internal void InvalidateGuestHistory()
     {
         if (context == IntPtr.Zero) return;

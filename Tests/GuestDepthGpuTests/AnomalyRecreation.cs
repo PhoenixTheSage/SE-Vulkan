@@ -109,6 +109,10 @@ partial class Program
         Call("Shaders.VolumetricMediumRegistry","RequestRenderer",id,false);Call("Shaders.VolumetricMediumRegistry","SetEnabled",id,false);Call("Buffers.BufferCatalog","UnregisterLifetime","fixture.epoch");
         int packChecks=RealPackVolumes(core,root,assets,backend,Frame);checks+=packChecks;
         checks+=SnapshotRegression(core,assets,output,backend,library,projection,light);
+        // The owner regressions read owned products directly. Declare them as
+        // the focused lane does; the volume and pack checks above run on their
+        // own demand.
+        Call("Buffers.BufferCatalog","SetConsumerDemand","fixture.native-stage",new[]{"velocity","linearDepth","hiZ","historyColor","historyDepth","reactiveMask"});
         checks+=StageBindingFacadeContracts(core);
         checks+=EarlyOwnedRegression(core,assets,output,backend,projection,light);
         checks+=OwnedStageRegression(core,assets,output,backend,projection,light);

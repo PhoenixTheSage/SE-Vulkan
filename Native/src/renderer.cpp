@@ -3601,6 +3601,7 @@ int32_t SEVK_CALL sevk_set_render_fraction(void* ctx,float fraction){
     return call_deferrable(ctx,[fraction](Renderer& r){if(r.recording || !std::isfinite(fraction) || fraction<.25f || fraction>1)throw std::runtime_error("invalid world render fraction");r.render_fraction=fraction;return 0;});
 }
 int32_t SEVK_CALL sevk_set_view_clip(void* ctx,float far_plane){return call_deferrable(ctx,[far_plane](Renderer& r){if(!std::isfinite(far_plane)||far_plane<1)throw std::runtime_error("invalid view clip");r.view_far=far_plane;return 0;});}
+int32_t SEVK_CALL sevk_restart_guest_history(void* ctx){return call(ctx,[](Renderer& r){r.guest_restart_history();return 0;});}
 int32_t SEVK_CALL sevk_invalidate_guest_history(void* ctx){return call(ctx,[&](Renderer& r){r.guest.have_prev=false;r.guest.frame.history_valid=0;r.jitter.reset=true;return 0;});}
 // Temporal jitter owner state: pixel x/y, clip x/y, active, phase count, sequence index, frames. force=1 runs it without an upscaler (diagnostics).
 int32_t SEVK_CALL sevk_set_timing_reports(void* ctx,uint32_t active){return call(ctx,[&](Renderer& r){if(active>1)throw std::runtime_error("invalid timing report state");r.set_timing_reports(active!=0);return 0;});}

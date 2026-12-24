@@ -683,6 +683,9 @@ typedef struct SevkGuestFrame {
 SEVK_API int32_t SEVK_CALL sevk_get_guest_frame(void* ctx, SevkGuestFrame* frame);
 SEVK_API int32_t SEVK_CALL sevk_set_view_clip(void* ctx, float far_plane);
 SEVK_API int32_t SEVK_CALL sevk_invalidate_guest_history(void* ctx);
+/* Drops history for the open frame only; the next frame may use this one.
+ * Valid inside the frame callback. For a temporal consumer that starts now. */
+SEVK_API int32_t SEVK_CALL sevk_restart_guest_history(void* ctx);
 SEVK_API int32_t SEVK_CALL sevk_set_display_flags(void* ctx, uint32_t flags);
 /* Upscale slot owner from Anomaly ClaimUpscale. Empty releases the slot.
  * se-dlss evaluates the AfterTonemap image. Other ids leave stock compose. */

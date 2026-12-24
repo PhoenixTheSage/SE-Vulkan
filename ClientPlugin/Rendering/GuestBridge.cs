@@ -188,6 +188,9 @@ public static class GuestBridge
 
     public static void InvalidateHistory() => current?.InvalidateGuestHistory();
 
+    /// <summary>Drops temporal history for the open frame only. False when the native library cannot.</summary>
+    public static bool RestartHistory() => current?.RestartGuestHistory() is true;
+
     /// <summary>
     /// True when the renderer takes pack-owned upscalers and reports per-frame upscale completion in guest frame
     /// service bit 128 (Anomaly upscale-slot contract).
