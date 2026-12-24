@@ -49,6 +49,9 @@ namespace CreativeFixtureHarness;
 public sealed partial class Plugin
 {
     bool sertWorld;
+    // Opt-in: suspending the launch thread to read its stack froze about one run in three.
+    static readonly bool sertProfile = Environment.GetEnvironmentVariable("SE_VULKAN_SERT_PROFILE") == "1";
+    static readonly bool sertDebugViews = Environment.GetEnvironmentVariable("SE_VULKAN_SERT_DEBUG_VIEWS") == "1";
     int sertView = -1;
     double sertSampled;
 #if NETFRAMEWORK
@@ -104,17 +107,18 @@ public sealed partial class Plugin
     {
 #if NETFRAMEWORK
         // The first view's frames, without SE-RT and once it draws.
-        sertWatch.Beat(); sertWatch.Sample(sertView >= 0 ? null : sertStage == 1 ? "native" : sertStage == 3 && seconds > sertNext - 8 ? "sert" : null); if (completed) sertWatch.Stop();
+        sertWatch.Beat(); sertWatch.Sample(!sertProfile || sertCosts || sertView >= 0 ? null : sertStage == 1 ? "native" : sertStage == 3 && seconds > sertNext - 8 ? "sert" : null); if (completed) sertWatch.Stop();
 #endif
         if (seconds >= sertSampled) { sertSampled = seconds + 1; File.AppendAllText(Path.Combine(reports, "sert-world.txt"), "=== " + seconds.ToString("F1") + " stage " + sertStage + " frames " + SertFrames() + "\n" + SertReport() + "\n\n"); }
+        if (sertCosts) { MeasureSertPasses(seconds); return; }
         if (seconds < sertNext) return;
         string view = sertView < 0 ? "saved" : "lamp" + sertView;
         switch (sertStage)
         {
-            case 0: sertNext = seconds + (sertView < 0 ? 15 : 3); break;
+            case 0: sertNext = seconds + (sertView < 0 ? 8 : 3); break;
             case 1: Capture(view + "-native"); sertNext = seconds + 2; break;
             case 2: SertSet("Enabled", true); sertNext = seconds + (sertView < 0 ? 25 : 8); break;
-            case 3: Capture(view + "-sert"); sertNext = seconds + 2; break;
+            case 3: Capture(view + "-sert"); sertNext = seconds + 2; if (!sertDebugViews) sertStage = 9; break;
             case 4: SertSet("ShadowDebugView", "SelectedLightVisibility"); sertNext = seconds + 2; break;
             case 5: Capture(view + "-visibility"); sertNext = seconds + 2; break;
             case 6: SertSet("ShadowDebugView", "SampleValidity"); sertNext = seconds + 2; break;
@@ -132,5 +136,46 @@ public sealed partial class Plugin
                 break;
         }
         sertStage++;
+    }
+
+    // GPU time per SE-RT pass (Run-Isolated -SeRtCosts): stops the frame after each pass in turn at a fixed trace size, and
+    // takes differences. Two rounds in opposite order, so drift shows as disagreement.
+    bool sertCosts;
+    static readonly string[] SertStops = { null, "Guides", "Tlas", "Identify", "LightWeights", "Candidates", "Reuse", "Trace", "Temporal", "Atrous", "Classify", "Refine", "Composite" };
+    readonly List<double> sertTimes = new List<double>(), sertMedians = new List<double>();
+    int sertStop = -1;
+    ulong sertSeen;
+    void MeasureSertPasses(double seconds)
+    {
+        const BindingFlags any = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        var plugin = sertAssembly.GetType("ClientPlugin.Plugin", true).GetProperty("Instance", BindingFlags.Public | BindingFlags.Static).GetValue(null);
+        var backend = plugin.GetType().GetFields(any).Select(f => f.GetValue(f.IsStatic ? null : plugin)).FirstOrDefault(v => v != null && v.GetType().Name == "SoftwareVulkan");
+        void Stop(string pass) => backend.GetType().GetField("stopAfter", any).SetValue(null, pass);
+        if (sertStage == 0)
+        {
+            // The budget would shrink the trace while it is being measured.
+            sertConfig.GetType().GetField("target", any).SetValue(sertConfig, 1000f); SertSet("Enabled", true); sertNext = seconds + 60; sertStage = 1; return;
+        }
+        // Settled: composing for three seconds, so tiles are baked and history is full.
+        if (sertStage == 1 && (seconds >= sertNext || Convert.ToInt64(backend?.GetType().GetField("measurements", any).GetValue(backend) ?? 0L) > 0)) { sertStage = 2; sertNext = seconds + 3; return; }
+        if (seconds < sertNext)
+        {
+            ulong count = Convert.ToUInt64(backend?.GetType().GetField("measurements", any).GetValue(backend) ?? 0);
+            if (sertStop >= 0 && seconds > sertNext - .7 && count != sertSeen) { sertSeen = count; sertTimes.Add((double)backend.GetType().GetField("gpuMilliseconds", any).GetValue(backend)); }
+            return;
+        }
+        if (sertStop >= 0) { sertTimes.Sort(); sertMedians.Add(sertTimes.Count == 0 ? double.NaN : sertTimes[sertTimes.Count / 2]); }
+        sertTimes.Clear(); int stops = SertStops.Length;
+        if (++sertStop < stops * 2) { Stop(SertStops[sertStop < stops ? sertStop : stops * 2 - 1 - sertStop]); sertNext = seconds + 1; return; }
+        Stop(null);
+        var text = new StringBuilder("=== " + (sertView < 0 ? "saved" : "lamp" + sertView) + "\n" + SertReport() + "\n"); double before1 = 0, before2 = 0;
+        for (int i = 1; i <= stops; ++i)
+        {
+            double a = sertMedians[i % stops], b = sertMedians[stops * 2 - 1 - i % stops];
+            text.AppendFormat(CultureInfo.InvariantCulture, "{0,-14} {1,7:F2} {2,7:F2}   until here {3,7:F2} {4,7:F2}\n", SertStops[i % stops] ?? "Copies", a - before1, b - before2, a, b); before1 = a; before2 = b;
+        }
+        File.AppendAllText(Path.Combine(reports, "sert-costs.txt"), text + "\n");
+        sertMedians.Clear(); sertStop = -1;
+        completed = true; completedAt = clock.Elapsed.TotalSeconds; File.WriteAllText(Path.Combine(reports, "fixture-completed.txt"), DateTime.UtcNow.ToString("u"));
     }
 }
