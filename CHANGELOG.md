@@ -1,5 +1,11 @@
 # SE-Vulkan changelog
 
+## Unreleased
+
+- Ray-tracing plugins can run DLSS Ray Reconstruction through the tenant session (commands 11 and 12), sharing the renderer's NGX instance with DLSS.
+
+- Fix an access violation at exit after DLSS had run: the driver's NGX device shutdown damaged the Vulkan device object before it was destroyed.
+
 ## 1.12.0 — 2026-12-21
 
 - Shorter shader staging paths on Windows. DXC cannot open paths of 258 characters or more, and every staged include sits under `%TEMP%\sevk\<cache>\<folder>\<job>\rootN\`. Job and snapshot folders were `Jobs\<32-digit guid>` and `Snapshots\<32-digit guid>`; they are now `j\<process>-<n>` and `s\<process>-<n>`, about 28 characters shorter. With Anomaly's cache layout an owned-stage include reached 262 characters under the default `%TEMP%` (the HDR tenant grade failed to compile in GuestDepthGpuTests), and a player with a longer user name or `TEMP` path could hit it in game. Together with Anomaly's 16-digit cache folders the same include is now about 186 characters. `rootN/` stays, because cached shader metadata records it. ShaderCompilerTests builds again (it lacked the voxel indexed adapter sources) and passes 48 checks.

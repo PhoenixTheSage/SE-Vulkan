@@ -26,7 +26,7 @@ partial class Program
         softwareType.GetField("stagePiece",System.Reflection.BindingFlags.Static|System.Reflection.BindingFlags.NonPublic)!.SetValue(null,4096L);softwareType.GetField("stageBytes",System.Reflection.BindingFlags.Static|System.Reflection.BindingFlags.NonPublic)!.SetValue(null,8192L);
         var software=Activator.CreateInstance(softwareType,host,(Func<string>)(()=>assets),false,false)!;
         var settingsType=sert.GetType("SERT.Core.ShadowSettings",true)!;var debugType=sert.GetType("SERT.Core.ShadowDebugView",true)!;
-        void View(string name){var s=settingsType.GetProperty("Default")!.GetValue(null)!;settingsType.GetField("DebugView")!.SetValue(s,Enum.Parse(debugType,name));softwareType.GetMethod("SetShadowSettings")!.Invoke(software,new[]{s});}
+        string denoiser="BuiltIn";void View(string name){var s=settingsType.GetProperty("Default")!.GetValue(null)!;settingsType.GetField("Denoiser")!.SetValue(s,Enum.Parse(sert.GetType("SERT.Core.DenoiserChoice",true)!,denoiser));settingsType.GetField("DebugView")!.SetValue(s,Enum.Parse(debugType,name));softwareType.GetMethod("SetShadowSettings")!.Invoke(software,new[]{s});}
         var assembler=sert.GetType("SERT.Core.SceneAssembler",true)!;var capture=typeof(VulkanScene).GetMethod("CaptureRayScene",BindingFlags.Instance|BindingFlags.NonPublic)!;
         MatrixD projection=MatrixD.CreatePerspectiveFieldOfView(Math.PI/2,1,.1,100);projection.M13=projection.M14-projection.M13;projection.M23=projection.M24-projection.M23;projection.M33=projection.M34-projection.M33;projection.M43=projection.M44-projection.M43;
         var light=MyEnvironmentLightData.Default;light.SunLightDirection=Vector3.Forward;light.SunColorRaw=new Vector3(2);light.SunDiffuseFactor=1;light.SunDiscIntensity=0;
@@ -86,6 +86,20 @@ partial class Program
             double error=0;int surface=0;for(int at=0;at<lit.Length;at+=4)if(lit[at]!=baseline[at]||lit[at+1]!=baseline[at+1]||lit[at+2]!=baseline[at+2]){surface++;for(int c=0;c<3;c++)error+=Math.Abs(lit[at+c]-hardwareLit[at+c]);}
             error/=Math.Max(1,surface*3);Console.WriteLine("SERT ray query lighting: mean abs diff="+error.ToString("F2")+" over "+surface+" traced pixels; center="+hardwareLit[armor]+","+hardwareLit[armor+1]+","+hardwareLit[armor+2]);
             Check(error<=6,"ray-query traced lighting matches the software BVH result (mean difference at most 6/255)");
+
+            // Each denoiser over the same rays: it must run what it says, keep the scene's light, and be accepted by the device.
+            string Running(){var data=Activator.CreateInstance(sert.GetType("SERT.Rendering.RendererDiagnostics",true)!)!;softwareType.GetMethod("FillDiagnostics")!.Invoke(software,new[]{data});return (string)data.GetType().GetField("Denoiser")!.GetValue(data)!;}
+            double Mean(byte[] p){double sum=0;int n=0;for(int at=0;at<p.Length;at+=4)if(lit[at]!=baseline[at]||lit[at+1]!=baseline[at+1]||lit[at+2]!=baseline[at+2]){n+=3;sum+=p[at]+p[at+1]+p[at+2];}return sum/Math.Max(1,n);}
+            byte[] Settle(string choice,string view){denoiser=choice;View(view);byte[] image=hardwareLit;for(int i=0;i<24;i++)image=Frame(true);return image;}
+            foreach(string view in new[]{"Lighting","DirectLighting","IndirectLighting"}){
+                double reference=Mean(Settle("BuiltIn",view));Check(Running().StartsWith("built-in",StringComparison.Ordinal),"the built-in filter runs when it is chosen");
+                foreach(var (choice,name) in new[]{("Nrd","NVIDIA NRD"),("RayReconstruction","NVIDIA DLSS Ray Reconstruction")}){
+                    double mean=Mean(Settle(choice,view));string running=Running();Console.WriteLine("SERT "+view+" "+choice+": mean "+mean.ToString("F2")+" built-in "+reference.ToString("F2")+"; "+running+"; validation errors "+backend.GetStats().ValidationErrors);
+                    if(choice=="RayReconstruction"&&!running.StartsWith(name,StringComparison.Ordinal)){Console.WriteLine("SKIP Ray Reconstruction: "+running);continue;}
+                    Check(running.StartsWith(name,StringComparison.Ordinal)&&rendered&&backend.TenantStats().Rejected==0,name+" runs with no rejected commands ("+view+")");
+                    Check(Math.Abs(mean-reference)<=Math.Max(3,reference*.12),name+" keeps the "+view+" energy of the built-in filter");
+                }
+            }
         }finally{softwareType.GetMethod("Dispose")!.Invoke(software,null);compiler.Dispose();}
         return checks;
     }

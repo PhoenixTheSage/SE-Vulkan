@@ -25,6 +25,7 @@ param(
     [string]$SeRtWorld,
     [switch]$SeRtProfile, # with SeRtWorld: CPU profile of the launch thread; can freeze the game
     [switch]$SeRtDebugViews, # with SeRtWorld: also capture the shadow debug views
+    [switch]$SeRtDenoisers, # with SeRtWorld: every denoiser on the same views, images and GPU time
     [switch]$SeRtCosts, # with SeRtWorld: GPU time of each SE-RT pass instead of captures
     [ValidateRange(640,7680)][int]$Width = 640,
     [ValidateRange(480,4320)][int]$Height = 480,
@@ -251,7 +252,7 @@ $environmentChanges = @{
     SE_VULKAN_ANOMALY_PARITY=([int]$AnomalyParity.IsPresent).ToString()
     SE_VULKAN_SERT_PROFILE=([int]$SeRtProfile.IsPresent).ToString()
     SE_VULKAN_SERT_DEBUG_VIEWS=([int]$SeRtDebugViews.IsPresent).ToString()
-    SE_VULKAN_SERT_FIXTURE=$(if($SeRtMotion){'motion'}elseif($SeRtWorld -and $SeRtCosts){'costs'}elseif($SeRtWorld){'world'}else{([int]$SeRt.IsPresent).ToString()})
+    SE_VULKAN_SERT_FIXTURE=$(if($SeRtMotion){'motion'}elseif($SeRtWorld -and $SeRtCosts){'costs'}elseif($SeRtWorld -and $SeRtDenoisers){'denoisers'}elseif($SeRtWorld){'world'}else{([int]$SeRt.IsPresent).ToString()})
     SE_VULKAN_LIGHTING_DIAGNOSTICS=([int]$LightingDiagnostics.IsPresent).ToString()
     SE_VULKAN_GLASS_OVERLAP_FIXTURE=([int]$GlassOverlap.IsPresent).ToString()
     SE_VULKAN_MESH_INSTANCE_FADE=([int]$MeshInstanceFade.IsPresent).ToString()

@@ -111,6 +111,7 @@ public sealed partial class Plugin
 #endif
         if (seconds >= sertSampled) { sertSampled = seconds + 1; File.AppendAllText(Path.Combine(reports, "sert-world.txt"), "=== " + seconds.ToString("F1") + " stage " + sertStage + " frames " + SertFrames() + "\n" + SertReport() + "\n\n"); }
         if (sertCosts) { MeasureSertPasses(seconds); return; }
+        if (sertDenoisers) { CompareSertDenoisers(seconds); return; }
         if (seconds < sertNext) return;
         string view = sertView < 0 ? "saved" : "lamp" + sertView;
         switch (sertStage)
@@ -137,6 +138,52 @@ public sealed partial class Plugin
         }
         sertStage++;
     }
+
+    // Each denoiser on the same views in one process (Run-Isolated -SeRtDenoisers): settled, under a steady strafe, and the
+    // direct and bounce light alone, with the GPU time of the whole tenant list.
+    bool sertDenoisers;
+    static readonly string[] SertDenoiserNames = { "BuiltIn", "Nrd", "RayReconstruction" };
+    int sertDenoiser; Vector3D sertEye, sertTarget;
+    void CompareSertDenoisers(double seconds)
+    {
+        const BindingFlags any = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        var plugin = sertAssembly.GetType("ClientPlugin.Plugin", true).GetProperty("Instance", BindingFlags.Public | BindingFlags.Static).GetValue(null);
+        var backend = plugin.GetType().GetFields(any).Select(f => f.GetValue(f.IsStatic ? null : plugin)).FirstOrDefault(v => v != null && v.GetType().Name == "SoftwareVulkan");
+        long count = Convert.ToInt64(backend?.GetType().GetField("measurements", any).GetValue(backend) ?? 0L);
+        // Half a metre a second to the right.
+        if (sertStage == 4 || sertStage == 5) { var right = Vector3D.Normalize(Vector3D.Cross(sertTarget - sertEye, MySpectator.Static.Orientation.Up)); var step = right * (.5 * (seconds - sertSwitched)); Camera(sertEye + step, sertTarget + step); }
+        if (sertStage == 3 && (ulong)count != sertSeen) { sertSeen = (ulong)count; sertTimes.Add((double)backend.GetType().GetField("gpuMilliseconds", any).GetValue(backend)); }
+        if (seconds < sertNext && !(sertStage == 1 && count > 0)) return;
+        // A capture is taken a few frames after it is asked for, and a view needs history: wait in frames too, for slow runs.
+        if (sertStage > 1 && sertStage < 10 && count - sertSince < 40 && seconds < sertNext + 20) return;
+        sertSince = count;
+        string name = (sertView < 0 ? "saved" : "lamp" + sertView) + "-" + SertDenoiserNames[sertDenoiser];
+        switch (sertStage)
+        {
+            case 0:
+                sertConfig.GetType().GetField("target", any).SetValue(sertConfig, 1000f); SertSet("Denoiser", SertDenoiserNames[0]); SertSet("Enabled", true); sertNext = seconds + 60; break;
+            case 1: SertSet("Denoiser", SertDenoiserNames[sertDenoiser]); SertSet("ShadowDebugView", "Lighting"); sertEye = MySpectator.Static.Position; sertTarget = sertEye + MySpectator.Static.Orientation.Forward * 10; sertTimes.Clear(); sertNext = seconds + 3; break;
+            case 2: sertNext = seconds + 1.5; break;
+            case 3:
+                sertTimes.Sort(); File.AppendAllText(Path.Combine(reports, "sert-costs.txt"), "=== " + name + " GPU ms " + string.Join(" ", new[] { .5, .1, .9 }.Select(q => (sertTimes.Count == 0 ? double.NaN : sertTimes[(int)((sertTimes.Count - 1) * q)]).ToString("F2", CultureInfo.InvariantCulture))) + " (median, 10%, 90% of " + sertTimes.Count + ")\n" + SertReport() + "\n");
+                Capture(name); sertNext = seconds + 1; break;
+            case 4: Capture(name + "-moving"); sertNext = seconds + .3; break;
+            case 5: Camera(sertEye, sertTarget); SertSet("ShadowDebugView", "DirectLighting"); sertNext = seconds + 2; break;
+            case 6: Capture(name + "-direct"); sertNext = seconds + .5; break;
+            case 7: SertSet("ShadowDebugView", "IndirectLighting"); sertNext = seconds + 2; break;
+            case 8: Capture(name + "-bounce"); sertNext = seconds + .5; break;
+            case 9:
+                sertSwitched = seconds; sertNext = seconds;
+                if (++sertDenoiser < SertDenoiserNames.Length) { sertStage = 1; return; }
+                sertDenoiser = 0; if (++sertView < 2 && SertLampView(sertView * 3)) { sertStage = 1; sertNext = seconds + 1; return; }
+                sertNext = seconds + 1; break;
+            case 10:
+                if (captureNames.Any(n => !File.Exists(Path.Combine(reports, n + ".png")))) { sertNext = seconds + 1; return; }
+                completed = true; completedAt = clock.Elapsed.TotalSeconds; File.WriteAllText(Path.Combine(reports, "fixture-completed.txt"), DateTime.UtcNow.ToString("u")); break;
+        }
+        sertSwitched = seconds; sertStage++;
+    }
+    double sertSwitched; long sertSince;
 
     // GPU time per SE-RT pass (Run-Isolated -SeRtCosts): stops the frame after each pass in turn at a fixed trace size, and
     // takes differences. Two rounds in opposite order, so drift shows as disagreement.

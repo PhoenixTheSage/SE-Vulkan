@@ -294,6 +294,12 @@ void tenant_record(const SevkTenantCommand* commands,uint32_t count,const SevkTe
                 auto b=tenant.accels.find(r.blas);if(b==tenant.accels.end() || b->second.top)throw std::runtime_error("tenant TLAS instance names no bottom-level id");
                 for(float v:r.transform)if(!std::isfinite(v))throw std::runtime_error("nonfinite tenant TLAS transform");}}
         else if(c.op==8){const auto& dst=image(c.targets[0]);if(c.layers[0]>=dst.layers || c.bytes!=uint64_t(dst.width)*dst.height*dst.bpp || c.blob_offset+c.bytes>blob_bytes)throw std::runtime_error("tenant image upload shape");}
+        else if(c.op==11){if(c.binding_count!=8 || c.bytes!=160 || c.blob_offset+c.bytes>blob_bytes)throw std::runtime_error("tenant denoise takes eight images and 40 floats");
+            const TenantImage* first=nullptr;for(uint32_t k=0;k<8;++k){const auto& b=bindings[c.binding_first+k];if(b.kind!=1 || b.binding!=k)throw std::runtime_error("tenant denoise bindings are its images in order");
+                const auto& v=image(b.id);if(v.array || v.component)throw std::runtime_error("tenant denoise images are 2D and float");if(!first)first=&v;
+                if(k==1?(!v.storage || v.width<first->width || v.height<first->height):(v.width!=first->width || v.height!=first->height))throw std::runtime_error("tenant denoise image sizes");}
+            float values[40];std::memcpy(values,static_cast<const uint8_t*>(blob)+c.blob_offset,160);for(float v:values)if(!std::isfinite(v))throw std::runtime_error("nonfinite tenant denoise value");}
+        else if(c.op==12){if(c.bytes>4096 || c.blob_offset+c.bytes>blob_bytes)throw std::runtime_error("tenant denoiser folder range");}
         else throw std::runtime_error("unknown tenant command "+std::to_string(c.op));}
     for(uint32_t i=0;i<binding_count;++i){auto b=bindings[i];if(b.kind==3)b.offset+=blob_base;tenant.bindings.push_back(b);}
     for(uint32_t i=0;i<count;++i){auto c=commands[i];c.binding_first+=uint32_t(binding_base);c.blob_offset+=blob_base;tenant.commands.push_back(c);}
@@ -471,6 +477,11 @@ void tenant_execute(VkCommandBuffer cmd){
         else if(c.op==8){const auto& dst=tenant.images.at(c.targets[0]);VkBufferImageCopy region{};region.bufferOffset=uploads[i];
             region.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,c.layers[0],1};region.imageExtent={dst.width,dst.height,1};
             vkCmdCopyBufferToImage(cmd,stream.handle,dst.image.handle,VK_IMAGE_LAYOUT_GENERAL,1,&region);}
+        else if(c.op==11){const TenantImage* images[8];float values[40];for(uint32_t k=0;k<8;++k)images[k]=&tenant.images.at(tenant.bindings[c.binding_first+k].id);
+            std::memcpy(values,tenant.blob.data()+c.blob_offset,160);ok=ngx_denoise(cmd,images,values);if(ok)++tenant.stats.dispatches;}
+        else if(c.op==12){std::string folder(reinterpret_cast<const char*>(tenant.blob.data()+c.blob_offset),size_t(c.bytes));auto wide=ngx_widen(folder);
+            if(wide!=denoiser.directory){denoiser.directory=wide;denoiser.failed=false;denoiser.result=0;}
+            ngx_denoiser_ready();}
         if(!ok)++tenant.stats.rejected;
         ++tenant.stats.commands;tenant_barrier(cmd);}
     if(tenant.timing){vkCmdWriteTimestamp2(cmd,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,tenant.timing,s*2+1);tenant.timing_valid[s]=true;}
@@ -497,6 +508,6 @@ void tenant_readback(uint64_t id,uint32_t layer,uint64_t offset,void* data,uint6
 }
 SevkTenantStats tenant_stats()const{
     SevkTenantStats s=tenant.stats;s.size=sizeof(s);s.buffers=uint32_t(tenant.buffers.size());s.images=uint32_t(tenant.images.size());s.pipelines=uint32_t(tenant.pipelines.size());s.bytes=0;
-    s.accels=uint32_t(tenant.accels.size());s.features=(ray.supported?1u:0u)|(timestamp_bits?2u:0u);
+    s.accels=uint32_t(tenant.accels.size());s.features=(ray.supported?1u:0u)|(timestamp_bits?2u:0u)|(denoiser.available && !denoiser.failed?4u:0u)|(denoiser.failed?8u|(uint32_t(denoiser.result)&0xFFFu)<<16:0u);
     for(const auto& b:tenant.buffers)s.bytes+=b.second.bytes;for(const auto& i:tenant.images)s.bytes+=uint64_t(i.second.width)*i.second.height*i.second.layers*i.second.bpp;return s;
 }

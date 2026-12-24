@@ -327,6 +327,12 @@ in the unchanged before-run and the corrected in-world run. Those NGX runs are
 not clean-exit test passes; fixing driver teardown is separate from this render
 route correction.
 
+Fixed 2026-12-24: the driver's `NVSDK_NGX_VULKAN_Shutdown1(device)` export overwrites
+the first bytes of the `VkDevice` object, which hold the loader's dispatch pointer, so
+the later `vkDestroyDevice` crashed. SE-Vulkan now calls `NVSDK_NGX_VULKAN_Shutdown`.
+`SceneSubmissionGpuTests --sert-scene-only` runs Ray Reconstruction and exits 0 with
+zero validation errors.
+
 ## Rich HUD near-plane billboards — 2026-10-16
 
 Rich HUD Master places its PostPP triangles on `IMyCamera.NearPlaneDistance`

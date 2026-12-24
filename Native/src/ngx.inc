@@ -58,6 +58,19 @@ static_assert(sizeof(NgxImage) == 48, "NGX image view layout");
 static_assert(sizeof(NgxResource) == 56, "NGX resource layout");
 static_assert(sizeof(NgxFeatureInfo) == 40, "NGX feature info layout");
 
+// DLSS Ray Reconstruction for a RayScene tenant (tenant commands 11 and 12). It shares the driver's one NGX instance per
+// device with Super Resolution, so both feature folders go into every init; its feature and parameter maps are its own.
+struct NgxDenoiser {
+    std::wstring directory, applied;     // folder the tenant named; folder the live NGX instance was given
+    const wchar_t* paths[2]{};
+    bool available{}, failed{};
+    int result{};                        // last refusal, for the status bits
+    uint64_t recorded{};                 // completion of the last frame that evaluated it
+    uint32_t in_w{}, in_h{}, out_w{}, out_h{};
+    void* library{}, *feature{}, *caps{}, *eval_params{};
+};
+NgxDenoiser denoiser;
+
 static NgxRequest& ngx_request() { static NgxRequest request; return request; }
 
 static void* ngx_library() {
@@ -328,13 +341,14 @@ static std::wstring ngx_widen(const std::string& text) {
     return wide;
 }
 
-static void* ngx_preload_feature(const std::wstring& directory) {
+static void* ngx_preload_feature(const std::wstring& directory, const wchar_t* file = L"\\nvngx_dlss.dll") {
 #if defined(_WIN32)
-    auto path = directory + L"\\nvngx_dlss.dll";
+    auto path = directory + file;
     std::error_code ec;
     if (!std::filesystem::exists(path, ec)) return nullptr;
     return LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
 #else
+    (void)file;
     std::error_code ec;
     std::filesystem::path dir(std::string(directory.begin(), directory.end()));
     for (auto it = std::filesystem::directory_iterator(dir, ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
@@ -363,6 +377,25 @@ void ngx_release_parameters() {
     ngx.eval_params = ngx.caps = nullptr;
 }
 
+// The driver's Shutdown1 export writes four zero bytes through its argument instead of reading a device: given the VkDevice
+// it overwrote the loader's dispatch pointer, and vkDestroyDevice then faulted. Shutdown takes nothing and frees the same.
+static void ngx_shutdown() {
+    if (auto shutdown = reinterpret_cast<int (*)()>(ngx_symbol("NVSDK_NGX_VULKAN_Shutdown"))) shutdown();
+}
+
+// The caller has let the GPU finish with the feature.
+void ngx_release_denoiser() {
+    using Release = int (*)(void*);
+    if (denoiser.feature) if (auto release = reinterpret_cast<Release>(ngx_symbol("NVSDK_NGX_VULKAN_ReleaseFeature"))) release(denoiser.feature);
+    denoiser.feature = nullptr;
+    auto destroy = reinterpret_cast<Release>(ngx_symbol("NVSDK_NGX_VULKAN_DestroyParameters"));
+    if (destroy && denoiser.eval_params) destroy(denoiser.eval_params);
+    if (destroy && denoiser.caps) destroy(denoiser.caps);
+    denoiser.eval_params = denoiser.caps = nullptr;
+    denoiser.available = false;
+    denoiser.in_w = denoiser.in_h = denoiser.out_w = denoiser.out_h = 0;
+}
+
 // Writes the model preset hint for every quality mode onto the capability parameters that CreateFeature reads.
 void ngx_apply_preset(uint32_t preset) {
     if (!ngx.caps) return;
@@ -375,29 +408,36 @@ void ngx_apply_preset(uint32_t preset) {
 }
 
 bool ngx_init(const std::wstring& directory, uint32_t preset) {
-    if (ngx.ready && ngx.directory == directory) {
+    // An empty directory is an instance for the tenant's Ray Reconstruction alone; the DLSS status is not its business.
+    auto say = [&](const char* text) { if (!directory.empty()) ngx_set_status(text); };
+    if (ngx.ready && ngx.directory == directory && denoiser.applied == denoiser.directory) {
         // A model change keeps the NGX instance; the new hint takes effect when evaluate recreates the feature
         // (feature_preset no longer matches), as DX11 SE-DLSS re-runs SetMode on a preset change.
         if (ngx.preset != preset) ngx_apply_preset(preset);
         return true;
     }
-    using Shutdown = int (*)(VkDevice);
     if (ngx.ready) {
+        join_present(false);
+        vkDeviceWaitIdle(device);
+        ngx_release_denoiser();
         ngx_release_feature();
         ngx_release_parameters();
-        if (auto shutdown = reinterpret_cast<Shutdown>(ngx_symbol("NVSDK_NGX_VULKAN_Shutdown1"))) shutdown(device);
+        ngx_shutdown();
         ngx.ready = false;
         ngx.caps = ngx.eval_params = nullptr;
     }
     ngx.directory = directory;
-    if (!ngx.feature_library) ngx.feature_library = ngx_preload_feature(directory);
-    ngx.log_path = directory;
+    denoiser.applied = denoiser.directory;
+    if (!ngx.feature_library && !directory.empty()) ngx.feature_library = ngx_preload_feature(directory);
+    ngx.log_path = directory.empty() ? denoiser.applied : directory;
     ngx.path_hold = directory;
-    ngx.path_slot = ngx.path_hold.c_str();
+    uint32_t path_count = 0;
+    if (!directory.empty()) denoiser.paths[path_count++] = ngx.path_hold.c_str();
+    if (!denoiser.applied.empty()) denoiser.paths[path_count++] = denoiser.applied.c_str();
     std::memset(ngx.info, 0, sizeof(ngx.info));
     NgxFeatureInfo info{};
-    info.paths.path = &ngx.path_slot;
-    info.paths.length = 1;
+    info.paths.path = denoiser.paths;
+    info.paths.length = path_count;
     std::memcpy(ngx.info, &info, sizeof(info));
     using InitExt = int (*)(const char*, int, const char*, const wchar_t*, VkInstance, VkPhysicalDevice, VkDevice, PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr, unsigned, const void*);
     using InitShort = int (*)(const char*, int, const char*, const wchar_t*, VkInstance, VkPhysicalDevice, VkDevice, unsigned, const void*);
@@ -406,12 +446,13 @@ bool ngx_init(const std::wstring& directory, uint32_t preset) {
         result = init("8e4c2a71-6b9d-4f13-9c1a-7f2e5b90d4c3", 0, "1.0.0", ngx.log_path.c_str(), instance, physical, device, vkGetInstanceProcAddr, vkGetDeviceProcAddr, 0x15u, ngx.info);
     else if (auto init = reinterpret_cast<InitShort>(ngx_symbol("NVSDK_NGX_VULKAN_Init_ProjectID")))
         result = init("8e4c2a71-6b9d-4f13-9c1a-7f2e5b90d4c3", 0, "1.0.0", ngx.log_path.c_str(), instance, physical, device, 0x15u, ngx.info);
-    else { ngx_publish(0, 0, 0, 0, false, false); ngx_set_status("driver Vulkan NGX exports missing"); return false; }
+    else { ngx_publish(0, 0, 0, 0, false, false); say("driver Vulkan NGX exports missing"); denoiser.result = result; return false; }
     if (!ngx_ok(result)) {
         char text[96];
         std::snprintf(text, sizeof(text), "NGX init failed (0x%08X)", static_cast<unsigned>(result));
         ngx_publish(0, 0, 0, 0, false, false);
-        ngx_set_status(text);
+        say(text);
+        denoiser.result = result;
         return false;
     }
     using GetCaps = int (*)(void**);
@@ -419,17 +460,16 @@ bool ngx_init(const std::wstring& directory, uint32_t preset) {
     auto caps_fn = reinterpret_cast<GetCaps>(ngx_symbol("NVSDK_NGX_VULKAN_GetCapabilityParameters"));
     auto alloc = reinterpret_cast<Alloc>(ngx_symbol("NVSDK_NGX_VULKAN_AllocateParameters"));
     void* caps = nullptr;
-    auto shutdown = reinterpret_cast<Shutdown>(ngx_symbol("NVSDK_NGX_VULKAN_Shutdown1"));
-    if (!caps_fn || !ngx_ok(caps_fn(&caps)) || !caps) { if (shutdown) shutdown(device); ngx_publish(0, 0, 0, 0, false, false); ngx_set_status("NGX capability parameters missing"); return false; }
+    if (!caps_fn || !ngx_ok(caps_fn(&caps)) || !caps) { ngx_shutdown(); ngx_publish(0, 0, 0, 0, false, false); say("NGX capability parameters missing"); return false; }
     ngx.caps = caps;
     void* eval = nullptr;
-    if (!alloc || !ngx_ok(alloc(&eval)) || !eval) { ngx_release_parameters(); if (shutdown) shutdown(device); ngx_publish(0, 0, 0, 0, false, false); ngx_set_status("NGX eval parameters missing"); return false; }
+    if (!alloc || !ngx_ok(alloc(&eval)) || !eval) { ngx_release_parameters(); ngx_shutdown(); ngx_publish(0, 0, 0, 0, false, false); say("NGX eval parameters missing"); return false; }
     ngx.eval_params = eval;
     auto vt = *reinterpret_cast<void***>(caps);
     auto get_int = reinterpret_cast<int (*)(void*, const char*, int*)>(vt[11]);
     int available = 0;
-    if (get_int && ngx_ok(get_int(caps, "SuperSampling.Available", &available)) && available == 0) {
-        ngx_release_parameters(); if (shutdown) shutdown(device);
+    if (!directory.empty() && get_int && ngx_ok(get_int(caps, "SuperSampling.Available", &available)) && available == 0) {
+        ngx_release_parameters(); ngx_shutdown();
         { auto& request = ngx_request(); std::lock_guard<std::mutex> lock(request.mu); request.debug.supported = 2; }
         ngx_publish(0, 0, 0, 0, false, false);
         ngx_set_status("NGX super sampling unavailable"); return false;
@@ -437,7 +477,7 @@ bool ngx_init(const std::wstring& directory, uint32_t preset) {
     ngx_apply_preset(preset);
     ngx.ready = true;
     ngx_publish(0, 0, 0, 0, false, false);
-    ngx_set_status(ngx.feature_library ? "NGX ready" : "NGX ready, feature library not preloaded");
+    say(ngx.feature_library ? "NGX ready" : "NGX ready, feature library not preloaded");
     return true;
 }
 
@@ -478,11 +518,13 @@ bool ngx_evaluate(VkCommandBuffer cmd, uint32_t slot, uint32_t in_w, uint32_t in
         revision = request.revision;
     }
     if (directory.empty()) return false;
-    if (ngx.revision != revision) { ngx.fail_frames = 0; ngx.hard_failed = false; ngx.revision = revision; if (ngx.directory != directory) ngx.ready = false; }
+    if (ngx.revision != revision) { ngx.fail_frames = 0; ngx.hard_failed = false; ngx.revision = revision; }
     // Init refusals are session-hard for this request (DX11 SE-DLSS does not retry an old driver or NGX denial);
     // re-running NVSDK_NGX_VULKAN_Init every 60 frames would hitch about once a second.
     if (ngx.hard_failed) return false;
     if (ngx.fail_frames) { --ngx.fail_frames; return false; }
+    // This frame's commands already use the denoiser: the tenant's next command 11 brings the new instance up.
+    if (denoiser.feature && ngx.directory != directory && denoiser.recorded == tenant_retire_completion()) return false;
     if (!ngx_init(directory, preset)) { ngx.hard_failed = true; ngx_publish(0, 0, 0, 0, false, false); return false; }
     VkImageView mv_view = world.motion.view;
     VkImage mv_image = world.motion.handle;
@@ -602,6 +644,108 @@ bool ngx_evaluate(VkCommandBuffer cmd, uint32_t slot, uint32_t in_w, uint32_t in
     return true;
 }
 
+// Brings the NGX instance up with the tenant's folder and asks whether this GPU and driver run Ray Reconstruction.
+// A refusal lasts until the tenant names another folder.
+bool ngx_denoiser_ready() {
+    if (denoiser.failed || denoiser.directory.empty()) return false;
+    auto refuse = [&]() { ngx_release_denoiser(); denoiser.failed = true; return false; };
+    std::wstring dlss; uint32_t preset = 11;
+    { auto& request = ngx_request(); std::lock_guard<std::mutex> lock(request.mu);
+      if (request.enabled && !ngx.hard_failed && ngx_same(request.owner, "se-dlss")) { dlss = ngx_widen(request.directory); preset = request.preset; } }
+    // DLSS turned on since: its folder joins the instance here, before this frame uses either feature.
+    if (ngx.ready && denoiser.applied == denoiser.directory && denoiser.available && (dlss.empty() || ngx.directory == dlss)) return true;
+    if (!denoiser.library) denoiser.library = ngx_preload_feature(denoiser.directory, L"\\nvngx_dlssd.dll");
+    if (!ngx_init(dlss, preset) && (dlss.empty() || !ngx_init(L"", preset))) return refuse();
+    using Allocate = int (*)(void**);
+    auto capabilities = reinterpret_cast<Allocate>(ngx_symbol("NVSDK_NGX_VULKAN_GetCapabilityParameters")), allocate = reinterpret_cast<Allocate>(ngx_symbol("NVSDK_NGX_VULKAN_AllocateParameters"));
+    if (!capabilities || !allocate || !ngx_ok(capabilities(&denoiser.caps)) || !denoiser.caps || !ngx_ok(allocate(&denoiser.eval_params)) || !denoiser.eval_params) return refuse();
+    auto get_int = reinterpret_cast<int (*)(void*, const char*, int*)>((*reinterpret_cast<void***>(denoiser.caps))[11]);
+    int available = 0;
+    if (!get_int || !ngx_ok(get_int(denoiser.caps, "SuperSamplingDenoising.Available", &available)) || !available) {
+        if (get_int) get_int(denoiser.caps, "SuperSamplingDenoising.FeatureInitResult", &denoiser.result);
+        return refuse();
+    }
+    denoiser.available = true;
+    return true;
+}
+
+// images: color, output, linear depth, motion, diffuse albedo, specular albedo, normal with roughness in w, specular hit distance.
+// values: jitter xy, motion scale xy, world-to-view and view-to-clip (row vectors), reset.
+bool ngx_denoise(VkCommandBuffer cmd, const TenantImage* const (&images)[8], const float (&values)[40]) {
+    if (!ngx_denoiser_ready()) return false;
+    uint32_t in_w = images[0]->width, in_h = images[0]->height, out_w = images[1]->width, out_h = images[1]->height;
+    bool created = false;
+    if (!denoiser.feature || denoiser.in_w != in_w || denoiser.in_h != in_h || denoiser.out_w != out_w || denoiser.out_h != out_h) {
+        using Release = int (*)(void*);
+        if (denoiser.feature) { join_present(false); vkDeviceWaitIdle(device); if (auto release = reinterpret_cast<Release>(ngx_symbol("NVSDK_NGX_VULKAN_ReleaseFeature"))) release(denoiser.feature); denoiser.feature = nullptr; }
+        auto vt = *reinterpret_cast<void***>(denoiser.caps);
+        auto set_int = reinterpret_cast<void (*)(void*, const char*, int)>(vt[3]);
+        auto set_uint = reinterpret_cast<void (*)(void*, const char*, unsigned)>(vt[4]);
+        set_uint(denoiser.caps, "CreationNodeMask", 1);
+        set_uint(denoiser.caps, "VisibilityNodeMask", 1);
+        set_uint(denoiser.caps, "Width", in_w);
+        set_uint(denoiser.caps, "Height", in_h);
+        set_uint(denoiser.caps, "OutWidth", out_w);
+        set_uint(denoiser.caps, "OutHeight", out_h);
+        // Equal sizes only denoise (DLAA, 5); a larger output also reconstructs detail (performance, 0).
+        set_int(denoiser.caps, "PerfQualityValue", in_w == out_w && in_h == out_h ? 5 : 0);
+        // IsHDR | MVLowRes | AutoExposure
+        set_int(denoiser.caps, "DLSS.Feature.Create.Flags", 1 | 2 | 64);
+        set_int(denoiser.caps, "DLSS.Enable.Output.Subrects", 0);
+        set_int(denoiser.caps, "DLSS.Denoise.Mode", 1);
+        set_uint(denoiser.caps, "DLSS.Roughness.Mode", 1);
+        set_uint(denoiser.caps, "DLSS.Use.HW.Depth", 0);
+        using Create = int (*)(VkCommandBuffer, int, void*, void**);
+        auto create = reinterpret_cast<Create>(ngx_symbol("NVSDK_NGX_VULKAN_CreateFeature"));
+        void* handle = nullptr;
+        denoiser.result = create ? create(cmd, 13, denoiser.caps, &handle) : static_cast<int>(0xBAD00000);
+        if (!ngx_ok(denoiser.result) || !handle) { denoiser.failed = true; return false; }
+        denoiser.feature = handle; denoiser.in_w = in_w; denoiser.in_h = in_h; denoiser.out_w = out_w; denoiser.out_h = out_h; created = true;
+        tenant_barrier(cmd);
+    }
+    // Tenant images rest in GENERAL, which is what NGX expects of the output; it samples its inputs as SHADER_READ_ONLY.
+    auto sampled = [&](bool begin) {
+        for (uint32_t i = 0; i < 8; ++i) if (i != 1)
+            barrier(cmd, images[i]->image.handle, begin ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, begin ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, begin ? VK_ACCESS_2_MEMORY_WRITE_BIT : VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    };
+    sampled(true);
+    void* params = denoiser.eval_params;
+    auto vt = *reinterpret_cast<void***>(params);
+    auto set_void = reinterpret_cast<void (*)(void*, const char*, void*)>(vt[0]);
+    auto set_int = reinterpret_cast<void (*)(void*, const char*, int)>(vt[3]);
+    auto set_uint = reinterpret_cast<void (*)(void*, const char*, unsigned)>(vt[4]);
+    auto set_float = reinterpret_cast<void (*)(void*, const char*, float)>(vt[6]);
+    reinterpret_cast<void (*)(void*)>(vt[16])(params);
+    static const char* const names[8]{"Color", "Output", "Depth", "MotionVectors", "DLSS.Input.DiffuseAlbedo", "DLSS.Input.SpecularAlbedo", "GBuffer.Normals", "DLSSD.SpecularHitDistance"};
+    NgxResource resources[8];
+    for (uint32_t i = 0; i < 8; ++i) {
+        resources[i] = ngx_resource(images[i]->image.view, images[i]->image.handle, images[i]->format, images[i]->width, images[i]->height, VK_IMAGE_ASPECT_COLOR_BIT, i == 1);
+        set_void(params, names[i], &resources[i]);
+    }
+    // Roughness is packed with the normal; the parameter still names the same image.
+    set_void(params, "GBuffer.Roughness", &resources[6]);
+    float matrices[2][16]; std::memcpy(matrices, values + 4, sizeof(matrices));
+    set_void(params, "WorldToViewMatrix", matrices[0]);
+    set_void(params, "ViewToClipMatrix", matrices[1]);
+    set_float(params, "Jitter.Offset.X", values[0]);
+    set_float(params, "Jitter.Offset.Y", values[1]);
+    set_float(params, "MV.Scale.X", values[2]);
+    set_float(params, "MV.Scale.Y", values[3]);
+    set_int(params, "Reset", created || values[36] != 0.f ? 1 : 0);
+    set_uint(params, "DLSS.Render.Subrect.Dimensions.Width", in_w);
+    set_uint(params, "DLSS.Render.Subrect.Dimensions.Height", in_h);
+    set_float(params, "DLSS.Pre.Exposure", 1.f);
+    set_float(params, "DLSS.Exposure.Scale", 1.f);
+    using Eval = int (*)(VkCommandBuffer, void*, void*, void*);
+    auto evaluate = reinterpret_cast<Eval>(ngx_symbol("NVSDK_NGX_VULKAN_EvaluateFeature"));
+    denoiser.recorded = tenant_retire_completion();
+    denoiser.result = evaluate ? evaluate(cmd, denoiser.feature, params, nullptr) : static_cast<int>(0xBAD00000);
+    sampled(false);
+    if (!ngx_ok(denoiser.result)) { denoiser.failed = true; return false; }
+    return true;
+}
+
 void ngx_from_tonemap(VkCommandBuffer cmd) {
     display_state.upscale_ready = false;
     if (!ngx_active()) return;
@@ -629,13 +773,12 @@ void ngx_from_tonemap(VkCommandBuffer cmd) {
 }
 
 void cleanup_ngx() noexcept {
+    ngx_release_denoiser();
     ngx_release_feature();
     // Parameter maps require an initialized NGX instance; release them before
-    // Shutdown1 tears down the driver allocator and its device state.
+    // the shutdown tears down the driver allocator and its device state.
     ngx_release_parameters();
-    if (ngx.ready) {
-        using Shutdown = int (*)(VkDevice);
-        if (auto shutdown = reinterpret_cast<Shutdown>(ngx_symbol("NVSDK_NGX_VULKAN_Shutdown1"))) shutdown(device);
-    }
+    if (ngx.ready) ngx_shutdown();
     ngx = {};
+    denoiser = {};
 }

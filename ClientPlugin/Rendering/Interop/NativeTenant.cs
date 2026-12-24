@@ -14,6 +14,8 @@ public struct NativeTenantStats
     public ulong Measurements;
     public bool RayQuery => (Features & 1) != 0;
     public bool Timestamps => (Features & 2) != 0;
+    /// <summary>DLSS Ray Reconstruction: 0 not asked for or coming up, 1 ready, otherwise 2 with the low bits of NVIDIA's result above bit 4.</summary>
+    public int RayReconstruction => (Features & 8) != 0 ? 2 | (int)(Features >> 16) << 4 : (Features & 4) != 0 ? 1 : 0;
 }
 
 /// <summary>
@@ -36,6 +38,7 @@ public sealed partial class NativeBackend
     TenantCreateBufferFn tenantCreateBuffer; TenantCreateImageFn tenantCreateImage; TenantCreateComputeFn tenantCreateCompute; TenantCreateRasterFn tenantCreateRaster;
     TenantDestroyFn tenantDestroy; TenantCreateAccelFn tenantCreateAccel; TenantRecordFn tenantRecord; TenantReadbackFn tenantReadback; TenantStatsFn tenantStats;
     Dictionary<string, Delegate> tenantSession;
+    string denoiserFolder;
 
     public const int TenantCommandBytes = 128, TenantBindingBytes = 32;
 
@@ -83,6 +86,16 @@ public sealed partial class NativeBackend
     }
     public NativeTenantStats TenantStats() { tenantStats ??= PostFunction<TenantStatsFn>("sevk_tenant_stats"); Check(tenantStats(context, out var s), context); return s; }
 
+    /// <summary>Names the folder of the tenant's Ray Reconstruction library (command 12) and reports its state; call it while recording.</summary>
+    public int TenantRayReconstruction(string folder)
+    {
+        folder ??= string.Empty;
+        if (folder == denoiserFolder) return TenantStats().RayReconstruction;
+        var path = System.Text.Encoding.UTF8.GetBytes(folder); var command = new byte[TenantCommandBytes];
+        BitConverter.GetBytes(12u).CopyTo(command, 0); BitConverter.GetBytes((ulong)path.Length).CopyTo(command, 104);
+        TenantRecord(command, null, path); denoiserFolder = folder; return 0;
+    }
+
     /// <summary>
     /// The session a RayScene v1 frame carries at frame[7][1]: BCL delegates only, so tenants bind it by name.
     /// ApiVersion: Func&lt;int&gt;; CreateBuffer: Func&lt;long,ulong&gt;; CreateImage: Func&lt;int,int,int,int,int,ulong&gt;
@@ -92,7 +105,8 @@ public sealed partial class NativeBackend
     /// Stats: Func&lt;ulong[]&gt; {buffers, images, pipelines, bytes, frames, commands, dispatches, draws, rejected, builds, accels};
     /// RayQuery: Func&lt;bool&gt;; CreateAccel: Func&lt;bool,ulong&gt; (top level when true);
     /// Timing: Func&lt;double[]&gt; {GPU milliseconds of the latest completed tenant list, completed measurements}
-    /// (NaN, 0 without timestamps).
+    /// (NaN, 0 without timestamps);
+    /// RayReconstruction: Func&lt;string,int&gt; (folder holding nvngx_dlssd.dll) 0 coming up, 1 ready for command 11, 2 in the low bits refused.
     /// </summary>
     public IReadOnlyDictionary<string, Delegate> TenantSession()
     {
@@ -107,6 +121,7 @@ public sealed partial class NativeBackend
             ["RayQuery"] = (Func<bool>)(() => TenantStats().RayQuery),
             ["CreateAccel"] = (Func<bool, ulong>)TenantCreateAccel,
             ["Timing"] = (Func<double[]>)(() => { var s = TenantStats(); return new[] { s.Timestamps && s.Measurements > 0 ? s.GpuMilliseconds : double.NaN, s.Measurements }; }),
+            ["RayReconstruction"] = (Func<string, int>)TenantRayReconstruction,
             ["Record"] = (Action<byte[], byte[], byte[]>)TenantRecord,
             ["Readback"] = (Action<ulong, int, long, byte[]>)TenantReadback,
             ["Stats"] = (Func<ulong[]>)(() => { var s = TenantStats(); return new[] { s.Buffers, s.Images, s.Pipelines, s.Bytes, s.Frames, s.Commands, s.Dispatches, s.Draws, s.Rejected, s.Builds, s.Accels }; }),

@@ -724,7 +724,11 @@ SEVK_API int32_t SEVK_CALL sevk_readback_hdr(void* ctx, void* rgba16f, uint64_t 
  * 9 build BLAS targets[0] (ray query): x triangles of uint32 index triples from buffer targets[1] at offset over float3
  *   positions in buffer source (value[0] stride, value[1] vertex count); flags 1 builds x 24-byte AABBs from source at offset.
  *   Geometry is non-opaque, so ray queries see every candidate,
- * 10 build TLAS targets[0] from x 80-byte blob records {VkTransformMatrixKHR rows, custom index, mask, flags, pad, BLAS id, 0}.
+ * 10 build TLAS targets[0] from x 80-byte blob records {VkTransformMatrixKHR rows, custom index, mask, flags, pad, BLAS id, 0},
+ * 11 DLSS Ray Reconstruction: bindings 0-7 are tenant images {HDR color, output, linear depth, motion (previous minus current),
+ *   diffuse albedo, specular albedo, normal with linear roughness in w, specular hit distance}; the output may be larger than the inputs.
+ *   blob: 40 floats {jitter xy, motion scale to input pixels xy, world-to-view, view-to-clip (row vectors), reset, 0, 0, 0},
+ * 12 names the folder that holds the Ray Reconstruction library (UTF-8 blob, empty = none) and brings it up; features bit2 or bit3 answers.
  * Binding kinds: 0 null (zero dummy), 1 tenant image (sampled or storage per shader), 2 tenant buffer,
  * 3 uniform from blob (blob_offset as offset, bytes), 4 renderer image id (guest sentinels), 5 world texture id,
  * 6 world frame block (b0, 1280 bytes), 7 sampler (id 0 linear wrap, 1 linear clamp, 2 point clamp),
@@ -742,7 +746,7 @@ typedef struct SevkTenantBinding { uint32_t binding, kind; uint64_t id, offset, 
 typedef struct SevkTenantStats {
     uint32_t size, buffers, images, pipelines;
     uint64_t bytes, frames, commands, dispatches, draws, rejected, builds;
-    uint32_t accels, features; /* features bit0: ray query, bit1: GPU timestamps */
+    uint32_t accels, features; /* features bit0: ray query, bit1: GPU timestamps, bit2: Ray Reconstruction ready, bit3: refused (bits 16-27: low bits of the NGX result) */
     double gpu_ms; /* GPU time of the latest completed tenant list */
     uint64_t measurements; /* completed timestamp pairs */
 } SevkTenantStats;
