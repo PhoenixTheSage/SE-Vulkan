@@ -52,6 +52,9 @@ public sealed partial class Plugin
     // Opt-in: suspending the launch thread to read its stack froze about one run in three.
     static readonly bool sertProfile = Environment.GetEnvironmentVariable("SE_VULKAN_SERT_PROFILE") == "1";
     static readonly bool sertDebugViews = Environment.GetEnvironmentVariable("SE_VULKAN_SERT_DEBUG_VIEWS") == "1";
+    // Views from the saved player position, turning a quarter each time, instead of the spectator and lamp views.
+    static readonly bool sertInside = Environment.GetEnvironmentVariable("SE_VULKAN_SERT_INSIDE") == "1";
+    MatrixD sertInsideView = MatrixD.Identity;
     int sertView = -1;
     double sertSampled;
 #if NETFRAMEWORK
@@ -66,7 +69,10 @@ public sealed partial class Plugin
         sertConfig = sertAssembly.GetType("ClientPlugin.Config", true).GetField("Current").GetValue(null);
         SertSet("Enabled", false); SertSet("HardwareAcceleration", true); SertSet("RayTracedShadows", true); SertSet("ShadowDebugView", "Lighting");
         var position = MySpectator.Static.Position; var target = position + MySpectator.Static.Orientation.Forward * 10;
-        Camera(position, target);
+        // Where the player stood when saving, usually indoors; the spectator may be anywhere.
+        var player = sertInside ? MySession.Static.LocalCharacter : null;
+        if (player != null) { var head = player.WorldMatrix; sertInsideView = head; position = head.Translation + head.Up * 1.6; target = position + head.Forward * 10; }
+        Camera(position, target); if (player != null) MySpectator.Static.SetTarget(target, sertInsideView.Up);
         sertLamps = MyEntities.GetEntities().OfType<MyCubeGrid>().SelectMany(g => g.GetFatBlocks().OfType<MyLightingBlock>())
             .Where(l => l.IsWorking).OrderBy(l => Vector3D.DistanceSquared(l.PositionComp.GetPosition(), position)).ToArray();
         File.WriteAllLines(Path.Combine(reports, "sert-lamps.txt"), sertLamps.Take(40).Select(l => l.CubeGrid.DisplayName + "; " + l.BlockDefinition.Id.SubtypeName + "; " +
@@ -81,6 +87,12 @@ public sealed partial class Plugin
     // Stands clear of a lamp and looks across its light, so blocks near it should cast visible shadows.
     bool SertLampView(int index)
     {
+        if (sertInside)
+        {
+            var eye = sertInsideView.Translation + sertInsideView.Up * 1.6; int turn = index / 3 + 1; if (turn > 3) return false;
+            var forward = turn == 1 ? sertInsideView.Right : turn == 2 ? sertInsideView.Backward : sertInsideView.Left;
+            Camera(eye, eye + forward * 10); MySpectator.Static.SetTarget(eye + forward * 10, sertInsideView.Up); return true;
+        }
         if (index >= sertLamps.Length) return false;
         var lamp = sertLamps[index]; var at = lamp.PositionComp.GetPosition(); var best = at; double clear = 0; Vector3D look = default;
         for (int i = 0; i < 26; ++i)
@@ -91,6 +103,12 @@ public sealed partial class Plugin
             if (free > clear) { clear = free; best = at + d * Math.Max(.7, free * .8); look = at - d * 2; }
         }
         Camera(best, look); return true;
+    }
+    long SertDrawn()
+    {
+        const BindingFlags any = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        var plugin = sertAssembly.GetType("ClientPlugin.Plugin", true).GetProperty("Instance", BindingFlags.Public | BindingFlags.Static).GetValue(null);
+        return Convert.ToInt64(plugin.GetType().GetField("composed", any).GetValue(plugin));
     }
     long SertFrames()
     {
@@ -114,22 +132,26 @@ public sealed partial class Plugin
         if (sertDenoisers) { CompareSertDenoisers(seconds); return; }
         if (seconds < sertNext) return;
         string view = sertView < 0 ? "saved" : "lamp" + sertView;
+        // Building a station's scene takes from seconds to half a minute: count frames SE-RT drew, never seconds.
+        long drawn = SertDrawn();
+        if (sertStage >= 1 && sertStage <= 7 && drawn - sertSince < (sertStage == 1 ? 150 : 40)) { if (seconds > sertNext + 120) throw new InvalidOperationException("SE-RT drew no frames: " + SertReport()); return; }
+        sertSince = drawn;
         switch (sertStage)
         {
-            case 0: sertNext = seconds + (sertView < 0 ? 8 : 3); break;
-            case 1: Capture(view + "-native"); sertNext = seconds + 2; break;
-            case 2: SertSet("Enabled", true); sertNext = seconds + (sertView < 0 ? 25 : 8); break;
-            case 3: Capture(view + "-sert"); sertNext = seconds + 2; if (!sertDebugViews) sertStage = 9; break;
-            case 4: SertSet("ShadowDebugView", "SelectedLightVisibility"); sertNext = seconds + 2; break;
-            case 5: Capture(view + "-visibility"); sertNext = seconds + 2; break;
-            case 6: SertSet("ShadowDebugView", "SampleValidity"); sertNext = seconds + 2; break;
-            case 7: Capture(view + "-validity"); sertNext = seconds + 2; break;
-            case 8: SertSet("ShadowDebugView", "DirectLighting"); sertNext = seconds + 3; break;
-            case 9: Capture(view + "-direct"); sertNext = seconds + 2; break;
+            case 0: SertSet("Enabled", true); sertNext = seconds + 3; break;
+            case 1: Capture(view + "-sert"); sertNext = seconds + 1; if (!sertDebugViews) sertStage = 7; break;
+            case 2: SertSet("ShadowDebugView", "RayCoverage"); sertNext = seconds + 1; break;
+            case 3: Capture(view + "-coverage"); sertNext = seconds + 1; break;
+            case 4: SertSet("ShadowDebugView", "SelectedLightVisibility"); sertNext = seconds + 1; break;
+            case 5: Capture(view + "-visibility"); sertNext = seconds + 1; break;
+            case 6: SertSet("ShadowDebugView", "DirectLighting"); sertNext = seconds + 2; break;
+            case 7: Capture(view + "-direct"); sertNext = seconds + 1; break;
+            // The plain picture last, so its exposure has settled too.
+            case 8: SertSet("ShadowDebugView", "Lighting"); SertSet("Enabled", false); sertNext = seconds + 3; break;
+            case 9: Capture(view + "-native"); sertNext = seconds + 1; break;
             case 10:
-                SertSet("ShadowDebugView", "Lighting"); SertSet("Enabled", false);
-                if (++sertView < 3 && SertLampView(sertView * 3)) { sertStage = 0; sertNext = seconds + 1; return; }
-                sertNext = seconds + 2; break;
+                if (++sertView < 3 && SertLampView(sertView * 3)) { sertStage = 0; sertNext = seconds + .5; return; }
+                sertNext = seconds + 1; break;
             case 11:
                 if (captureNames.Any(name => !File.Exists(Path.Combine(reports, name + ".png")))) { sertNext = seconds + 2; return; }
                 completed = true; completedAt = clock.Elapsed.TotalSeconds;

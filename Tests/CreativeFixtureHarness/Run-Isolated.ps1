@@ -24,8 +24,11 @@ param(
     [switch]$SeRtMotion,
     [string]$SeRtWorld,
     [switch]$SeRtProfile, # with SeRtWorld: CPU profile of the launch thread; can freeze the game
+    [switch]$SeRtInside, # with SeRtWorld: look from the saved player position, in four directions
     [switch]$SeRtDebugViews, # with SeRtWorld: also capture the shadow debug views
     [switch]$SeRtDenoisers, # with SeRtWorld: every denoiser on the same views, images and GPU time
+    [string[]]$SeRtWith, # with SeRtWorld: other plugins to load, with the user's own settings (DLSS, HdrRender, FRS, FrameGen, Reflex, SSGI, Aurora, FinalFrontier)
+    [string]$SeRtSettings, # with SeRtWorld: user data folder whose game and plugin settings the run copies
     [switch]$SeRtCosts, # with SeRtWorld: GPU time of each SE-RT pass instead of captures
     [ValidateRange(640,7680)][int]$Width = 640,
     [ValidateRange(480,4320)][int]$Height = 480,
@@ -72,6 +75,7 @@ if($GlassOverlap -and ($Transparency -or $AnomalyParity -or $LightingDiagnostics
 if($MeshDecals -and ($GlassOverlap -or $Transparency -or $AnomalyParity -or $LightingDiagnostics -or $Postprocessing -or $Asteroids -or $Planets)){throw 'MeshDecals requires its independent pinned scene.'}
 if($SeRtMotion -and !$SeRt){throw 'SeRtMotion needs SeRt.'}
 if($SeRtWorld -and (!$SeRt -or $SeRtMotion -or $LoadFixtureWorld)){throw 'SeRtWorld needs SeRt and runs on its own.'}
+if(($SeRtWith -or $SeRtSettings) -and !$SeRtWorld){throw 'SeRtWith and SeRtSettings need SeRtWorld.'}
 if($SeRt -and ($GlassOverlap -or $MeshDecals -or $Reflex -or $AnomalyParity -or $Backend -ne 'Vulkan')){throw 'SeRt is an independent Vulkan scene; do not combine it with other fixtures.'}
 if($LightingDiagnostics -and !$AnomalyParity){throw 'LightingDiagnostics uses the controlled AnomalyParity camera/environment scenario.'}
 if($StaticLightingDiagnostics -and !$LightingDiagnostics){throw 'StaticLightingDiagnostics requires LightingDiagnostics.'}
@@ -191,6 +195,25 @@ if($SeRt) {
     Copy-FixtureAssets (Join-Path $sertRoot 'Assets') (Join-Path $sertLocal 'Assets')
     $sertId='<string>A32679E6-2B84-4E8F-B560-A84BC52F3286</string>'
 }
+if($SeRtWith) {
+    $companions=@{DLSS=@('SE-DLSS','SpaceEngineersDLSS');HdrRender=@('HdrRender','HdrOutput');FRS=@('SE-FRS','SpaceEngineersFRS');FrameGen=@('SE-FG','SpaceEngineersFrameGen','FrameGen.xml');Reflex=@('SE-Reflex','Reflex');SSGI=@('Prism.SSGI','Prism.SSGI','plugin.xml');Aurora=@('se-aurora','Aurora');FinalFrontier=@('FinalFrontier','FinalFrontier')}
+    foreach($name in $SeRtWith) {
+        if(!$companions.ContainsKey($name)){throw "Unknown SeRtWith plugin: $name"}
+        $entry=$companions[$name];$root=Join-Path $siblings $entry[0];$xmlName=if($entry.Count -gt 2){$entry[2]}else{$entry[1]+'.xml'}
+        $destination=Join-Path $edition ('Local/'+$entry[1]);New-Item -ItemType Directory -Force -Path $destination | Out-Null
+        Copy-Item -LiteralPath (Join-Path $root ('ClientPlugin/bin/Release/net48/'+$entry[1]+'.dll')) -Destination (Join-Path $destination 'plugin.dll')
+        if(Test-Path -LiteralPath (Join-Path $root 'Assets')){Copy-FixtureAssets (Join-Path $root 'Assets') (Join-Path $destination 'Assets')}
+        # Downloaded assets have no local path; their files sit in the repository and are found beside the DLL.
+        $manifest=[xml](Get-Content -LiteralPath (Join-Path $root $xmlName) -Raw)
+        foreach($asset in @($manifest.DocumentElement.SelectNodes('Asset'))) {
+            $path=$asset.GetAttribute('Path');$source=if($path){Join-Path $root $path}
+            if($source -and (Test-Path -LiteralPath $source -PathType Container)){Copy-FixtureAssets $source (Join-Path $destination $path)}else{[void]$asset.ParentNode.RemoveChild($asset)}
+        }
+        $manifest.Save((Join-Path $destination 'plugin.xml'))
+        Get-ChildItem -LiteralPath (Join-Path $root 'Assets') -File -Filter *.dll -ErrorAction SilentlyContinue | Copy-Item -Destination $destination
+        $sertId+='<string>'+$manifest.DocumentElement.SelectSingleNode('Id').InnerText+'</string>'
+    }
+}
 $observerId = ''
 if ($ObserveD3D11) {
     $observerLocal = Join-Path $edition 'Local/D3D11DeviceObserver'
@@ -246,6 +269,16 @@ if($LightingDiagnostics -or $GlassOverlap -or $MeshDecals) {
 <?xml version="1.0" encoding="utf-8"?>
 <VulkanConfig><RequestedBackend>$Backend</RequestedBackend><EnableValidation>$((!$NoValidation).ToString().ToLowerInvariant())</EnableValidation><RecoveryRequired>false</RecoveryRequired><RetryGeneration>0</RetryGeneration><LastFailure /></VulkanConfig>
 "@ | Set-Content -LiteralPath (Join-Path $gameData 'Storage/Vulkan.cfg') -Encoding utf8
+if($SeRtSettings) {
+    Get-ChildItem -LiteralPath (Join-Path $SeRtSettings 'Storage') -File -Filter *.cfg | Where-Object Name -ne 'Vulkan.cfg' | Copy-Item -Destination (Join-Path $gameData 'Storage')
+    # Without this, saving indents empty values and the game cannot parse them.
+    $userConfig=New-Object System.Xml.XmlDocument;$userConfig.PreserveWhitespace=$true;$userConfig.Load((Join-Path $SeRtSettings 'SpaceEngineers.cfg'))
+    foreach($pair in @(@('GraphicsRenderer','DirectX 11'),@('ScreenWidth',"$Width"),@('ScreenHeight',"$Height"),@('WindowMode','0'))) {
+        $item=@($userConfig.SelectNodes('//dictionary/item') | Where-Object {$_.Key -eq $pair[0]})
+        foreach($found in $item){$found.SelectSingleNode('Value/Value').InnerText=$pair[1]}
+    }
+    $userConfig.Save((Join-Path $gameData 'SpaceEngineers.cfg'))
+}
 if ($ShaderCacheFrom) { Copy-FixtureAssets (Join-Path $ShaderCacheFrom 'GameData/Storage/Vulkan') (Join-Path $gameData 'Storage/Vulkan') }
 $gameData | Set-Content -LiteralPath (Join-Path $gameData '.se-vulkan-creative-fixture') -Encoding utf8
 if (!$ValidationLayerPath) { $ValidationLayerPath = Join-Path $repository 'Native/build/validation/Bin' }
@@ -256,6 +289,7 @@ $environmentChanges = @{
     SE_VULKAN_POSTPROCESS_FIXTURE=([int]$Postprocessing.IsPresent).ToString()
     SE_VULKAN_ANOMALY_PARITY=([int]$AnomalyParity.IsPresent).ToString()
     SE_VULKAN_SERT_PROFILE=([int]$SeRtProfile.IsPresent).ToString()
+    SE_VULKAN_SERT_INSIDE=([int]$SeRtInside.IsPresent).ToString()
     SE_VULKAN_SERT_DEBUG_VIEWS=([int]$SeRtDebugViews.IsPresent).ToString()
     SE_VULKAN_SERT_FIXTURE=$(if($SeRtMotion){'motion'}elseif($SeRtWorld -and $SeRtCosts){'costs'}elseif($SeRtWorld -and $SeRtDenoisers){'denoisers'}elseif($SeRtWorld){'world'}else{([int]$SeRt.IsPresent).ToString()})
     SE_VULKAN_LIGHTING_DIAGNOSTICS=([int]$LightingDiagnostics.IsPresent).ToString()

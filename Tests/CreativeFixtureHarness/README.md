@@ -337,6 +337,17 @@ ordinary timed fixture remains separate. Compare its completed probe folders
 with `Compare-LightingProbes.py --mesh-fixture`; this route requires the
 immediate control and reports all faces/mips without assigning a parity verdict.
 
+## SE-RT in a real save
+
+`-SeRt -SeRtWorld <save folder>` captures SE-RT and native light in a copy of a save.
+
+- `-SeRtInside` looks from the saved player's head in four directions. The camera is then inside the player's own body, as in first person; the default spectator views are not.
+- `-SeRtDebugViews` adds ray coverage (green: ray traced, magenta: native light), light visibility and direct light.
+- `-SeRtWith DLSS,HdrRender,...` loads the Release builds of those plugins too.
+- `-SeRtSettings <user data folder>` copies the plugin and graphics settings from there, except `Vulkan.cfg`.
+
+Captures wait for frames SE-RT really drew, because a station's scene can take half a minute to build.
+
 ## Reflex integration lane
 
 `-Reflex` snapshots the real sibling Anomaly, SE-Reflex and SE-FG builds into the private profile and uses the native build-reflex DLL/shaders. It records `reflex-history.txt` while cycling the real SE-Reflex Config.Mode property through On, Boost, Off and rearm during the world exercise. It seeds VerticalSync=0 only in private game data so the FG path can run. Status records accepted mode, availability, driver state where available, native counters and detailed FG gating. This is not a visible settings-widget test or a latency-reduction assertion. Prefer `-PrepareOnly` and the existing hash-checked Start-Prepared launcher. See SE-Reflex/Docs/LiveIntegration.md for completed run evidence and unresolved native behavior.
