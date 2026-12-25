@@ -567,6 +567,12 @@ beside the private plugin, matching DLSS's documented local deployment. Add
 profile. DLSS's upscale claim makes Anomaly demand velocity, so the frame renders motion vectors.
 Check `DLSS: NGX evaluating` in `SpaceEngineers.log` and the `indexed motion draws` counter.
 
+`-HudMapProject '<Final Frontier repository>'` with `-RichHudAudit` opens the 3D map
+instead and drives Anomaly's live view with a synthetic cursor: rest, orbit, pan. It
+works on both backends and writes `Reports/live-map.json` (rendered frames, builds and
+ticks per phase) and `live-map-*.png`. The world must contain Rich HUD Master
+(1965654081). Orbit builds should match rendered frames, not the 60 Hz ticks.
+
 `Reports/hud-open.txt` is a command/registration acknowledgment, not visual proof.
 Inspect the screenshot and `hud-packets.json`. A populated packet queue can still
 be invisible if the final scene source bypasses it. Current NGX-enabled runs also

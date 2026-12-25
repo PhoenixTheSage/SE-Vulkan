@@ -18,6 +18,7 @@ public sealed partial class Plugin
     bool hudAuditCaptured;
     void AuditRichHud(double seconds)
     {
+        if(HudMapAuditEnabled){AuditLiveMap(seconds);return;}
         if(hudAuditOpened<0)
         {
             var assembly=AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(a=>a.GetType("ClientPlugin.RichHud.RichHudSupport")!=null);

@@ -23,6 +23,8 @@
     # Live throughput qualification needs a visible, non-occluded game window.
     [switch]$VisibleBenchmark,
     [string]$HudDlssProject,
+    # With RichHudAudit: Final Frontier repository. Opens its map instead of the terminal and drives the live view.
+    [string]$HudMapProject,
     # Pin a SpaceEngineersDLSS.dll for a flight benchmark with DLSS enabled (needs -HudDlssProject for
     # its manifest and NGX library, and -BenchmarkAnomaly); its velocity demand turns on motion vectors.
     [string]$BenchmarkDlss,
@@ -284,6 +286,16 @@ if($RichHudAudit -or $BenchmarkAnomaly){
     Copy-Item -LiteralPath (Join-Path $AnomalyProject 'Anomaly.xml') -Destination (Join-Path $localAnomaly 'plugin.xml')
     Copy-Item -LiteralPath (Join-Path $AnomalyProject 'Assets') -Destination $localAnomaly -Recurse
 }
+if($HudMapProject){
+    if(!$RichHudAudit){throw 'HudMapProject requires RichHudAudit.'}
+    & dotnet build (Join-Path $HudMapProject 'ClientPlugin/ClientPlugin.csproj') -c Release -f net10.0 -p:RunPostBuildEvent=Never | Out-Host
+    if($LASTEXITCODE -ne 0){throw 'Final Frontier audit build failed.'}
+    $localMap=Join-Path $edition 'Local/FinalFrontier'
+    New-Item -ItemType Directory -Force -Path $localMap | Out-Null
+    Copy-Item -LiteralPath (Join-Path $HudMapProject 'ClientPlugin/bin/Release/net10.0/FinalFrontier.dll') -Destination (Join-Path $localMap 'plugin.dll')
+    Copy-Item -LiteralPath (Join-Path $HudMapProject 'FinalFrontier.xml') -Destination (Join-Path $localMap 'plugin.xml')
+    Copy-Item -LiteralPath (Join-Path $HudMapProject 'Assets') -Destination $localMap -Recurse
+}
 if($BenchmarkDlss -and (!$HudDlssProject -or !$BenchmarkAnomaly)){throw 'BenchmarkDlss requires HudDlssProject and BenchmarkAnomaly.'}
 if(($RichHudAudit -and $HudDlssProject) -or $BenchmarkDlss){
     if(!$BenchmarkDlss){& dotnet build (Join-Path $HudDlssProject 'ClientPlugin/ClientPlugin.csproj') -c Release -f net10.0 -p:RunPostBuildEvent=Never | Out-Host
@@ -321,7 +333,10 @@ foreach($file in 'Sandbox.sbc','Sandbox_config.sbc'){
     if(Test-Path -LiteralPath $path){$checkpoint=[xml](Get-Content -LiteralPath $path -Raw);$autosave=$checkpoint.SelectSingleNode('//Settings/AutoSaveInMinutes');if($autosave){$autosave.InnerText='0';$checkpoint.Save($path)}}
 }
 Copy-Item -LiteralPath (Join-Path $sourceData 'SpaceEngineers.cfg') -Destination $data
-if($ShaderCacheFrom){Copy-Item -LiteralPath (Join-Path $ShaderCacheFrom 'GameData/Storage/Vulkan') -Destination (Join-Path $data 'Storage') -Recurse}
+if($ShaderCacheFrom){
+    if($Backend -eq 'Dx11'){Copy-Item -LiteralPath (Join-Path $ShaderCacheFrom 'GameData/ShaderCache2') -Destination $data -Recurse}
+    else{Copy-Item -LiteralPath (Join-Path $ShaderCacheFrom 'GameData/Storage/Vulkan') -Destination (Join-Path $data 'Storage') -Recurse}
+}
 if($IdleEffects){
     foreach($name in 'SpaceEngineersDLSS','SpaceEngineersFRS','SpaceEngineersFrameGen','Clouds','Shadows','Aurora','FinalFrontier','SERT','HdrRender','HdrOutput'){
         $path=Join-Path $data ('Storage/'+$name+'.cfg')
@@ -377,6 +392,7 @@ if($BenchmarkAnomaly){
     [IO.File]::WriteAllText((Join-Path $runRoot 'anomaly-sha256.txt'),(Get-FileHash -LiteralPath $BenchmarkAnomaly).Hash)
 }
 if($RichHudAudit -or $BenchmarkAnomaly){$node=$profile.CreateElement('string');$node.InnerText='A9C29274-E447-49EE-881B-C980E6D190FD';[void]$local.AppendChild($node)}
+if($HudMapProject){$node=$profile.CreateElement('string');$node.InnerText='E9ADD937-9C0E-4F08-82BD-9298E36C7690';[void]$local.AppendChild($node)}
 if(($RichHudAudit -and $HudDlssProject) -or $BenchmarkDlss){$node=$profile.CreateElement('string');$node.InnerText='B6469FEE-83BF-44A9-93F9-B4A252527C35';[void]$local.AppendChild($node)}
 $profilePath=Join-Path $edition 'Profiles/ScenePerformance.xml';$profile.Save($profilePath)
 $arguments='-bin64 "{0}" -profile "{1}" -appdata "{2}" -noUpdate -noSplash -noDiscord -noStats -noPrompt -stableLogs' -f $Bin64,$profilePath,$data
@@ -384,6 +400,7 @@ $changes=@{SE_VULKAN_PERF_DATA=$data;SE_VULKAN_PERF_BACKEND=$Backend;SE_VULKAN_A
 $changes.SE_VULKAN_PERF_EXCLUSIVE=if($ExclusiveFullscreen){'1'}else{'0'}
 $changes.SE_VULKAN_HUD_REQUIRE_NGX=if($RichHudAudit -and $HudDlssProject){'1'}else{'0'}
 $changes.SE_VULKAN_HUD_AUDIT=if($RichHudAudit){'1'}else{'0'}
+$changes.SE_VULKAN_HUD_MAP_AUDIT=if($HudMapProject){'1'}else{'0'}
 $changes.SE_VULKAN_COMPARE_BATCHING=if($CompareRigidBatching){'1'}else{'0'}
 $changes.SE_VULKAN_COMPARE_BATCH_HINTS=if($CompareBatchHints){'1'}else{'0'}
 $changes.SE_VULKAN_COMPARE_BATCH_CELLS=if($CompareBatchCells){'1'}else{'0'}
