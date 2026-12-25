@@ -1239,6 +1239,8 @@ void render_world(){
     // Mark 7 is internal: public Before/AfterFullscreen phases stay unchanged.
     if(guest.has_early_owned){frame_mark("anomaly early products");guest_replay(cmd,7);}
     frame_mark("postprocess prepare");prepare_postprocess(cmd,slot);
+    // About half of the GPU frame lies on each side (see split_frame).
+    if(fg_generating.load(std::memory_order_relaxed)&&paced_presents())cmd=split_frame();
     frame_mark("light tile selection");dispatch_light_tiles(cmd,slot);
     frame_mark("shadow resolve");auto lighting=world_light_set(slot);
     auto attachment=[&](Image& image){barrier(cmd,image.handle,world.initialized?VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_ASPECT_COLOR_BIT,world.initialized?(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT):VK_PIPELINE_STAGE_2_NONE,world.initialized?VK_ACCESS_2_SHADER_SAMPLED_READ_BIT:0,VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);VkRenderingAttachmentInfo a{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};a.imageView=image.view;a.imageLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;a.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;a.storeOp=VK_ATTACHMENT_STORE_OP_STORE;VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};info.renderArea={{0,0},extent};info.layerCount=1;info.colorAttachmentCount=1;info.pColorAttachments=&a;vkCmdBeginRendering(cmd,&info);};

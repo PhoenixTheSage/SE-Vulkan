@@ -196,6 +196,17 @@ process. The second phase has a five-second transition warmup and its own
 capture/reports under `Reports/without-rigid-batching`. Order and simulation
 time still differ; this is a controlled diagnostic, not a promise of speedup.
 
+## Frame generation off and on
+
+`-CompareFrameGen -UserPlugins -Uncapped` switches SE-FG off and on in six alternating legs of one process, with the
+camera swinging along the same path in each. `Reports/framegen-ab.json` holds real and shown frame rates, the overlay
+line and SE-FG's status; there is one screenshot per leg. On Vulkan the status ends with
+`pacing=<generated on screen>+<real on screen>ms split=<share>% wait=<worker>/<queue and image>/<GPU>
+call=<generated>/<real>`. Even pacing means the two pacing values are close; `split` is the share of frames submitted in
+two halves with the held real frame presented between them; `call` is the time inside the two present calls.
+`SE_VULKAN_FG_HOLD=1.5` makes every frame take the split path, for validated runs that are capped at 60 frames per second. Choose a resolution at which the game stays well below the display's refresh rate, or
+generation is idle by design. `-ShaderCacheFrom <earlier run folder>` avoids a cold shader compile.
+
 ## Nsight Systems 2026.5.1
 
 From an **elevated PowerShell**, run the same saved-world lane with:

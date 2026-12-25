@@ -6,6 +6,10 @@
 
 - The upscaler mip bias also applies to upscalers that plugins register with `sevk_register_upscaler`; it covered only DLSS and FSR.
 
+- Frame generation shows the generated frame before the real frame it leads to, with the real frame half a frame interval later. It was presented after the real frame, without pacing, so motion stepped back once per frame. A worker thread now presents both images. While generating, a frame's commands are submitted in two halves and the held real frame is presented between them, because a present blocks until GPU work queued after it has finished. Frame generation uses mailbox presentation; immediate mode, which is much slower in a window, needs the tearing option. The swapchain gets three spare images while generation is requested and returns to its ordinary form when it is switched off.
+
+- Generated frames keep the HUD at the right scale (sprites used an unset logical size), include passes that guests draw after upscaling, and cost nothing while generation is idle: with VSync, or when the game alone fills the display, no history is copied and motion is not drawn for it. The refresh decision uses the smoothed frame interval and the monitor the window is on.
+
 - Ray-tracing plugins can run DLSS Ray Reconstruction through the tenant session (commands 11 and 12), sharing the renderer's NGX instance with DLSS.
 
 - Fix an access violation at exit after DLSS had run: the driver's NGX device shutdown damaged the Vulkan device object before it was destroyed.

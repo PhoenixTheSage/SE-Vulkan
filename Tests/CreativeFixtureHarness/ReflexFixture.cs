@@ -69,7 +69,7 @@ public sealed partial class Plugin
         report += "\nlatency=" + (timings == null ? "missing" : string.Join(",", timings.Select(v => v?.ToString() ?? "null")));
         var fgRuntime = ReflexType("SpaceEngineersFrameGen", "ClientPlugin.FrameGen.FrameGenRuntime");
         var fgHost = ReflexType("SpaceEngineersFrameGen", "ClientPlugin.FrameGen.FrameGenHost");
-        if (dx == null)
+        if (expectedBackend == ClientPlugin.Bootstrap.RendererBackend.Vulkan)
         {
             var fgVulkan = ReflexType("SpaceEngineersFrameGen", "ClientPlugin.FrameGen.FrameGenVulkan");
             report += "\nFGnative=" + fgVulkan?.GetMethod("StatusText")?.Invoke(null, null);

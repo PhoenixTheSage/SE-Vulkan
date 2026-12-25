@@ -37,6 +37,7 @@ param(
     [switch]$ReflexMinimize,
     [switch]$ReflexTiming,
     [switch]$ReflexOverlay,
+    [string]$ShaderCacheFrom, # earlier run root: start from a copy of its shader and pipeline cache (skips the cold compile)
     [switch]$DisableSteamOverlay,
     [switch]$LightingDiagnostics,
     [switch]$StaticLightingDiagnostics,
@@ -85,6 +86,9 @@ function Copy-FixtureAssets([string]$Source,[string]$Target) {
     $global:LASTEXITCODE=0
 }
 $repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
+# Sibling plugin repositories sit beside the main checkout, also when this runs from a git worktree.
+$siblings = [IO.Path]::GetFullPath((Join-Path $repository '..'))
+if (!(Test-Path -LiteralPath (Join-Path $siblings 'Anomaly'))) { $siblings = Split-Path -Parent (Split-Path -Parent (& git -C $repository rev-parse --path-format=absolute --git-common-dir)) }
 $gameBin = [IO.Path]::GetFullPath($Bin64)
 $pulsarSource = [IO.Path]::GetFullPath($Pulsar)
 if (!$PrepareOnly -and (Get-Process -Name SpaceEngineers,Legacy,Interim -ErrorAction SilentlyContinue)) { throw 'A game/Pulsar process is already running; isolated Creative fixture was not launched.' }
@@ -95,20 +99,20 @@ if(($GlassOverlap -or $MeshDecals) -and !(Test-Path -LiteralPath (Join-Path $rep
 & dotnet build (Join-Path $repository 'ClientPlugin/ClientPlugin.csproj') -c Release -p:RunPostBuildEvent=Never
 if ($LASTEXITCODE -ne 0) { throw 'Current managed renderer build failed.' }
 if ($AnomalyParity -or $Reflex -or $SeRt) {
-    $anomalyRoot = [IO.Path]::GetFullPath((Join-Path $repository '../Anomaly'))
+    $anomalyRoot = [IO.Path]::GetFullPath((Join-Path $siblings 'Anomaly'))
     & dotnet build (Join-Path $anomalyRoot 'ClientPlugin/ClientPlugin.csproj') -c Release -m:1 -p:BuildInParallel=false -p:RunPostBuildEvent=Never
     if ($LASTEXITCODE -ne 0) { throw 'Current Anomaly build failed.' }
     $requiredNative=if($Reflex){'Native/build-reflex/Release/se_vulkan_native.dll'}else{'Native/build/Release/se_vulkan_native.dll'}
     if (!(Test-Path -LiteralPath (Join-Path $repository $requiredNative))) { throw 'Build the selected current native renderer before the fixture.' }
 }
 if($SeRt) {
-    $sertRoot=[IO.Path]::GetFullPath((Join-Path $repository '../SE-RT'))
+    $sertRoot=[IO.Path]::GetFullPath((Join-Path $siblings 'SE-RT'))
     & dotnet build (Join-Path $sertRoot 'ClientPlugin/ClientPlugin.csproj') -c Release -p:RunPostBuildEvent=Never
     if($LASTEXITCODE -ne 0){throw 'Current SE-RT build failed.'}
 }
 if($Reflex) {
-    $reflexRoot=[IO.Path]::GetFullPath((Join-Path $repository '../SE-Reflex'))
-    $fgRoot=[IO.Path]::GetFullPath((Join-Path $repository '../SE-FG'))
+    $reflexRoot=[IO.Path]::GetFullPath((Join-Path $siblings 'SE-Reflex'))
+    $fgRoot=[IO.Path]::GetFullPath((Join-Path $siblings 'SE-FG'))
     foreach($root in @($reflexRoot,$fgRoot)) {
         & dotnet build (Join-Path $root 'ClientPlugin/ClientPlugin.csproj') -c Release -p:RunPostBuildEvent=Never
         if($LASTEXITCODE -ne 0){throw "Reflex fixture dependency build failed: $root"}
@@ -242,6 +246,7 @@ if($LightingDiagnostics -or $GlassOverlap -or $MeshDecals) {
 <?xml version="1.0" encoding="utf-8"?>
 <VulkanConfig><RequestedBackend>$Backend</RequestedBackend><EnableValidation>$((!$NoValidation).ToString().ToLowerInvariant())</EnableValidation><RecoveryRequired>false</RecoveryRequired><RetryGeneration>0</RetryGeneration><LastFailure /></VulkanConfig>
 "@ | Set-Content -LiteralPath (Join-Path $gameData 'Storage/Vulkan.cfg') -Encoding utf8
+if ($ShaderCacheFrom) { Copy-FixtureAssets (Join-Path $ShaderCacheFrom 'GameData/Storage/Vulkan') (Join-Path $gameData 'Storage/Vulkan') }
 $gameData | Set-Content -LiteralPath (Join-Path $gameData '.se-vulkan-creative-fixture') -Encoding utf8
 if (!$ValidationLayerPath) { $ValidationLayerPath = Join-Path $repository 'Native/build/validation/Bin' }
 $layerDirectory = [IO.Path]::GetFullPath($ValidationLayerPath)

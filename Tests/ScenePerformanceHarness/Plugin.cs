@@ -437,6 +437,7 @@ public sealed partial class Plugin : IPlugin
             double seconds = lifetime.Elapsed.TotalSeconds-readyAt;
             if(Environment.GetEnvironmentVariable("SE_VULKAN_ADVANCED_AUDIT")=="1" && seconds>=10){AuditAdvancedSettings(seconds);return;}
             if(HudAuditEnabled && seconds>=10){AuditRichHud(seconds);return;}
+            if(FrameGenAbEnabled){CompareFrameGeneration(seconds);return;}
             if(CameraSweepEnabled){SweepCamera(seconds);return;}
             if(FlightEnabled){Fly(seconds);return;}
             if(selectionAudit && seconds>=45){if(lightingReconciliation)CaptureLightingReconciliation();else CapturePausedSelection();return;}
