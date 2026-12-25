@@ -32,17 +32,24 @@ public sealed partial class VulkanScene
     // Baked instanced meshes above this many vertices stay unknown coverage (64 MiB of 16-float vertices).
     const long RayInstancedVertexLimit = 1L << 20;
     internal static int rayMeshRevision;
-    /// <summary>The launched frame's rock, collected by Build. The capture runs in the launch stage, beside the next Build,
-    /// and may not read the voxel actors.</summary>
-    internal List<VulkanVoxels.RayCell> RayRock;
-    /// <summary>False while Build is still collecting the first rock for a new reader.</summary>
-    internal bool RayRockReady;
-    // Frames Build keeps collecting rock after the last capture.
+    /// <summary>The launched frame's ray scene, built by <see cref="BuildRayScene"/> in that frame's Build.</summary>
+    internal object[] RayFrame;
+    readonly List<VulkanVoxels.RayCell> rayRock = new();
+    // Frames Build keeps preparing the ray scene after a tenant last asked for it.
     int rayDemand;
-    internal bool CollectRayRock(VulkanVoxels voxels, Vector3D camera, List<VulkanVoxels.RayCell> cells)
+    /// <summary>
+    /// The ray scene of the frame being launched, or null until Build has prepared one. The launch stage runs beside the
+    /// next Build, whose hand-off has already replaced the camera, actor frames and lights: reading them here gave
+    /// tenants the next frame's camera over this frame's depth, and every ray missed while the camera moved.
+    /// </summary>
+    internal object[] CaptureRayScene() { Volatile.Write(ref rayDemand, 30); return RayFrame; }
+    /// <summary>Build stage: the frame's ray scene from its own latched state, while a tenant asks for it.</summary>
+    internal object[] BuildRayScene(VulkanVoxels voxels)
     {
-        voxels.CollectRayScene(camera, RayRange, Volatile.Read(ref rayDemand) > 0 && Interlocked.Decrement(ref rayDemand) >= 0, cells);
-        return voxels.RaySceneReady;
+        bool wanted = Volatile.Read(ref rayDemand) > 0 && Interlocked.Decrement(ref rayDemand) >= 0;
+        voxels.CollectRayScene(FrameView.CameraPosition, RayRange, wanted, rayRock);
+        // A tenant may take many seconds over its first scene: a few frames later it gets one with the rock in it.
+        return wanted && voxels.RaySceneReady ? CollectRayScene() : null;
     }
     readonly ConditionalWeakTable<VulkanModel, object[]> rayMeshes = new();
     readonly ConditionalWeakTable<ActorData, RayInstancedCache> rayInstanced = new();
@@ -258,11 +265,9 @@ public sealed partial class VulkanScene
     /// Scene half of a RayScene v1 frame around the camera: {meshes, instances, lights, cookies, physicalOrigins,
     /// center double[3], bloomEmissiveness}. Anomaly adds the frame metadata and renderer image ids.
     /// </summary>
-    internal object[] CaptureRayScene()
+    object[] CollectRayScene()
     {
-        var center = FrameView.CameraPosition; Volatile.Write(ref rayDemand, 30);
-        // A tenant may take many seconds over its first scene: a few frames later it gets one with the rock in it.
-        if (RayRock != null && !RayRockReady) return null;
+        var center = FrameView.CameraPosition;
         var meshes = new List<object[]>(); var meshIndices = new Dictionary<object[], int>(); var instances = new List<object[]>(rayActors.Count);
         rayCapture++; rayActorsNext.Clear();
         foreach (var actor in buildActors.Values)
@@ -303,7 +308,7 @@ public sealed partial class VulkanScene
         }
         // Actors out of range drop their records with their meshes.
         (rayActors, rayActorsNext) = (rayActorsNext, rayActors); rayActorsNext.Clear();
-        if (RayRock != null) foreach (var rock in RayRock)
+        foreach (var rock in rayRock)
         {
             var world = rock.World; world.Translation -= center;
             instances.Add(new object[] { rock.Actor, meshes.Count, RayMatrix((Matrix)world), rock.Variants, RayBounds(rock.Bounds, center) }); meshes.Add(rock.Mesh);

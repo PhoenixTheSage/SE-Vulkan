@@ -494,6 +494,8 @@ void tenant_readback(uint64_t id,uint32_t layer,uint64_t offset,void* data,uint6
     if(b!=tenant.buffers.end()){if(offset+bytes>b->second.bytes)throw std::runtime_error("tenant readback range exceeds the buffer");}
     else if(i!=tenant.images.end()){if(layer>=i->second.layers || offset || bytes!=uint64_t(i->second.width)*i->second.height*i->second.bpp)throw std::runtime_error("tenant image readback is one whole layer");}
     else throw std::runtime_error("unknown tenant readback id");
+    // The copy must run now: inside a lazily opened upload batch it would still be waiting when the data is read below.
+    lazy_batch_suppressed=true;struct Unsuppress{bool& flag;~Unsuppress(){flag=false;}} unsuppress{lazy_batch_suppressed};
     wait(next_completion);Buffer staging=make_buffer(bytes,VK_BUFFER_USAGE_TRANSFER_DST_BIT,true,true);
     try{
         immediate([&](VkCommandBuffer cmd){tenant_ensure();tenant_initialize(cmd);tenant_barrier(cmd);

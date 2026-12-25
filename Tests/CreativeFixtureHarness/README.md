@@ -345,6 +345,7 @@ immediate control and reports all faces/mips without assigning a parity verdict.
 - `-SeRtDebugViews` adds ray coverage (green: ray traced, magenta: native light), light visibility and direct light.
 - `-SeRtWith DLSS,HdrRender,...` loads the Release builds of those plugins too.
 - `-SeRtSettings <user data folder>` copies the plugin and graphics settings from there, except `Vulkan.cfg`.
+- `-SeRtSweep` moves and turns the camera from the first view. Shots show coverage and light, but a frame with a screenshot is built in one go, so they cannot show faults between overlapping stages. `sert-frames.txt` can: it compares the ray scene's camera with the drawn frame's for every frame, and reads from the GPU how many pixels found their surface. The last two seconds shift the ray scene by one frame on purpose; that count must drop.
 
 Captures wait for frames SE-RT really drew, because a station's scene can take half a minute to build.
 

@@ -25,6 +25,7 @@ param(
     [string]$SeRtWorld,
     [switch]$SeRtProfile, # with SeRtWorld: CPU profile of the launch thread; can freeze the game
     [switch]$SeRtInside, # with SeRtWorld: look from the saved player position, in four directions
+    [switch]$SeRtSweep, # with SeRtWorld and SeRtDebugViews: the first view only, then coverage and picture while the camera strafes and turns
     [switch]$SeRtDebugViews, # with SeRtWorld: also capture the shadow debug views
     [switch]$SeRtDenoisers, # with SeRtWorld: every denoiser on the same views, images and GPU time
     [string[]]$SeRtWith, # with SeRtWorld: other plugins to load, with the user's own settings (DLSS, HdrRender, FRS, FrameGen, Reflex, SSGI, Aurora, FinalFrontier)
@@ -290,6 +291,7 @@ $environmentChanges = @{
     SE_VULKAN_ANOMALY_PARITY=([int]$AnomalyParity.IsPresent).ToString()
     SE_VULKAN_SERT_PROFILE=([int]$SeRtProfile.IsPresent).ToString()
     SE_VULKAN_SERT_INSIDE=([int]$SeRtInside.IsPresent).ToString()
+    SE_VULKAN_SERT_SWEEP=([int]$SeRtSweep.IsPresent).ToString()
     SE_VULKAN_SERT_DEBUG_VIEWS=([int]$SeRtDebugViews.IsPresent).ToString()
     SE_VULKAN_SERT_FIXTURE=$(if($SeRtMotion){'motion'}elseif($SeRtWorld -and $SeRtCosts){'costs'}elseif($SeRtWorld -and $SeRtDenoisers){'denoisers'}elseif($SeRtWorld){'world'}else{([int]$SeRt.IsPresent).ToString()})
     SE_VULKAN_LIGHTING_DIAGNOSTICS=([int]$LightingDiagnostics.IsPresent).ToString()

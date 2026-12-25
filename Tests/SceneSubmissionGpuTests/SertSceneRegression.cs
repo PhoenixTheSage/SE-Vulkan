@@ -27,7 +27,7 @@ partial class Program
         var software=Activator.CreateInstance(softwareType,host,(Func<string>)(()=>assets),false,false)!;
         var settingsType=sert.GetType("SERT.Core.ShadowSettings",true)!;var debugType=sert.GetType("SERT.Core.ShadowDebugView",true)!;
         string denoiser="BuiltIn";void View(string name){var s=settingsType.GetProperty("Default")!.GetValue(null)!;settingsType.GetField("Denoiser")!.SetValue(s,Enum.Parse(sert.GetType("SERT.Core.DenoiserChoice",true)!,denoiser));settingsType.GetField("DebugView")!.SetValue(s,Enum.Parse(debugType,name));softwareType.GetMethod("SetShadowSettings")!.Invoke(software,new[]{s});}
-        var assembler=sert.GetType("SERT.Core.SceneAssembler",true)!;var capture=typeof(VulkanScene).GetMethod("CaptureRayScene",BindingFlags.Instance|BindingFlags.NonPublic)!;
+        var assembler=sert.GetType("SERT.Core.SceneAssembler",true)!;var capture=typeof(VulkanScene).GetMethod("CollectRayScene",BindingFlags.Instance|BindingFlags.NonPublic)!;
         MatrixD projection=MatrixD.CreatePerspectiveFieldOfView(Math.PI/2,1,.1,100);projection.M13=projection.M14-projection.M13;projection.M23=projection.M24-projection.M23;projection.M33=projection.M34-projection.M33;projection.M43=projection.M44-projection.M43;
         var light=MyEnvironmentLightData.Default;light.SunLightDirection=Vector3.Forward;light.SunColorRaw=new Vector3(2);light.SunDiffuseFactor=1;light.SunDiscIntensity=0;
         var session=backend.TenantSession();uint index=0;object geometry=null!;bool rendered=false;

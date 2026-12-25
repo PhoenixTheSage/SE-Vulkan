@@ -17,7 +17,7 @@ partial class Program
         ulong Signature(object[] frame)=>(ulong)assembler.GetMethod("Signature")!.Invoke(null,new object[]{frame})!;
         void Refresh(object geometry,object[] frame)=>assembler.GetMethod("Refresh")!.Invoke(null,new object[]{geometry,frame});
         T Field<T>(object o,string n)=>(T)o.GetType().GetField(n)!.GetValue(o)!;
-        var capture=typeof(VulkanScene).GetMethod("CaptureRayScene",BindingFlags.Instance|BindingFlags.NonPublic)!;
+        var capture=typeof(VulkanScene).GetMethod("CollectRayScene",BindingFlags.Instance|BindingFlags.NonPublic)!;
         // A distant camera proves the double-precision camera-relative transforms SE-RT expects.
         var camera=new Vector3D(1e6,-2e5,3e5);scene.SetCamera(camera,MyTimeSpan.Zero,1f/60);scene.LatchFrame(); // the capture reads the latched (Build) view
         string armor=Path.Combine(content,"Models/Cubes/large/ArmorCenter.mwm"),shelf=Path.Combine(content,"Models/Cubes/Large/Shelf_1.mwm");

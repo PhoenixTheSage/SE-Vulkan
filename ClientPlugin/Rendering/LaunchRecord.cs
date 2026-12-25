@@ -22,8 +22,8 @@ internal sealed class LaunchRecord
     public MyRenderQualityEnum AtmosphereShaderQuality,VoxelShaderQuality,ShadowGPUQuality;
     public NativeSpriteBlit[] Sprites=System.Array.Empty<NativeSpriteBlit>();public int SpriteCount;
     public readonly VulkanDebugLines.LineBatch Lines=new();
-    // Rock near the camera for ray scene tenants, whose capture runs in stage B.
-    public readonly System.Collections.Generic.List<Scene.VulkanVoxels.RayCell> RayRock=new();public bool RayRockReady;
+    // The frame's ray scene for tenants, which read it in stage B; null while none asks.
+    public object[] RayFrame;
     public ulong CriticalTicket;
     public uint ShadowUpdateMask;
     public NativeBackend.FrameEmission Emission;

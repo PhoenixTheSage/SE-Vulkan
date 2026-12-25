@@ -600,7 +600,7 @@ public sealed class MyVulkanRender : IMyRender
             FrameProfiler.Lap(FrameProfiler.Section.Voxels);
             }
             if(drawScene)scene.CollectGuestSceneDepth(voxels);
-            if(drawScene)launch.RayRockReady=scene.CollectRayRock(voxels,camera,launch.RayRock);else{launch.RayRock.Clear();launch.RayRockReady=false;}
+            using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.RayScene))launch.RayFrame=drawScene?scene.BuildRayScene(voxels):null;
             // Native uses a negative-height viewport for VRage's zero-to-one clip convention.
             // MyCamera supplies forward depth. Native main rendering uses reversed depth; shadow maps retain forward depth.
             MatrixD reversedProjection = viewProjection;
@@ -658,7 +658,7 @@ public sealed class MyVulkanRender : IMyRender
     }
     // Plan 3 milestone 4: two launch records alternate between stage A (filling) and stage B (launching).
     readonly LaunchRecord[] launchRecords={new LaunchRecord(),new LaunchRecord()};int launchIndex;uint launchedShadowMask;
-    LaunchRecord NextLaunch(){launchIndex^=1;var record=launchRecords[launchIndex];record.WorldQueued=false;record.Captured=false;record.Launched=record.Reported=false;record.SpriteCount=0;record.Emission=null;return record;}
+    LaunchRecord NextLaunch(){launchIndex^=1;var record=launchRecords[launchIndex];record.WorldQueued=false;record.Captured=false;record.Launched=record.Reported=false;record.SpriteCount=0;record.Emission=null;record.RayFrame=null;return record;}
     // Stage B ("launch"): the frame's tail, from stage A's record and emission only. It binds the emission, replays stage
     // A's captured frame inputs, queues the world, closes the upload batch, opens the frame slot and adds the sprites and
     // debug lines; SubmitFrame then raises the guest frame callback and launches the recording.
@@ -675,7 +675,7 @@ public sealed class MyVulkanRender : IMyRender
         openReflexOutput=launch.ReflexOutput;
         using var bound=backend.BindEmission(launch.Emission);
         try{
-            backend.SetCensusPhase(3);scene.RayRock=launch.RayRock;scene.RayRockReady=launch.RayRockReady;
+            backend.SetCensusPhase(3);scene.RayFrame=launch.RayFrame;
             // Stage A's captured frame inputs reach native just before the world is queued.
             if(launch.Captured)backend.ReplayBuildCapture();
             reportingLaunch=launch;

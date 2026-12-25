@@ -126,6 +126,10 @@ partial class Program
         Check(Near(H(colorBytes, px), 40 / 63f) && Near(H(colorBytes, px + 1), 20 / 63f) && Near(H(colorBytes, px + 2), .5f), "an Rgba32f-typed RWTexture2D writes a RGBA16F tenant image (format-free storage)");
         Check(Read(colorCopy, 64 * 64 * 8).SequenceEqual(colorBytes), "image copy duplicates the storage image");
         var idBytes = Read(idImage, 64 * 64 * 4); Check(U(idBytes, 17 * 64 + 9) == 9 + 17 * 64, "a RWTexture2D<uint> writes a R32_UINT image");
+        // With two build stages native opens upload batches by itself; a read must still copy now and leave none open.
+        var plainRead = Read(idImage, 64 * 64 * 4); backend.SetBuildStages(true);
+        try { Check(Read(idImage, 64 * 64 * 4).SequenceEqual(plainRead) && Read(idImage, 64 * 64 * 4).SequenceEqual(plainRead) && plainRead.Any(b => b != 0), "tenant readback with two build stages"); }
+        finally { backend.EndUploads(); backend.SetBuildStages(false); }
         var layerBytes = Read(layers, 64 * 64 * 16, 1); Check(Near(F(layerBytes, (3 * 64 + 5) * 4 + 1), 12) && Read(layers, 64 * 64 * 16, 0).All(b => b == 0), "a RWTexture2DArray writes one layer and leaves the zeroed other layer");
         var a = Read(targetA, 32 * 16 * 16); int pa = (2 * 32 + 3) * 4;
         Check(Near(F(a, pa), 3.5f / 32) && Near(F(a, pa + 1), 2.5f / 16 * 2) && Near(F(a, pa + 3), 1), "fullscreen MRT target 0 gets DX11 top-left UVs and the blob uniform");

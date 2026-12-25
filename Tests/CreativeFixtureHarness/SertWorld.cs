@@ -130,6 +130,12 @@ public sealed partial class Plugin
         if (seconds >= sertSampled) { sertSampled = seconds + 1; File.AppendAllText(Path.Combine(reports, "sert-world.txt"), "=== " + seconds.ToString("F1") + " stage " + sertStage + " frames " + SertFrames() + "\n" + SertReport() + "\n\n"); }
         if (sertCosts) { MeasureSertPasses(seconds); return; }
         if (sertDenoisers) { CompareSertDenoisers(seconds); return; }
+        if (sweepStep >= 0)
+        {
+            if (!StepSertSweep(seconds)) return;
+            if (!completed) File.WriteAllText(Path.Combine(reports, "fixture-completed.txt"), DateTime.UtcNow.ToString("u"));
+            if (!completed) completedAt = clock.Elapsed.TotalSeconds; completed = true; return;
+        }
         if (seconds < sertNext) return;
         // A capture is written some frames after it is asked for: changing the view before then photographs the next one.
         if (seconds < sertNext + 30 && captureNames.Any(name => !File.Exists(Path.Combine(reports, name + ".png")))) return;
@@ -144,6 +150,7 @@ public sealed partial class Plugin
             case 1: Capture(view + "-sert"); sertNext = seconds + 1; if (!sertDebugViews) sertStage = 7; break;
             case 2: SertSet("ShadowDebugView", "RayCoverage"); sertNext = seconds + 1; break;
             case 3: Capture(view + "-coverage"); sertNext = seconds + 1; break;
+            case 4 when sertSweep: BeginSertSweep(seconds); return;
             case 4: ProbeSertRays(view); SertSet("ShadowDebugView", "SelectedLightVisibility"); sertNext = seconds + 1; break;
             case 5: Capture(view + "-visibility"); sertNext = seconds + 1; break;
             case 6: SertSet("ShadowDebugView", "DirectLighting"); sertNext = seconds + 2; break;
