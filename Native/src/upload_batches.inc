@@ -5,7 +5,11 @@ void begin_uploads() {
 }
 void ensure_upload_command() {
     if(batch_command){
-        if(!(reflex_normalize(upload_slots[upload_index].reflex_output)==reflex_output()))
+        // Only frame threads carry a Reflex output. An upload from any other thread joins the open batch, and the frame
+        // takes over a batch such a thread opened. Two different outputs in one batch remain an ordering error.
+        auto& owner=upload_slots[upload_index].reflex_output;const auto current=reflex_output();
+        if(!reflex_normalize(owner).parent)owner=current;
+        else if(current.parent&&!(owner==current))
             throw std::runtime_error("Reflex upload batch crossed output owners; producer admission must precede native resource locks");
         return;
     }

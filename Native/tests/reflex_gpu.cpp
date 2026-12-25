@@ -122,6 +122,21 @@ int main(int argc,char** argv){
         ok(sevk_reflex_bind_output(context,&fresh),context);
         ok(sevk_begin_frame(context,&frame),context);ok(sevk_end_frame(context),context);ok(sevk_set_async_present(context,asynchronous?1u:0u),context);
         require(status(context).marker_count==4,"new owner emits record and actual present markers after retirement");
+        // Threads outside the frame (plugins, loaders) have no Reflex output. Their uploads share the frame's open batch.
+        {std::array<uint8_t,16> pixels{};
+            auto outside=[&](uint64_t id){return std::async(std::launch::async,[&,id]{return sevk_upload_texture(context,id,2,2,0,1,pixels.data(),pixels.size());}).get();};
+            ok(sevk_begin_uploads(context),context);
+            ok(sevk_upload_texture(context,1003,2,2,0,1,pixels.data(),pixels.size()),context);
+            require(outside(1004)==0,"unowned thread uploads into the frame's open batch");
+            ok(sevk_upload_texture(context,1005,2,2,0,1,pixels.data(),pixels.size()),context);
+            ok(sevk_end_uploads(context),context);
+            ok(sevk_begin_uploads(context),context);
+            require(outside(1006)==0,"unowned thread opens a batch");
+            ok(sevk_upload_texture(context,1007,2,2,0,1,pixels.data(),pixels.size()),context);
+            auto other=fresh;other.parent_id=fresh.parent_id+1;ok(sevk_reflex_bind_output(context,&other),context);
+            require(sevk_upload_texture(context,1008,2,2,0,1,pixels.data(),pixels.size())<0,"two owned outputs never share a batch");
+            ok(sevk_reflex_bind_output(context,&fresh),context);
+            ok(sevk_end_uploads(context),context);}
         ok(sevk_reflex_bind_output(context,&unbound),context);
         ok(sevk_resize(context,80,72,0),context);
         auto resized=status(context);
