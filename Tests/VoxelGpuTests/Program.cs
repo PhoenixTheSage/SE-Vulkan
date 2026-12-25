@@ -254,6 +254,33 @@ class Program
         fake.Actor.BeginBatch();fake.Actor.DeleteCell(cell,true);Check(cell.Visible,"old LOD cell remains visible until replacement commit");fake.Actor.EndBatch(false);scene.FlushMessages();Check(!cell.Visible&&notified==2&&scene.CellCount==0,"cell deletion retires GPU geometry and reports hidden state");
         Check(meshCountsAtHandoff.SequenceEqual(new ulong[]{1,2}),"voxel upload and deletion both cross the launch boundary before mutating native meshes");
         Check(backend.VoxelDeferredMeshesAvailable&&scene.DeferredFlushes>0&&scene.HeldGeometry==0&&backend.VoxelMeshesApplied(false)>0,"deferred mesh batches apply at once with no recording in flight and release their geometry");
+        {
+            // Ray scene: rock cells become voxel meshes in Anomaly's RayScene layout.
+            var eye=new Vector3D(100,0,0);ulong revisionOf(object[] mesh)=>(ulong)(int)mesh[0];
+            List<VulkanVoxels.RayCell> Rays(Vector3D from,bool wanted=true){var r=new List<VulkanVoxels.RayCell>();scene.CollectRayScene(from,256,wanted,r);return r;}
+            void Fill(IMyVoxelActorCell target,params MyVoxelMaterialTriple[] triples)
+            {
+                var source=fake.VoxelRenderDataProcessorProvider.GetRenderDataProcessor(3*triples.Length,3*triples.Length,triples.Length);
+                foreach(var triple in triples){var part=new MyList<MyVertexFormatVoxelSingleData>();for(uint k=0;k<3;k++){var v=vertices[k];v.Material=new Byte4{PackedValue=k<<24};part.Add(v);}fixed(ushort* p=input)source.AddPart(part,p,3,triple);}
+                var filled=new MyVoxelRenderCellData();source.GetDataAndDispose(ref filled);IMyVoxelUpdateBatch update=null;target.UpdateMesh(ref filled,ref update);update.Commit();
+            }
+            fake.Actor.BeginBatch();var near=fake.Actor.CreateCell(new Vector3D(10,0,0),2);Fill(near,new MyVoxelMaterialTriple(0,-1,-1),new MyVoxelMaterialTriple(1,2,-1));near.SetVisible(true);
+            var coarse=fake.Actor.CreateCell(new Vector3D(10,0,0),3);Fill(coarse,new MyVoxelMaterialTriple(0,-1,-1));fake.Actor.EndBatch(true);
+            Check(Rays(eye,false).Count==0,"rock is not collected without a reader");var rayRows=Rays(eye);
+            Check(rayRows.Count==1&&rayRows[0].Actor==5,"only the visible rock cell is ray geometry, under its voxel actor");
+            var world=rayRows[0].World;Check(world.M11==4&&world.M22==4&&world.M41==10,"a rock cell carries its detail scale and world offset");
+            var rock=rayRows[0].Mesh;var rockVertices=(float[])rock[1];var rockIndices=(int[])rock[2];var rockParts=(object[][])rock[3];
+            Check((bool)rock[4]&&rockVertices.Length==6*16&&rockIndices.SequenceEqual(new[]{0,1,2,3,4,5})&&(int)rockParts[1][0]==3&&(int)rockParts[1][1]==3,"material parts share one voxel mesh with their own index ranges");
+            Check(rockVertices[0]==vertices[0].Position.X&&rockVertices[6]==1&&rockVertices[7]==0&&rockVertices[16+6]==0&&rockVertices[16+7]==1&&rockVertices[32+6]==0&&rockVertices[32+7]==0,"vertices keep their position and blend weights");
+            var rockVariants=rayRows[0].Variants;
+            Check(rockVariants.Length==2&&rockVariants.All(v=>{var slots=(object[])((object[])v)[2];return slots.Length==24&&Enumerable.Range(0,6).All(g=>slots[g*4]!=null&&slots[g*4+1]!=null&&slots[g*4+2]!=null);}),"every rock texture slot is filled, with the stock fill-in where a set has none");
+            var again=Rays(eye);Check(ReferenceEquals(again[0].Mesh,rock)&&ReferenceEquals(again[0].Variants,rockVariants),"an unchanged rock cell reuses its records");
+            fake.Actor.BeginBatch();Fill(near,new MyVoxelMaterialTriple(0,-1,-1));fake.Actor.EndBatch(false);var dug=Rays(eye);
+            Check(revisionOf(dug[0].Mesh)!=revisionOf(rock)&&((float[])dug[0].Mesh[1]).Length==3*16,"mined rock gets a new mesh revision");
+            Check(Rays(new Vector3D(400,0,0)).Count==0,"rock beyond the ray range is left out");
+            fake.Actor.BeginBatch();fake.Actor.DeleteCell(near);fake.Actor.DeleteCell(coarse);fake.Actor.EndBatch(false);scene.FlushMessages();
+            Check(Rays(eye).Count==0,"a deleted rock cell leaves the ray scene");scene.Materials.ClearResident();meshCountsAtHandoff.Clear();
+        }
         if(VulkanVoxels.BatchEnabled){
             // A cell meshed and deleted before the flush never reaches native code.
             meshCountsAtHandoff.Clear();long cancelled=scene.CancelledUploads,flushes=scene.BatchedFlushes;fake.Actor.BeginBatch();var brief=fake.Actor.CreateCell(Vector3D.Zero,0);

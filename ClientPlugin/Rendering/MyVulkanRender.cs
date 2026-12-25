@@ -600,6 +600,7 @@ public sealed class MyVulkanRender : IMyRender
             FrameProfiler.Lap(FrameProfiler.Section.Voxels);
             }
             if(drawScene)scene.CollectGuestSceneDepth(voxels);
+            if(drawScene)launch.RayRockReady=scene.CollectRayRock(voxels,camera,launch.RayRock);else{launch.RayRock.Clear();launch.RayRockReady=false;}
             // Native uses a negative-height viewport for VRage's zero-to-one clip convention.
             // MyCamera supplies forward depth. Native main rendering uses reversed depth; shadow maps retain forward depth.
             MatrixD reversedProjection = viewProjection;
@@ -674,7 +675,7 @@ public sealed class MyVulkanRender : IMyRender
         openReflexOutput=launch.ReflexOutput;
         using var bound=backend.BindEmission(launch.Emission);
         try{
-            backend.SetCensusPhase(3);
+            backend.SetCensusPhase(3);scene.RayRock=launch.RayRock;scene.RayRockReady=launch.RayRockReady;
             // Stage A's captured frame inputs reach native just before the world is queued.
             if(launch.Captured)backend.ReplayBuildCapture();
             reportingLaunch=launch;

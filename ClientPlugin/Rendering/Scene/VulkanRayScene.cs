@@ -23,14 +23,27 @@ namespace ClientPlugin.Rendering.Scene;
 /// bakes every live instance's local matrix, cached until the instance source, range or model changes. Armor
 /// is cube-instanced, so without this the walls of a ship are not ray geometry and lamps cast no shadows.
 /// Cube bone deformation is not applied (undeformed cubes), and dithered instances (projections, fades) are left out.
-/// Not yet covered (retained as unknown/absent): skinned actors, voxels and billboard/GPU emitters.
+/// Rock comes from <see cref="VulkanVoxels.CollectRayScene"/>, one voxel mesh per visible cell, collected by Build and handed over with the frame.
+/// Not yet covered (retained as unknown/absent): skinned actors and billboard/GPU emitters.
 /// </summary>
 public sealed partial class VulkanScene
 {
     const double RayRange = 256;
     // Baked instanced meshes above this many vertices stay unknown coverage (64 MiB of 16-float vertices).
     const long RayInstancedVertexLimit = 1L << 20;
-    static int rayMeshRevision;
+    internal static int rayMeshRevision;
+    /// <summary>The launched frame's rock, collected by Build. The capture runs in the launch stage, beside the next Build,
+    /// and may not read the voxel actors.</summary>
+    internal List<VulkanVoxels.RayCell> RayRock;
+    /// <summary>False while Build is still collecting the first rock for a new reader.</summary>
+    internal bool RayRockReady;
+    // Frames Build keeps collecting rock after the last capture.
+    int rayDemand;
+    internal bool CollectRayRock(VulkanVoxels voxels, Vector3D camera, List<VulkanVoxels.RayCell> cells)
+    {
+        voxels.CollectRayScene(camera, RayRange, Volatile.Read(ref rayDemand) > 0 && Interlocked.Decrement(ref rayDemand) >= 0, cells);
+        return voxels.RaySceneReady;
+    }
     readonly ConditionalWeakTable<VulkanModel, object[]> rayMeshes = new();
     readonly ConditionalWeakTable<ActorData, RayInstancedCache> rayInstanced = new();
     readonly Dictionary<ulong, object> rayTextures = new();
@@ -234,6 +247,9 @@ public sealed partial class VulkanScene
 
     static float[] RayMatrix(Matrix m) => new[] { m.M11, m.M12, m.M13, m.M14, m.M21, m.M22, m.M23, m.M24, m.M31, m.M32, m.M33, m.M34, m.M41, m.M42, m.M43, m.M44 };
 
+    static float[] RayBounds(BoundingBoxD b, Vector3D center) => new[] { (float)(b.Min.X - center.X), (float)(b.Min.Y - center.Y), (float)(b.Min.Z - center.Z),
+        (float)(b.Max.X - center.X), (float)(b.Max.Y - center.Y), (float)(b.Max.Z - center.Z) };
+
     static void RayLight(List<float> list, Vector3D position, Vector3 color, float range, Vector3D direction, float cone, int kind, uint id, float falloff, float diffuse, float gloss)
         => list.AddRange(new[] { (float)position.X, (float)position.Y, (float)position.Z, range, color.X, color.Y, color.Z, falloff,
             (float)direction.X, (float)direction.Y, (float)direction.Z, cone, kind, BitConverter.ToSingle(BitConverter.GetBytes(id), 0), diffuse, gloss });
@@ -244,7 +260,9 @@ public sealed partial class VulkanScene
     /// </summary>
     internal object[] CaptureRayScene()
     {
-        var center = FrameView.CameraPosition;
+        var center = FrameView.CameraPosition; Volatile.Write(ref rayDemand, 30);
+        // A tenant may take many seconds over its first scene: a few frames later it gets one with the rock in it.
+        if (RayRock != null && !RayRockReady) return null;
         var meshes = new List<object[]>(); var meshIndices = new Dictionary<object[], int>(); var instances = new List<object[]>(rayActors.Count);
         rayCapture++; rayActorsNext.Clear();
         foreach (var actor in buildActors.Values)
@@ -281,12 +299,15 @@ public sealed partial class VulkanScene
                 variants = RayRecords(actor, mesh, known);
             }
             var world = actorFrame.World; world.Translation -= center;
-            instances.Add(new object[] { actor.Id, meshIndex, RayMatrix((Matrix)world), variants,
-                new[] { (float)(bounds.Min.X - center.X), (float)(bounds.Min.Y - center.Y), (float)(bounds.Min.Z - center.Z),
-                    (float)(bounds.Max.X - center.X), (float)(bounds.Max.Y - center.Y), (float)(bounds.Max.Z - center.Z) } });
+            instances.Add(new object[] { actor.Id, meshIndex, RayMatrix((Matrix)world), variants, RayBounds(bounds, center) });
         }
         // Actors out of range drop their records with their meshes.
         (rayActors, rayActorsNext) = (rayActorsNext, rayActors); rayActorsNext.Clear();
+        if (RayRock != null) foreach (var rock in RayRock)
+        {
+            var world = rock.World; world.Translation -= center;
+            instances.Add(new object[] { rock.Actor, meshes.Count, RayMatrix((Matrix)world), rock.Variants, RayBounds(rock.Bounds, center) }); meshes.Add(rock.Mesh);
+        }
         var lightValues = new List<float>(); var origins = new List<float>(); var cookies = new List<object[]>();
         var lightFrame = buildLights;
         for (int i = 0; i < lightFrame.Count; i++)

@@ -131,6 +131,8 @@ public sealed partial class Plugin
         if (sertCosts) { MeasureSertPasses(seconds); return; }
         if (sertDenoisers) { CompareSertDenoisers(seconds); return; }
         if (seconds < sertNext) return;
+        // A capture is written some frames after it is asked for: changing the view before then photographs the next one.
+        if (seconds < sertNext + 30 && captureNames.Any(name => !File.Exists(Path.Combine(reports, name + ".png")))) return;
         string view = sertView < 0 ? "saved" : "lamp" + sertView;
         // Building a station's scene takes from seconds to half a minute: count frames SE-RT drew, never seconds.
         long drawn = SertDrawn();
@@ -142,7 +144,7 @@ public sealed partial class Plugin
             case 1: Capture(view + "-sert"); sertNext = seconds + 1; if (!sertDebugViews) sertStage = 7; break;
             case 2: SertSet("ShadowDebugView", "RayCoverage"); sertNext = seconds + 1; break;
             case 3: Capture(view + "-coverage"); sertNext = seconds + 1; break;
-            case 4: SertSet("ShadowDebugView", "SelectedLightVisibility"); sertNext = seconds + 1; break;
+            case 4: ProbeSertRays(view); SertSet("ShadowDebugView", "SelectedLightVisibility"); sertNext = seconds + 1; break;
             case 5: Capture(view + "-visibility"); sertNext = seconds + 1; break;
             case 6: SertSet("ShadowDebugView", "DirectLighting"); sertNext = seconds + 2; break;
             case 7: Capture(view + "-direct"); sertNext = seconds + 1; break;

@@ -181,6 +181,45 @@ public sealed class VulkanVoxelMaterials : IDisposable
             role==1?(side==0?set.NormalGlossXZnY:set.NormalGlossY):(side==0?set.ExtXZnY:set.ExtY);
         return string.IsNullOrWhiteSpace(path)?string.Empty:path;
     }
+    // RayScene v1 records per material triple: 24 texture slots (three materials, each XZ then Y, each colour, normal,
+    // extension, alpha), their paths, and the reciprocal near tiling. A missing second or third material repeats the first.
+    private sealed class RaySet {public string[] Paths;public object[] Views;public float[] Scales;}
+    private readonly Dictionary<MyVoxelMaterialTriple,RaySet> raySets=new Dictionary<MyVoxelMaterialTriple,RaySet>(MyVoxelMaterialTriple.Comparer);
+    private int rayVersion=-1;private long rayGeneration=-1;
+    /// <summary>Changes when some rock's ray records do.</summary>
+    internal int RayStamp {get;private set;}
+    /// <summary>Follows material changes and replaced textures. Unchanged records stay the same objects.</summary>
+    internal void RefreshRaySets()
+    {
+        long generation=textures.Generation;if(rayVersion==Version&&rayGeneration==generation)return;
+        bool redefined=rayVersion!=Version,changed=redefined;rayVersion=Version;rayGeneration=generation;
+        if(redefined)raySets.Clear();
+        foreach(var key in raySets.Keys.ToArray()){var now=CreateRaySet(key);if(now.Views.SequenceEqual(raySets[key].Views))continue;raySets[key]=now;changed=true;}
+        if(changed)RayStamp++;
+    }
+    private RaySet CreateRaySet(MyVoxelMaterialTriple triple)
+    {
+        var set=new RaySet{Paths=new string[24],Views=new object[24],Scales=new float[3]};byte[] ids={triple.I0,triple.I1,triple.I2};
+        for(int m=0;m<3;++m)
+        {
+            if(!materials.TryGetValue(ids[m]==255?ids[0]:ids[m],out var material))continue;
+            set.Scales[m]=1/Math.Max(material.StandardTilingSetup.InitialScale,.001f);
+            for(int side=0;side<2;++side)for(int role=0;role<3;++role)
+            {
+                int at=m*8+side*4+role;string path=LayerPath(material.TextureSets[0],role,side);set.Paths[at]=path;
+                // A set without this texture draws with the stock fill-in; a tenant needs every slot too.
+                try{set.Views[at]=Source(path,role);}catch(FileNotFoundException){}
+            }
+        }
+        return set;
+    }
+    /// <summary>RayScene v1 variant {part, multiplier, textures, bones, optics, paths} of one voxel part.</summary>
+    internal object[] RayVariant(MyVoxelMaterialTriple triple,int start,int count)
+    {
+        if(!raySets.TryGetValue(triple,out var set))raySets[triple]=set=CreateRaySet(triple);
+        var part=new object[]{start,count,0,"voxel:"+triple.I0+":"+triple.I1+":"+triple.I2,set.Paths,"VOXEL",set.Scales};
+        return new object[]{part,new[]{1f,1f,1f,1f},set.Views,Array.Empty<float>(),null,set.Paths};
+    }
     private Dictionary<string,int>[] PlanLayers(byte[] ids)
     {
         var layers=new Dictionary<string,int>[3];
@@ -250,7 +289,7 @@ public sealed class VulkanVoxelMaterials : IDisposable
     }
     private void Remove(MyVoxelMaterialTriple key)
     {BeforeResourceChange?.Invoke();var group=groups[key];backend.RemoveResource(6,group.Id);foreach(ulong id in group.Arrays)backend.RemoveResource(5,id);ResidentBytes-=group.Bytes;groups.Remove(key);groupVersion++;resolved.Clear();}
-    public void ClearResident(){DisposeGroups();used.Clear();if(randomTexture!=0){backend.RemoveResource(0,randomTexture);randomTexture=0;}for(int i=0;i<3;++i)if(defaults[i]!=0){backend.RemoveResource(0,defaults[i]);defaults[i]=0;}}
+    public void ClearResident(){DisposeGroups();used.Clear();raySets.Clear();rayVersion=-1;if(randomTexture!=0){backend.RemoveResource(0,randomTexture);randomTexture=0;}for(int i=0;i<3;++i)if(defaults[i]!=0){backend.RemoveResource(0,defaults[i]);defaults[i]=0;}}
     private void DisposeGroups(){foreach(var key in groups.Keys.ToArray())Remove(key);ResidentBytes=0;}
     public void Dispose(){ClearResident();materials.Clear();}
 }

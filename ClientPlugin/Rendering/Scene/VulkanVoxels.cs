@@ -688,6 +688,8 @@ public sealed partial class VulkanVoxels : IDisposable
         public int Lod {get;}
         public bool Visible {get;private set;}
         private bool dead;
+        // Ray scene records of this cell, dropped with its geometry or out of range.
+        internal object[] RayMesh,RayVariants;internal int RayMaterials;
         // Resident cells: the native handle, whether native holds it, and what its committed parts were resolved against.
         internal ulong Handle;internal bool Committed,Dirty=true;internal int ResolvedVersion=-1;internal uint DefinedRevision;
         // DrawResident's cached world matrix and bounds, valid for WorldStamp (the actor's matrix) and WorldOf (Bounds).
@@ -731,13 +733,13 @@ public sealed partial class VulkanVoxels : IDisposable
                     var native=new Part{Mesh=Actor.Scene.nextMesh++,Material=parts[p].Materials,Geometry=mesh.PartGeometry[p]};mesh.PartGeometry[p]=null;uploaded.Add(native);
                     Actor.Scene.UploadMesh(native.Mesh,native.Geometry);
                 }
-                foreach(var old in Parts){Actor.Scene.Foliage.Retire(old.Foliage);Actor.Scene.RemoveMesh(old.Mesh);Actor.Scene.ReleaseGeometry(old.Geometry);old.Geometry=null;}Parts.Clear();Parts.AddRange(uploaded);uploaded.Clear();Bounds=bounds;Dirty=true;Actor.Scene.MeshUpdates++;
+                foreach(var old in Parts){Actor.Scene.Foliage.Retire(old.Foliage);Actor.Scene.RemoveMesh(old.Mesh);Actor.Scene.ReleaseGeometry(old.Geometry);old.Geometry=null;}Parts.Clear();RayMesh=null;Parts.AddRange(uploaded);uploaded.Clear();Bounds=bounds;Dirty=true;Actor.Scene.MeshUpdates++;
             }
             catch{foreach(var part in uploaded){Actor.Scene.RemoveMesh(part.Mesh);Actor.Scene.ReleaseGeometry(part.Geometry);part.Geometry=null;}uploaded.Clear();mesh.Release();throw;}
             mesh.Recycle();
         }
         // Apply runs on the owner thread only and does not nest.
         [ThreadStatic]static List<Part> applyScratchList;static List<Part> applyScratch=>applyScratchList??=new List<Part>();
-        public void Dispose(){if(dead)return;if(Parts.Count!=0&&!BatchEnabled)Actor.Scene.BeforeResourceChange();dead=true;if(Committed){Actor.Scene.backend.RemoveVoxelCell(Handle);Committed=false;}foreach(var part in Parts){Actor.Scene.Foliage.Retire(part.Foliage);Actor.Scene.RemoveMesh(part.Mesh);Actor.Scene.ReleaseGeometry(part.Geometry);part.Geometry=null;}Parts.Clear();Visible=false;}
+        public void Dispose(){if(dead)return;if(Parts.Count!=0&&!BatchEnabled)Actor.Scene.BeforeResourceChange();dead=true;if(Committed){Actor.Scene.backend.RemoveVoxelCell(Handle);Committed=false;}foreach(var part in Parts){Actor.Scene.Foliage.Retire(part.Foliage);Actor.Scene.RemoveMesh(part.Mesh);Actor.Scene.ReleaseGeometry(part.Geometry);part.Geometry=null;}Parts.Clear();RayMesh=null;Visible=false;}
     }
 }

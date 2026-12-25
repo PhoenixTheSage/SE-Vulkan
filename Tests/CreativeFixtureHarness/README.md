@@ -341,7 +341,7 @@ immediate control and reports all faces/mips without assigning a parity verdict.
 
 `-SeRt -SeRtWorld <save folder>` captures SE-RT and native light in a copy of a save.
 
-- `-SeRtInside` looks from the saved player's head in four directions. The camera is then inside the player's own body, as in first person; the default spectator views are not.
+- `-SeRtInside` looks from the saved player's head in four directions. The camera is then inside the player's own body, as in first person; the default spectator views are not. With `-SeRtDebugViews`, `rays-<view>.txt` maps what a grid of camera rays meets first in the captured scene (rock front `R`, rock back `r`, block `b`).
 - `-SeRtDebugViews` adds ray coverage (green: ray traced, magenta: native light), light visibility and direct light.
 - `-SeRtWith DLSS,HdrRender,...` loads the Release builds of those plugins too.
 - `-SeRtSettings <user data folder>` copies the plugin and graphics settings from there, except `Vulkan.cfg`.
