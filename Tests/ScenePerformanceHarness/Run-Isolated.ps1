@@ -23,6 +23,8 @@
     # Live throughput qualification needs a visible, non-occluded game window.
     [switch]$VisibleBenchmark,
     [string]$HudDlssProject,
+    # With RichHudAudit: drag the terminal, a slider and a scrollbar with a synthetic mouse.
+    [switch]$HudTerminalDrag,
     # With RichHudAudit: Final Frontier repository. Opens its map instead of the terminal and drives the live view.
     [string]$HudMapProject,
     # Pin a SpaceEngineersDLSS.dll for a flight benchmark with DLSS enabled (needs -HudDlssProject for
@@ -400,6 +402,7 @@ $changes=@{SE_VULKAN_PERF_DATA=$data;SE_VULKAN_PERF_BACKEND=$Backend;SE_VULKAN_A
 $changes.SE_VULKAN_PERF_EXCLUSIVE=if($ExclusiveFullscreen){'1'}else{'0'}
 $changes.SE_VULKAN_HUD_REQUIRE_NGX=if($RichHudAudit -and $HudDlssProject){'1'}else{'0'}
 $changes.SE_VULKAN_HUD_AUDIT=if($RichHudAudit){'1'}else{'0'}
+$changes.SE_VULKAN_HUD_DRAG_AUDIT=if($HudTerminalDrag){if(!$RichHudAudit -or $HudMapProject){throw 'HudTerminalDrag requires RichHudAudit without HudMapProject'};'1'}else{'0'}
 $changes.SE_VULKAN_HUD_MAP_AUDIT=if($HudMapProject){'1'}else{'0'}
 $changes.SE_VULKAN_COMPARE_BATCHING=if($CompareRigidBatching){'1'}else{'0'}
 $changes.SE_VULKAN_COMPARE_BATCH_HINTS=if($CompareBatchHints){'1'}else{'0'}

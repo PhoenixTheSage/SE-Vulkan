@@ -18,6 +18,7 @@ public sealed partial class Plugin
     bool hudAuditCaptured;
     void AuditRichHud(double seconds)
     {
+        if(HudDragAuditEnabled){AuditTerminalDrags(seconds);return;}
         if(HudMapAuditEnabled){AuditLiveMap(seconds);return;}
         if(hudAuditOpened<0)
         {

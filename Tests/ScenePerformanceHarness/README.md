@@ -573,6 +573,13 @@ works on both backends and writes `Reports/live-map.json` (rendered frames, buil
 ticks per phase) and `live-map-*.png`. The world must contain Rich HUD Master
 (1965654081). Orbit builds should match rendered frames, not the 60 Hz ticks.
 
+`-HudTerminalDrag` with `-RichHudAudit` drags Master's terminal window, its corner, a
+slider and a scrollbar with a synthetic mouse and writes `Reports/terminal-drag.json`:
+rendered frames, frames with a new picture, layouts between ticks and tick intervals
+per phase, with a screenshot of each. `SE_VULKAN_HUD_DRAG_TRACE=1` also saves every
+quad position per frame (`terminal-*.trace`); `DirectionChanges` alone also counts
+changing text. Slider changes stay in the private profile.
+
 `Reports/hud-open.txt` is a command/registration acknowledgment, not visual proof.
 Inspect the screenshot and `hud-packets.json`. A populated packet queue can still
 be invisible if the final scene source bypasses it. Current NGX-enabled runs also
