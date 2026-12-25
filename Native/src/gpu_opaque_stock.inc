@@ -5,9 +5,13 @@ void cleanup_opaque_stock(){
 }
 void init_opaque_stock_layout(){
     auto& s=opaque_stock;if(s.indexed_layout)return;
-    std::array<VkDescriptorSetLayoutBinding,6> b{};for(uint32_t n=0;n<4;n++)b[n]={128+n,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,nullptr};
-    for(uint32_t n=4;n<6;n++)b[n]={128+n,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,gpu_opaque::texture_capacity,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr};
-    VkDescriptorSetLayoutCreateInfo create{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};create.bindingCount=uint32_t(b.size());create.pBindings=b.data();check(vkCreateDescriptorSetLayout(device,&create,nullptr,&s.indexed_layout),"create indexed stock input layout");
+    // The material textures are binding 132, the highest, so its count can vary per set: the layout, and with it every
+    // stock pipeline, declares the device capacity once, and each set is allocated with its publication's slots.
+    std::array<VkDescriptorSetLayoutBinding,5> b{};for(uint32_t n=0;n<4;n++)b[n]={128+n,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,nullptr};
+    b[4]={132,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,opaque_caps.texture_capacity,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr};
+    std::array<VkDescriptorBindingFlags,5> flags{0,0,0,0,opaque_variable_textures?VkDescriptorBindingFlags(VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT):0u};
+    VkDescriptorSetLayoutBindingFlagsCreateInfo binding_flags{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};binding_flags.bindingCount=uint32_t(flags.size());binding_flags.pBindingFlags=flags.data();
+    VkDescriptorSetLayoutCreateInfo create{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,&binding_flags};create.bindingCount=uint32_t(b.size());create.pBindings=b.data();check(vkCreateDescriptorSetLayout(device,&create,nullptr,&s.indexed_layout),"create indexed stock input layout");
 }
 VkShaderModule opaque_stock_shader(const void* data,uint64_t bytes,VkShaderStageFlagBits stage,SpvReflectShaderModule& reflected){
     if(!opaque_caps.enabled||!data||bytes<20||bytes%4||bytes>16*1024*1024)throw std::runtime_error("invalid indexed stock shader/admission");
@@ -28,7 +32,7 @@ OpaqueStockState::Pipeline build_opaque_stock_pipeline(uint32_t id,uint32_t old,
     try{
         vs=opaque_stock_shader(vertex,vb,VK_SHADER_STAGE_VERTEX_BIT,vr);ps=opaque_stock_shader(pixel,pb,VK_SHADER_STAGE_FRAGMENT_BIT,pr);
         for(auto* module:{&vr,&pr})for(uint32_t n=0;n<module->descriptor_binding_count;n++){auto& b=module->descriptor_bindings[n];
-            bool indexed=b.set==1&&((b.binding>=128&&b.binding<=131&&b.descriptor_type==SPV_REFLECT_DESCRIPTOR_TYPE_STORAGE_BUFFER&&b.count==1)||(b.binding>=132&&b.binding<=133&&b.descriptor_type==SPV_REFLECT_DESCRIPTOR_TYPE_SAMPLED_IMAGE&&b.count==0));
+            bool indexed=b.set==1&&((b.binding>=128&&b.binding<=131&&b.descriptor_type==SPV_REFLECT_DESCRIPTOR_TYPE_STORAGE_BUFFER&&b.count==1)||(b.binding==132&&b.descriptor_type==SPV_REFLECT_DESCRIPTOR_TYPE_SAMPLED_IMAGE&&b.count==0));
             bool stock=b.set==0&&b.count==1&&((b.descriptor_type==SPV_REFLECT_DESCRIPTOR_TYPE_UNIFORM_BUFFER&&((b.binding==0&&b.block.size==1280)||(b.binding==1&&b.block.size==64)||(forward&&((b.binding==4&&b.block.size==1200)||(b.binding==7&&b.block.size==64)))))||(b.descriptor_type==SPV_REFLECT_DESCRIPTOR_TYPE_SAMPLED_IMAGE&&(b.binding==156||(forward&&b.binding==144)))||(b.descriptor_type==SPV_REFLECT_DESCRIPTOR_TYPE_SAMPLER&&(b.binding==258||b.binding==259||(forward&&b.binding==271))));
             if(admitted&&gbuffer_velocity_binding(b)){velocity_resources=true;continue;}
             if(!indexed&&!stock)throw std::runtime_error("indexed stock resource layout exceeded: "+std::to_string(b.set)+":"+std::to_string(b.binding)+" count "+std::to_string(b.count));}
@@ -106,7 +110,7 @@ void set_opaque_stock_batches(const SevkOpaqueStockBatch* inputs,uint32_t count,
     r.gpu_part_inputs=std::move(derived);refresh_opaque_distance_fade();if(gpu_owned_inputs)for(auto& slot:r.slots)slot.pending_parts.emplace_back(0,r.part_count);
     for(uint32_t i=0;i<r.actors.size();i++)r.object_inputs.object(i,static_cast<const uint8_t*>(objects)+i*128);for(auto& version:r.versions)version=++r.revision;
     for(auto& slot:r.slots)opaque_reference_placeholder(slot.stock_objects);
-    if(s.pool)vkDestroyDescriptorPool(device,s.pool,nullptr);s.pool={};s.indexed_sets={};s.batches=std::move(batches);++opaque_family_epoch;s.geometry=std::move(geometry);s.geometry_validated=false;s.materials_dirty={true,true};s.ready=true;r.run_plan_valid=false;r.stock_main_order={};
+    if(s.pool)vkDestroyDescriptorPool(device,s.pool,nullptr);s.pool={};s.indexed_sets={};s.material_updates={};s.batches=std::move(batches);++opaque_family_epoch;s.geometry=std::move(geometry);s.geometry_validated=false;s.materials_dirty={true,true};s.ready=true;r.run_plan_valid=false;r.stock_main_order={};
 }
 void set_opaque_stock_inputs(uint64_t mesh,const void* objects,uint32_t bytes,uint32_t old,uint32_t main,uint32_t depth){
     SevkOpaqueStockBatch batch{mesh,old,main,depth,UINT32_MAX};std::vector<uint64_t> meshes(opaque_reference.part_count,mesh);
@@ -156,12 +160,15 @@ void prepare_opaque_stock(WorldSlot& world_slot){
         }else opaque_recording_membership(reference.rec_actors,reference.rec_versions,reference.views,reference.recording_batches,true);
     }}
     auto& s=opaque_stock;auto& r=opaque_reference;if(!s.ready)return;validate_opaque_stock_geometry();
-    if(!s.pool){VkDescriptorPoolSize sizes[]{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,16},{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,gpu_opaque::texture_capacity*8}};VkDescriptorPoolCreateInfo create{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};create.maxSets=4;create.poolSizeCount=2;create.pPoolSizes=sizes;check(vkCreateDescriptorPool(device,&create,nullptr,&s.pool),"create fenced stock indexed descriptor pool");}
+    // A publication that changed the slot count (init_opaque_reference waits for every frame first) rebuilds the pool.
+    uint32_t slots=uint32_t(r.material_ids.size());if(s.pool&&s.pool_slots!=slots){wait(next_completion);vkDestroyDescriptorPool(device,s.pool,nullptr);s.pool={};s.indexed_sets={};}
+    if(!s.pool){VkDescriptorPoolSize sizes[]{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,16},{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,(opaque_variable_textures?slots:opaque_caps.texture_capacity)*4}};VkDescriptorPoolCreateInfo create{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};create.maxSets=4;create.poolSizeCount=2;create.pPoolSizes=sizes;check(vkCreateDescriptorPool(device,&create,nullptr,&s.pool),"create fenced stock indexed descriptor pool");s.pool_slots=slots;}
     auto& slot=r.slots[slot_index];bool dirty=s.materials_dirty[slot_index];
-    for(uint32_t depth=0;depth<2;depth++){auto& set=s.indexed_sets[slot_index][depth];if(!set){VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};alloc.descriptorPool=s.pool;alloc.descriptorSetCount=1;alloc.pSetLayouts=&s.indexed_layout;check(vkAllocateDescriptorSets(device,&alloc,&set),"allocate fenced indexed stock set");dirty=true;
+    for(uint32_t depth=0;depth<2;depth++){auto& set=s.indexed_sets[slot_index][depth];if(!set){VkDescriptorSetVariableDescriptorCountAllocateInfo variable{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO};variable.descriptorSetCount=1;variable.pDescriptorCounts=&slots;
+            VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,opaque_variable_textures?&variable:nullptr};alloc.descriptorPool=s.pool;alloc.descriptorSetCount=1;alloc.pSetLayouts=&s.indexed_layout;check(vkAllocateDescriptorSets(device,&alloc,&set),"allocate fenced indexed stock set");dirty=true;
             Buffer* buffers[]{depth?&slot.stock_depth:&slot.stock_colour,&slot.stock_objects,&r.sources,&slot.stock_draws};VkDescriptorBufferInfo infos[4]{};VkWriteDescriptorSet writes[4]{};for(uint32_t b=0;b<4;b++){infos[b]={buffers[b]->handle,0,buffers[b]->bytes};writes[b]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};writes[b].dstSet=set;writes[b].dstBinding=128+b;writes[b].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;writes[b].descriptorCount=1;writes[b].pBufferInfo=&infos[b];}vkUpdateDescriptorSets(device,4,writes,0,nullptr);}
-        if(dirty){std::vector<VkDescriptorImageInfo> images(r.material_ids.size());for(uint32_t t=0;t<images.size();t++)images[t]={VK_NULL_HANDLE,model_texture_view(r.material_ids[t]),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};VkWriteDescriptorSet writes[2]{};for(uint32_t b=0;b<2;b++){writes[b]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};writes[b].dstSet=set;writes[b].dstBinding=132+b;writes[b].descriptorType=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;writes[b].descriptorCount=uint32_t(images.size());writes[b].pImageInfo=images.data();}vkUpdateDescriptorSets(device,2,writes,0,nullptr);}}
-    s.materials_dirty[slot_index]=false;
+        write_material_slots(set,132,r.material_ids,dirty?nullptr:&s.material_updates[slot_index],[&](uint64_t id){return model_texture_view(id);});}
+    s.materials_dirty[slot_index]=false;s.material_updates[slot_index].clear();
 }
 // State bound by the previous stock entry of a main list, so consecutive entries skip identical binds. The caller
 // resets it whenever anything else records in between.

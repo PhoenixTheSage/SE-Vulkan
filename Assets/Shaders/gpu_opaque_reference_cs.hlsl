@@ -77,6 +77,9 @@ uint group_first(uint g){
 }
 void scatter_reference(uint actor,Actor a,View view,uint v,Part part,uint p,uint slice,float alpha){
 uint g=group_index(p,v,slice),at;InterlockedAdd(groups[g*3+2],1,at);at+=group_first(g);
+// Capacity follows what the GPU emitted in earlier frames (visible-based sizing). A frame that needs more keeps the
+// references that fit; the host reads this frame's total and grows the table before the next publication.
+if(at>=control.reference_capacity)return;
 Reference r=(Reference)0;r.actor=actor;r.view=v;r.material=part.material;r.alpha=alpha;
 float3 relative=(float3)(a.translation-control.frame.camera);
 for(uint row=0;row<3;row++){for(uint col=0;col<3;col++)r.rows[row*4+col]=a.basis[row*3+col];r.rows[row*4+3]=relative[row];}
@@ -173,10 +176,12 @@ void main(uint3 id:SV_DispatchThreadID,uint3 block:SV_GroupID,uint lane:SV_Group
         if(actor<blocks)scan_scratch[actor]=inclusive-count;
         if(lane==63&&block_index<supers)scan_scratch[blocks+block_index]=inclusive;return;}
     if(control.stage==5){if(actor!=0)return;uint offset=0;for(uint b=0;b<supers;b++){uint count=scan_scratch[blocks+b];scan_scratch[blocks+b]=offset;offset+=count;}
+        // The frame's whole reference total, also past capacity: copied to the slot's host mirror for sizing.
+        scan_scratch[blocks+supers]=offset;
         if(offset>control.reference_capacity)counts[control.view_count*control.batch]=1;return;}
     if(control.stage==6){if(actor>=total_groups)return;uint b=actor/64;groups[actor*3+1]+=scan_scratch[b]+scan_scratch[blocks+b/64];return;}
     if(control.stage==2){
-        uint work=actor;if(work>=control.actor_count*control.view_count||counts[control.view_count*control.batch])return;actor=work/control.view_count;uint v=work%control.view_count;
+        uint work=actor;if(work>=control.actor_count*control.view_count)return;actor=work/control.view_count;uint v=work%control.view_count;
         // Stage 7, or fused stage 1, removed retained groups before the scan.
         // They own no reference span; scattering them would overwrite the next
         // allocated group (including main-view geometry).
@@ -204,7 +209,7 @@ void main(uint3 id:SV_DispatchThreadID,uint3 block:SV_GroupID,uint lane:SV_Group
     // draw records, which the stock shaders index by draw_base + DrawIndex) and writes the run's count.
     if(control.stage==10){
         uint runs=stock_runs[0];if(actor>=runs)return;uint at=2+actor*3,first=stock_runs[at],items=stock_runs[at+1],output=stock_runs[at+2],total=0;
-        bool overflow=counts[control.view_count*control.batch]!=0;
+        bool overflow=(counts[control.view_count*control.batch]&2)!=0;
         for(uint i=0;i<items&&!overflow;i++){uint item=2+runs*3+(first+i)*3,source=stock_runs[item],n=min(counts[stock_runs[item+1]],stock_runs[item+2]);
             for(uint j=0;j<n;j++){uint s=source+j,d=output+total+j;arguments[d]=arguments[s];stock_draws.Store4(d*32,stock_draws.Load4(s*32));stock_draws.Store4(d*32+16,stock_draws.Load4(s*32+16));}
             total+=n;}
@@ -221,8 +226,10 @@ void main(uint3 id:SV_DispatchThreadID,uint3 block:SV_GroupID,uint lane:SV_Group
         // avoid a mixed atomic/non-atomic access within this dispatch.
         if((control.frame.flags&16)&&actor<control.view_count*2&&!(actor&1)){
             uint view=actor/2;if(views[view].flags&128){uint value=effective_spot_predicate(view,true),unused;InterlockedOr(counts[control.view_count*control.batch+1+view],value,unused);}}
-        if(counts[control.view_count*control.batch])return;
+        // Bit 1 (references past capacity) still emits what was scattered; bit 2 (argument arena) stops emission.
+        if(counts[control.view_count*control.batch]&2)return;
         uint count=groups[actor*3];if(!count)return;uint first=group_first(actor);
+        if(first>=control.reference_capacity)return;count=min(count,control.reference_capacity-first);
         uint p=actor/(control.view_count*2),v=(actor/2)%control.view_count;Part part=parts[p];
         bool old=(actors[references[first].actor].flags&2)!=0;uint n=old?count:1,at;
         uint batch_view=part.reserved*control.view_count+v;

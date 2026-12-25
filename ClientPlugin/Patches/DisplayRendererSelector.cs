@@ -7,6 +7,7 @@ using HarmonyLib;
 using Sandbox.Game.Gui;
 using Sandbox.Game.World;
 using Sandbox.Graphics.GUI;
+using VRage;
 using VRage.Utils;
 using VRageMath;
 
@@ -47,10 +48,11 @@ internal static class DisplayRendererSelector
         combo.AddItem((long)RendererBackend.Vulkan, new StringBuilder("Vulkan"));
         combo.SelectItemByKey((long)state.Transaction.Draft, false);
         state.Combo = combo;
+        float labelX = StockLabelX(screen);
         var label = new MyGuiControlLabel(text: "Renderer", originAlign: MyGuiDrawAlignEnum.HORISONTAL_LEFT_AND_VERTICAL_TOP)
-        { Position = new Vector2(-0.25f, combo.Position.Y + 0.008f) };
+        { Position = new Vector2(labelX, combo.Position.Y + 0.008f) };
         var notice = new MyGuiControlLabel(text: "", textScale: 0.70f, originAlign: MyGuiDrawAlignEnum.HORISONTAL_LEFT_AND_VERTICAL_TOP)
-        { Position = new Vector2(-0.25f, screen.Size.Value.Y / 2 - 0.158f) };
+        { Position = new Vector2(labelX, screen.Size.Value.Y / 2 - 0.158f) };
         state.Notice = notice;
         combo.ItemSelected += () => { state.Transaction.Draft = (RendererBackend)combo.GetSelectedKey(); UpdateNotice(state); };
         screen.Controls.Add(label); screen.Controls.Add(combo); screen.Controls.Add(notice);
@@ -64,9 +66,15 @@ internal static class DisplayRendererSelector
             return;
         }
 
-        state.Notice.Text = state.Transaction.Draft != BackendRuntime.ActiveBackend
-            ? "Restart required"
-            : "Active renderer: " + (BackendRuntime.ActiveBackend == RendererBackend.Dx11 ? "DX11" : "Vulkan");
+        state.Notice.Text = state.Transaction.Draft != BackendRuntime.ActiveBackend ? "Restart required" : "";
+    }
+    // Stock option labels share the Video Adapter label's left edge: (size / 2 - 90px) from the screen centre.
+    private static float StockLabelX(MyGuiScreenOptionsDisplay screen)
+    {
+        string adapterText = MyTexts.GetString(MyCommonTexts.VideoAdapter);
+        foreach (var control in screen.Controls)
+            if (control is MyGuiControlLabel stock && stock.Text == adapterText) return stock.Position.X;
+        return -(screen.Size.Value.X / 2f - 90f / MyGuiConstants.GUI_OPTIMAL_SIZE.X);
     }
     internal static void BeginOk(MyGuiScreenOptionsDisplay screen) => State(screen).Transaction.BeginOk();
     internal static void EndOk(MyGuiScreenOptionsDisplay screen) => State(screen).Transaction.EndOk();

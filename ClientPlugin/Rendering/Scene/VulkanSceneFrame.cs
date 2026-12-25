@@ -51,6 +51,21 @@ public sealed partial class VulkanScene
         public readonly HashSet<uint> Excluded=new();
         public ulong SpotStatic,SpotDynamic;
         public NativeLight[] Lights=Array.Empty<NativeLight>();public NativeSpot[] SpotPackets=Array.Empty<NativeSpot>();
+        // Light and spot packets with their float arrays, kept across frames: one frame owns this LightFrame at a time
+        // (Apply fills it, Build submits it after LatchFrame), and native copies packets on submission. Combat lights
+        // came and went every frame and allocated four float arrays each (docs: Performance-2026-12-22-ExplosionStall).
+        readonly List<NativeLight> lightPool=new();readonly List<NativeSpot> spotPool=new();
+        public NativeLight LightPacket(int index){
+            while(lightPool.Count<=index)lightPool.Add(new NativeLight{PositionRange=new float[4],ColorIntensity=new float[4],DirectionCone=new float[4]});
+            var packet=lightPool[index];packet.Flags=packet.Reserved0=packet.Reserved1=packet.Reserved2=0;return packet;}
+        public NativeSpot SpotPacket(int index){while(spotPool.Count<=index)spotPool.Add(new NativeSpot{Projection=new float[16]});return spotPool[index];}
+        // Exact-length arrays for submission (SetLights/SetSpots marshal Length entries); reallocated only when the count changes.
+        public void Publish(List<NativeLight> lights,List<NativeSpot> spots){
+            if(Lights.Length!=lights.Count)Lights=new NativeLight[lights.Count];lights.CopyTo(Lights);
+            if(SpotPackets.Length!=spots.Count)SpotPackets=new NativeSpot[spots.Count];spots.CopyTo(SpotPackets);}
+        public readonly List<NativeLight> LightScratch=new();public readonly List<NativeSpot> SpotScratch=new();
+        // The render limits this selection used; Build sends them to native ahead of the lights.
+        public RenderLimitValues Limits=RenderLimitValues.Default;
         // Every scene light as of the end of Apply (milestone 2, slice 5): flares, guest shadow inputs and the ray
         // scene read these, never the live light components and owners. Entries are reused; Count is the length.
         public readonly List<LightSnapshot> All=new();public int Count;
@@ -108,8 +123,11 @@ public sealed partial class VulkanScene
     public void FlushModelReleases()=>models.FlushReleases();
     public bool HasModelReleases=>models.HasReleases;
     // Build prologue: the native light and spot submission of the latched frame.
+    NativeBackend limitsTarget;RenderLimitValues sentLimits;
     void CommitLights(NativeBackend target)
     {
+        var limits=buildLights.Limits;
+        if(limitsTarget!=target||!sentLimits.Equals(limits)){target.SetRenderLimits((uint)limits.Particles,(uint)limits.PointLights,(uint)limits.ShadowedSpots);limitsTarget=target;sentLimits=limits;}
         target.SetLights(buildLights.Lights);
         SpotShadowsActive=false;foreach(var spot in buildLights.SpotPackets)if((spot.Flags&1)!=0){SpotShadowsActive=true;break;}
         if(target.WorldReady){int resolution=RenderSettings.User.ShadowMemoryQuality.ShadowSpotResolution();target.SetSpots((uint)Math.Max(256,resolution),buildLights.SpotPackets);}

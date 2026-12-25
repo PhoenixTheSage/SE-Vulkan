@@ -10,7 +10,7 @@ namespace ClientPlugin.Rendering.Shaders;
 // preprocessed snapshot. The material, depth and lighting programs stay stock.
 public static class GpuOpaqueShaderAdapter
 {
-    public const string Contract="GpuOpaqueIndexedStock-7;old-pipeline-velocity";
+    public const string Contract="GpuOpaqueIndexedStock-8;old-pipeline-velocity;one-texture-array";
     private const string Varying="nointerpolation uint sevk_draw : SEVK_DRAW;";
     private static string Once(string source,string pattern,Func<Match,string> replacement)
     {
@@ -43,8 +43,10 @@ struct SevkGpuDraw {uint object_byte_offset,material,source,reserved;uint4 textu
 [[vk::binding(129,1)]] ByteAddressBuffer sevk_objects;
 [[vk::binding(130,1)]] ByteAddressBuffer sevk_sources;
 [[vk::binding(131,1)]] StructuredBuffer<SevkGpuDraw> sevk_draws;
+// One descriptor array, viewed as float4 for colour textures and float for alpha masks (the same sampled type, so the
+// two declarations alias). It is the set's highest binding, so its count can follow the scene.
 [[vk::binding(132,1)]] Texture2D<float4> sevk_textures[];
-[[vk::binding(133,1)]] Texture2D<float> sevk_masks[];
+[[vk::binding(132,1)]] Texture2D<float> sevk_masks[];
 struct SevkGpuPush {uint draw_base;};
 [[vk::push_constant]] ConstantBuffer<SevkGpuPush> sevk_push;
 static uint4 sevk_texture_indices;

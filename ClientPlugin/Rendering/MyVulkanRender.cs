@@ -263,6 +263,17 @@ public sealed class MyVulkanRender : IMyRender
         var presented = backend.GetStats();
         sessionLog?.Write("Window client: " + host.Width + "x" + host.Height + "; swapchain " + presented.Width + "x" + presented.Height);
         sessionLog?.Screen(BackBufferResolution.X, BackBufferResolution.Y);
+    }
+    // Same route as DX11 (MyRender11 hands the message to MyRenderThread.SwitchSettings): the render thread records the
+    // settings as CurrentSettings, then calls ApplySettings and raises SizeChanged, which updates the game's screen size.
+    // Applying directly left CurrentSettings at the launch mode, so after Fullscreen -> Window the game form still
+    // minimized on focus loss (MyGameForm WM_ACTIVATE checks CurrentSettings.WindowMode == Fullscreen).
+    private void SwitchDeviceSettings(MyRenderDeviceSettings value)
+    {
+        var thread = MyRenderProxy.RenderThread;
+        if (thread != null) { thread.SwitchSettings(value); return; }
+        // No game render thread (tests): apply now and publish the size the thread would have.
+        ApplySettings(value);
         PublishScreenSize(value.BackBufferWidth, value.BackBufferHeight);
     }
     public void EnqueueMessage(MyRenderMessageBase message, bool limitMaxQueueSize)
@@ -393,7 +404,7 @@ public sealed class MyVulkanRender : IMyRender
     {
         bool nativeGate=StageGateEnabled&&lastLaunchCaptured&&frame.DrawScene&&backend.WorldReady&&scene.BuildCaptureEnabled;
         if(!nativeGate)using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.StageGate))WaitStageQueued();
-        var record=StageA(frame);DebugSpin(DebugSpinA);JoinLaunch();
+        var record=StageA(frame);DebugSpin(DebugSpinA);JoinLaunch();FetchWantedDiagnostics();
         record.Launched=true;lastLaunchCaptured=record.Captured;lock(stageHandoff)launchedStages++;
         var laps=FrameProfiler.Current;FrameProfiler.Detach();
         var cpuSequence=RendererCpuProfiler.ReserveWorker();
@@ -441,7 +452,7 @@ public sealed class MyVulkanRender : IMyRender
     readonly FramePacket[] framePackets=new FramePacket[4];int framePacketIndex;
     FramePacket ApplyFrame(bool draw, ReflexFrameHooks.FrameScope reflexFrame)
     {
-        host.UpdateMonitor();
+        host.UpdateMonitor(); WatchExclusiveFullscreen();
         frameRate.Apply(Config.Current.RenderFrameRate, MaximumRefreshHz);
         bool smooth = Config.Current.InterpolateMotion && !Sandbox.MySandboxGame.IsPaused;
         if (interpolate != smooth)
@@ -518,11 +529,13 @@ public sealed class MyVulkanRender : IMyRender
     static void DebugSpin(long ticks){if(ticks==0)return;long end=System.Diagnostics.Stopwatch.GetTimestamp()+ticks;while(System.Diagnostics.Stopwatch.GetTimestamp()<end){}}
     // Stage A ("scene"): through publication and the world constants; returns stage B's record.
     static readonly bool ProfileNativeStages=System.Environment.GetEnvironmentVariable("SE_VULKAN_CRITICAL_PROFILE")=="1";
+    // Every n-th frame sampled (SE_VULKAN_CRITICAL_STRIDE, 1-1024, default 8); 1 lets the slow-recording list see every frame.
+    static readonly uint CriticalStride=uint.TryParse(System.Environment.GetEnvironmentVariable("SE_VULKAN_CRITICAL_STRIDE"),out var stride)&&stride>=1&&stride<=1024?stride:8u;
     LaunchRecord StageA(FramePacket frame)
     {
         using var reflexOutput=backend.BindReflexOutput(frame.ReflexOutput);
         if(!ProfileNativeStages)return BuildStage(frame);
-        ulong ticket=backend.BeginCriticalBuild(8);
+        ulong ticket=backend.BeginCriticalBuild(CriticalStride);
         try {
             var record=BuildStage(frame);
             record.CriticalTicket=ticket;
@@ -743,13 +756,36 @@ public sealed class MyVulkanRender : IMyRender
     }
     // Once a second. Its native reads are ordinary calls: with pipelined recording it runs before the
     // launch, because after it every read would wait for the whole recording.
+    // Native counters for one diagnostics sample. Most getters are ordinary native calls, which wait out the recording
+    // in flight: read inline from the split serial section once a second they stalled the frame 5-15 ms
+    // (Docs/Performance-2026-12-22-ExplosionStall.md). With build stages, the build thread reads them where the launch
+    // thread is idle (BuildStaged, between JoinLaunch and the next launch) and the render thread formats the result.
+    sealed class DiagnosticSample
+    {
+        public NativeStats Stats;public NativeWorkStats Work;public NativePostprocessStats Post;public NativeTransparencyStats Transparency;public NativeParticleStats Particle;
+        public NativeJobStats Jobs;public NativeProbeStats Probe;public NativeOcclusionStats Occlusion;public NativeHighlightStats Highlight;public NativeResolutionStats Resolution;
+        public NativeSpotStats Spot;public NativeEnvironmentStats Environment;public NativeVoxelStats Voxel;
+    }
+    DiagnosticSample FetchDiagnostics()=>new DiagnosticSample{Stats=backend.GetStats(),Work=backend.GetWorkStats(),Post=backend.GetPostprocessStats(),Transparency=backend.GetTransparencyStats(),
+        Particle=backend.GetParticleStats(),Jobs=backend.GetJobStats(),Probe=backend.GetProbeStats(),Occlusion=backend.GetOcclusionStats(),Highlight=backend.GetHighlightStats(),
+        Resolution=backend.GetResolutionStats(),Spot=backend.GetSpotStats(),Environment=backend.GetEnvironmentStats(),Voxel=backend.GetVoxelStats()};
+    volatile bool diagnosticsWanted;DiagnosticSample fetchedDiagnostics;DateTime diagnosticsWantedAt;
+    // Build thread, launch idle: answer a pending request.
+    void FetchWantedDiagnostics(){if(!diagnosticsWanted)return;diagnosticsWanted=false;Volatile.Write(ref fetchedDiagnostics,FetchDiagnostics());}
     private void SampleDiagnostics()
     {
         if ((DateTime.UtcNow - lastSample).TotalSeconds >= 1)
         {
+            DiagnosticSample sample;
+            if(FrameSplit&&BuildStages&&buildThread!=null){
+                sample=Interlocked.Exchange(ref fetchedDiagnostics,null);
+                // A build that never runs stage A (no world frame) cannot answer: read inline after 3 s.
+                if(sample==null){if(!diagnosticsWanted){diagnosticsWanted=true;diagnosticsWantedAt=DateTime.UtcNow;return;}if((DateTime.UtcNow-diagnosticsWantedAt).TotalSeconds<3)return;diagnosticsWanted=false;sample=FetchDiagnostics();}
+            }
+            else sample=FetchDiagnostics();
             lastSample = DateTime.UtcNow;
-            var stats = backend.GetStats(); VulkanDiagnostics.NativeFrame(stats, scene.ActorCount, scene.InstanceCount, scene.ModelCount, sprites.FontCount);
-            var work=backend.GetWorkStats();
+            var stats = sample.Stats; VulkanDiagnostics.NativeFrame(stats, scene.ActorCount, scene.InstanceCount, scene.ModelCount, sprites.FontCount);
+            var work=sample.Work;
             VulkanDiagnostics.Set("Upload scheduling",work.UploadBatches>0?SubsystemState.Active:SubsystemState.Ready,"Timeline batches="+work.UploadBatches+"; outstanding-slot waits="+work.UploadSlotWaits+"; two upload slots, 64 MiB staging cache per slot; main frame uniforms and instance streams use fenced frame slots.",stats.SubmittedFrames);
             if(work.WorldFrames>observedWork.WorldFrames)
             {
@@ -757,7 +793,7 @@ public sealed class MyVulkanRender : IMyRender
                 VulkanDiagnostics.Set("Actors and instancing",SubsystemState.Active,"Persistent stock geometry; instance count="+work.WorldInstances+" across "+work.WorldDraws+" material draws. Cube draws="+work.CubeDraws+".",stats.SubmittedFrames);
                 if(work.SkinnedDraws>observedWork.SkinnedDraws)VulkanDiagnostics.Set("Character skinning",SubsystemState.Active,"Stock vertex shader consumed bone palettes; skinned draws="+work.SkinnedDraws+". Immutable vertices remain resident."+scene.CharacterStatus(),stats.SubmittedFrames);
                 VulkanDiagnostics.Set("Sun and ambient lighting",SubsystemState.Active,"Stock deferred directional/ambient lighting consumed the GBuffer. Complete near/far GGX probes and the installed BRDF LUT feed diffuse/specular lighting after probe publication.",stats.SubmittedFrames);
-                var post=backend.GetPostprocessStats();VulkanDiagnostics.Set("Stock postprocessing",post.Frames>0?SubsystemState.Active:SubsystemState.Ready,"Frames="+post.Frames+"; exposure="+post.ExposurePasses+"; histogram="+post.HistogramDispatches+"; bloom="+post.BloomPasses+"; tone="+post.ToneDispatches+"; FXAA="+post.FxaaPasses+"; SSAO="+post.SsaoPasses+"; chromatic/vignette="+post.ChromaticDispatches+"; HBAO="+post.HbaoPasses+"; stock CSM="+post.ShadowDispatches+".",stats.SubmittedFrames);
+                var post=sample.Post;VulkanDiagnostics.Set("Stock postprocessing",post.Frames>0?SubsystemState.Active:SubsystemState.Ready,"Frames="+post.Frames+"; exposure="+post.ExposurePasses+"; histogram="+post.HistogramDispatches+"; bloom="+post.BloomPasses+"; tone="+post.ToneDispatches+"; FXAA="+post.FxaaPasses+"; SSAO="+post.SsaoPasses+"; chromatic/vignette="+post.ChromaticDispatches+"; HBAO="+post.HbaoPasses+"; stock CSM="+post.ShadowDispatches+".",stats.SubmittedFrames);
             }
             VulkanDiagnostics.Set("Presentation", SubsystemState.Active, "Native frame submissions/presentation observed.", stats.SubmittedFrames);
             VulkanDiagnostics.Set("Motion interpolation", interpolate && (interpolatedCameraFrames != 0 || scene.InterpolatedActorPoses != 0)
@@ -778,24 +814,24 @@ public sealed class MyVulkanRender : IMyRender
                 VulkanDiagnostics.Set("Billboards", billboardEvidenceFrame != 0 ? SubsystemState.Active : SubsystemState.Ready, "Standard/additive packets submitted=" + scene.BillboardCount + "; unsupported or over-budget packets=" + scene.UnsupportedBillboards + ".", billboardEvidenceFrame);
             if (meshEvidence && scene.DrawnActors > observedActorDraws) VulkanDiagnostics.Set("Cascaded shadows", SubsystemState.Active, "Stock depth partners replay GPU instances/bones in up to eight quality-sized cascades; stock PCF, cascade blending and optional depth-aware Gaussian blur.", stats.SubmittedFrames);
             if (meshEvidence && scene.DitheredDraws > observedDitherDraws) VulkanDiagnostics.Set("Construction dithering", SubsystemState.Active, "Stock material dithering packets submitted=" + scene.DitheredDraws + ".", stats.SubmittedFrames);
-            var transparent=backend.GetTransparencyStats();var particle=backend.GetParticleStats();
+            var transparent=sample.Transparency;var particle=sample.Particle;
             VulkanDiagnostics.Set("Glass, decals and OIT",transparent.Frames>0?SubsystemState.Active:SubsystemState.Ready,"Stock glass draws="+transparent.GlassDraws+", instances="+transparent.Instances+", OIT resolves="+transparent.Resolves+", decal draws="+transparent.DecalDraws+", glass layer draws="+transparent.GlassLayerDraws+", copied decal residency="+decals.Count+". Stock near/far probe and BRDF inputs bound.",stats.SubmittedFrames);
             VulkanDiagnostics.Set("GPU particles",particle.Frames>0?SubsystemState.Active:SubsystemState.Ready,"Stock CPU effects="+particles.Effects+", GPU frames="+particle.Frames+", compute dispatches="+particle.Dispatches+", indirect draws="+particle.Draws+", completed alive/dead="+particle.Alive+"/"+particle.Dead+", indices="+particle.Indices+". Counters read only from completed frame slots; no status stalls.",stats.SubmittedFrames);
-            var jobs=backend.GetJobStats();ulong jobCount=0,jobWait=0;foreach(var kind in jobs.Kinds){jobCount+=kind.Jobs;jobWait+=kind.WaitNs;}
+            var jobs=sample.Jobs;ulong jobCount=0,jobWait=0;foreach(var kind in jobs.Kinds){jobCount+=kind.Jobs;jobWait+=kind.WaitNs;}
             VulkanDiagnostics.Set("Native job pool",jobCount>0?SubsystemState.Active:SubsystemState.Ready,"Workers="+jobs.Workers+" (SE_VULKAN_JOB_THREADS), stage threads="+jobs.StageThreads+"; jobs="+jobCount+", mean queue wait="+(jobCount>0?(jobWait/(double)jobCount/1000).ToString("0.0"):"0")+" us; managed render jobs on "+(RenderJobs.OnGameScheduler?"SE ParallelTasks (VeryHigh)":".NET thread pool")+"; voxel emit-ahead frames="+voxels.EmitAheadFrames+", fallbacks="+voxels.EmitAheadFallbacks+"; billboards ahead frames="+scene.BillboardAheadFrames+", fallbacks="+scene.BillboardAheadFallbacks+(scene.BillboardVerifyMatches+scene.BillboardVerifyMismatches>0?", verify matches="+scene.BillboardVerifyMatches+", mismatches="+scene.BillboardVerifyMismatches:"")+".",stats.SubmittedFrames);
             if(scene.EarlyPassPrepareEnabled)VulkanDiagnostics.Set("Early pass preparation",scene.EarlyPrepareHits>0?SubsystemState.Active:SubsystemState.Ready,"Kept="+scene.EarlyPrepareHits+"; re-prepared="+scene.EarlyPrepareMisses+(VulkanScene.OverlapPublicationEnabled?"; overlapped publication, republished="+scene.PublicationRepublishes+", "+scene.PublicationTiming():"")+".",stats.SubmittedFrames);
             if(VulkanScene.FramePacketVerifyEnabled)VulkanDiagnostics.Set("Frame packet verify",scene.FramePacketMismatches==0?SubsystemState.Active:SubsystemState.Failed,"Actor frame checks="+scene.FramePacketChecks+"; mismatches="+scene.FramePacketMismatches+(scene.FramePacketFirstMismatch!=null?"; first: "+scene.FramePacketFirstMismatch:"")+".",stats.SubmittedFrames);
             VulkanDiagnostics.Set("Flares",scene.FlareQueries>0?SubsystemState.Active:SubsystemState.Ready,"GPU depth queries="+scene.FlareQueries+", additive flare billboards="+scene.FlareBillboards+"; stock intensity curves and types; 16-sample asynchronous occlusion, up to two-frame latency.",stats.SubmittedFrames);
-            var probeStats=backend.GetProbeStats();VulkanDiagnostics.Set("Environment probes",probeStats.Ready!=0?SubsystemState.Active:SubsystemState.Ready,"Faces="+probeStats.Faces+"; geometry="+probeStats.GeometryDraws+"; GGX="+probeStats.PrefilterPasses+"; blend="+probeStats.BlendPasses+"; atmosphere="+probeStats.AtmospherePasses+"; published="+probeStats.Ready,stats.SubmittedFrames);
-            var visibility=backend.GetOcclusionStats();var ambient=backend.GetPostprocessStats();VulkanDiagnostics.Set("Fixed exposure tone mapping",ambient.ToneDispatches>0?SubsystemState.Active:SubsystemState.Ready,"Stock tone dispatches="+ambient.ToneDispatches+"; fixed or histogram exposure selected by copied postprocess settings.",stats.SubmittedFrames);VulkanDiagnostics.Set("Occlusion and SSAO/HBAO",visibility.Queries>0 || ambient.HbaoPasses>0 || ambient.SsaoPasses>0?SubsystemState.Active:SubsystemState.Ready,"Queries="+visibility.Queries+"; completed="+visibility.Results+"; hidden="+visibility.Occluded+"; scene culls="+scene.OcclusionCulls+"; SSAO="+ambient.SsaoPasses+"; HBAO="+ambient.HbaoPasses,stats.SubmittedFrames);
-            var highlight=backend.GetHighlightStats();VulkanDiagnostics.Set("Exposure, bloom and highlights",ambient.Frames>0?SubsystemState.Active:SubsystemState.Ready,"Exposure="+ambient.ExposurePasses+"; bloom="+ambient.BloomPasses+"; highlight geometry="+highlight.Draws+"; blur="+highlight.BlurPasses+"; composition="+highlight.Compositions,stats.SubmittedFrames);
-            var dynamicResolution=backend.GetResolutionStats();VulkanDiagnostics.Set("Postprocessing and upscale",ambient.Frames>0?SubsystemState.Active:SubsystemState.Ready,"Stock tone/FXAA/chromatic pipeline; world="+dynamicResolution.Width+"x"+dynamicResolution.Height+"; output="+dynamicResolution.OutputWidth+"x"+dynamicResolution.OutputHeight+"; fraction="+dynamicResolution.Fraction+"; completed GPU ms="+dynamicResolution.GpuMs+"; timestamp samples="+dynamicResolution.Samples+"; stock DRS heuristic and bilinear upscale.",stats.SubmittedFrames);
-            var spotStats=backend.GetSpotStats();VulkanDiagnostics.Set("Spotlight shadows",spotStats.Draws>0?SubsystemState.Active:SubsystemState.Ready,"Depth draws="+spotStats.Draws+"; quality map creations="+spotStats.Maps+"; cookie passes="+spotStats.Cookies+"; bounded to 16 nearest shadowed spots.",stats.SubmittedFrames);
-            var environmentStats=backend.GetEnvironmentStats();
+            var probeStats=sample.Probe;VulkanDiagnostics.Set("Environment probes",probeStats.Ready!=0?SubsystemState.Active:SubsystemState.Ready,"Faces="+probeStats.Faces+"; geometry="+probeStats.GeometryDraws+"; GGX="+probeStats.PrefilterPasses+"; blend="+probeStats.BlendPasses+"; atmosphere="+probeStats.AtmospherePasses+"; published="+probeStats.Ready,stats.SubmittedFrames);
+            var visibility=sample.Occlusion;var ambient=sample.Post;VulkanDiagnostics.Set("Fixed exposure tone mapping",ambient.ToneDispatches>0?SubsystemState.Active:SubsystemState.Ready,"Stock tone dispatches="+ambient.ToneDispatches+"; fixed or histogram exposure selected by copied postprocess settings.",stats.SubmittedFrames);VulkanDiagnostics.Set("Occlusion and SSAO/HBAO",visibility.Queries>0 || ambient.HbaoPasses>0 || ambient.SsaoPasses>0?SubsystemState.Active:SubsystemState.Ready,"Queries="+visibility.Queries+"; completed="+visibility.Results+"; hidden="+visibility.Occluded+"; scene culls="+scene.OcclusionCulls+"; SSAO="+ambient.SsaoPasses+"; HBAO="+ambient.HbaoPasses,stats.SubmittedFrames);
+            var highlight=sample.Highlight;VulkanDiagnostics.Set("Exposure, bloom and highlights",ambient.Frames>0?SubsystemState.Active:SubsystemState.Ready,"Exposure="+ambient.ExposurePasses+"; bloom="+ambient.BloomPasses+"; highlight geometry="+highlight.Draws+"; blur="+highlight.BlurPasses+"; composition="+highlight.Compositions,stats.SubmittedFrames);
+            var dynamicResolution=sample.Resolution;VulkanDiagnostics.Set("Postprocessing and upscale",ambient.Frames>0?SubsystemState.Active:SubsystemState.Ready,"Stock tone/FXAA/chromatic pipeline; world="+dynamicResolution.Width+"x"+dynamicResolution.Height+"; output="+dynamicResolution.OutputWidth+"x"+dynamicResolution.OutputHeight+"; fraction="+dynamicResolution.Fraction+"; completed GPU ms="+dynamicResolution.GpuMs+"; timestamp samples="+dynamicResolution.Samples+"; stock DRS heuristic and bilinear upscale.",stats.SubmittedFrames);
+            var spotStats=sample.Spot;VulkanDiagnostics.Set("Spotlight shadows",spotStats.Draws>0?SubsystemState.Active:SubsystemState.Ready,"Depth draws="+spotStats.Draws+"; quality map creations="+spotStats.Maps+"; cookie passes="+spotStats.Cookies+"; bounded to 16 nearest shadowed spots.",stats.SubmittedFrames);
+            var environmentStats=sample.Environment;
             VulkanDiagnostics.Set("Planet atmosphere/clouds",environmentStats.Frames>0?SubsystemState.Active:SubsystemState.Ready,"Atmospheres="+environment.AtmosphereCount+", clouds="+environment.CloudCount+", atmosphere draws="+environmentStats.AtmosphereDraws+", cloud draws="+environmentStats.CloudDraws+", LUT dispatches="+environmentStats.LutDispatches+", resident LUTs="+environmentStats.Luts,stats.SubmittedFrames);
             VulkanDiagnostics.Set("Weather fog",environment.FogUpdates>0?SubsystemState.Active:SubsystemState.Ready,"Stock world, sky and atmosphere fog constants; updates="+environment.FogUpdates+". Stock precipitation uses the GPU particle bridge.",stats.SubmittedFrames);
             VulkanDiagnostics.Set("Voxel foliage/wind",environmentStats.FoliageDraws>0?SubsystemState.Active:SubsystemState.Ready,"Stock grass/pebble GS; persistent points generated="+voxels.Foliage.GeneratedPoints+", draws="+environmentStats.FoliageDraws+", submitted points="+environmentStats.FoliagePoints,stats.SubmittedFrames);
-            var voxelStats=backend.GetVoxelStats();
+            var voxelStats=sample.Voxel;
             VulkanDiagnostics.Set("Planets and atmosphere",voxels.PlanetCount>0 && voxelStats.Frames>0 && environmentStats.AtmosphereDraws>0?SubsystemState.Active:SubsystemState.Ready,"Planet clipmaps="+voxels.PlanetCount+"; stock spherization, infinite reverse depth, far-frustum culling and main-view scattering. Atmosphere probe capture and stock exposure are integrated; cross-backend image parity remains under review.",stats.SubmittedFrames);
             VulkanDiagnostics.Set("Clouds, fog, foliage and weather",environmentStats.CloudDraws>0 && environmentStats.FoliageDraws>0?SubsystemState.Active:SubsystemState.Ready,"Stock shells, world/sky/atmosphere fog, grass/pebbles and wind integrated; stock precipitation uses GPU particles.",stats.SubmittedFrames);
             VulkanDiagnostics.Set("Voxels",voxelStats.Frames>0?SubsystemState.Active:SubsystemState.Ready,
@@ -917,7 +953,7 @@ public sealed class MyVulkanRender : IMyRender
                 var response = MyRenderProxy.MessagePool.Get<MyRenderMessageVideoAdaptersResponse>(MyRenderMessageEnum.VideoAdaptersResponse);
                 response.Adapters = adapters; EnqueueOutputMessage(response); break;
             case MyRenderMessageEnum.SwitchRenderSettings:renderConfiguration=((MyRenderMessageSwitchRenderSettings)message).Settings;if(scene!=null)scene.OldResources.GeometryArrays=renderConfiguration.UseGeometryArrayTextures;sessionLog?.RenderSettings(renderConfiguration);backend?.SetTextureAnisotropy(AnisotropySamples(renderConfiguration.User.AnisotropicFiltering));disposition=MessageDisposition.Pending;Pending(message,"Stock Graphics menu render settings applied, including voxel, atmosphere and cascade shader quality. Additional debug settings have partial coverage.");break;
-            case MyRenderMessageEnum.SwitchDeviceSettings: ApplySettings(((MyRenderMessageSwitchDeviceSettings)message).Settings); break;
+            case MyRenderMessageEnum.SwitchDeviceSettings: SwitchDeviceSettings(((MyRenderMessageSwitchDeviceSettings)message).Settings); break;
             case MyRenderMessageEnum.CreateGeneratedTexture:
                 var create = (MyRenderMessageCreateGeneratedTexture)message;
                 var pixels = ConvertPixels(create.Width, create.Height, create.Data, create.Type == MyGeneratedTextureType.Alphamask);
@@ -1064,8 +1100,32 @@ public sealed class MyVulkanRender : IMyRender
             return;
         }
         if (!backend.RefreshExclusiveFullscreen() && host.EnsureDisplayMode(value))
+        {
+            // The mode switch resized the output under the swapchain built above. Rebuild it at the new
+            // client size, which also retries acquisition now that the window covers the selected mode.
+            var output = DisplayPlacement.PresentationSize((int)host.Width, (int)host.Height, value.BackBufferWidth, value.BackBufferHeight);
+            backend.ResizeOutput((uint)output.Width, (uint)output.Height, (uint)value.BackBufferWidth, (uint)value.BackBufferHeight, vsync);
             backend.RefreshExclusiveFullscreen();
+        }
         sessionLog?.Write((backend.ExclusiveFullscreen ? "Exclusive fullscreen acquired" : "Exclusive fullscreen unavailable; display mode fallback") + (string.IsNullOrEmpty(host.LastDisplayChange) ? "" : "; " + host.LastDisplayChange));
+        exclusiveWatchUntil = System.Diagnostics.Stopwatch.GetTimestamp() + 10 * System.Diagnostics.Stopwatch.Frequency;
+        exclusiveWatchNext = 0; exclusiveWatchState = backend.ExclusiveFullscreen;
+    }
+    // For ten seconds after a switch, log once a second whether exclusive mode is still held. The native
+    // side releases a lost mode and falls back to windowed presentation; this records when that happened.
+    private long exclusiveWatchUntil, exclusiveWatchNext; private bool exclusiveWatchState;
+    private void WatchExclusiveFullscreen()
+    {
+        if (exclusiveWatchUntil == 0) return;
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (now < exclusiveWatchNext) return;
+        if (now > exclusiveWatchUntil) { exclusiveWatchUntil = 0; return; }
+        exclusiveWatchNext = now + System.Diagnostics.Stopwatch.Frequency;
+        bool held = backend.RefreshExclusiveFullscreen();
+        if (held == exclusiveWatchState) return;
+        exclusiveWatchState = held;
+        var presented = backend.GetStats();
+        sessionLog?.Write((held ? "Exclusive fullscreen regained" : "Exclusive fullscreen lost; presenting windowed") + "; swapchain " + presented.Width + "x" + presented.Height + ", window client " + host.Width + "x" + host.Height);
     }
     public MyTimeSpan GetDrawCpuNOPGap() => MyTimeSpan.Zero;
     public void UpdateDRSScale() { }

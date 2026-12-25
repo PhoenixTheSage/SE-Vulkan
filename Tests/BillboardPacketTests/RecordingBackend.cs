@@ -9,6 +9,7 @@ namespace ClientPlugin.Rendering.Interop
         public int PresentationWidth => 1920;
         public int PresentationHeight => 1080;
         public readonly List<NativeBillboardDraw> BillboardPackets = new();
+        public static void MatrixValues(MatrixD m, float[] into) => System.Array.Copy(MatrixValues(m), into, 16);
         public static float[] MatrixValues(MatrixD m) => new[] {(float)m.M11,(float)m.M12,(float)m.M13,(float)m.M14,(float)m.M21,(float)m.M22,(float)m.M23,(float)m.M24,(float)m.M31,(float)m.M32,(float)m.M33,(float)m.M34,(float)m.M41,(float)m.M42,(float)m.M43,(float)m.M44};
         public void SetBillboardProjections(float[] values) { }
         public void RemoveResource(uint kind, ulong handle) { }

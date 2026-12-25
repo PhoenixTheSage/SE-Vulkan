@@ -17,6 +17,18 @@ void voxel_cells_queue(const SevkVoxelCommit* commits,uint32_t commit_count,cons
             if(!std::isfinite(v))throw std::runtime_error("nonfinite voxel cell record");}
     // The previous frame's emission reads the cell table: join it before changing the table.
     settle_cells();
+    // Recipes a defined commit registered for a cell that the cell no longer uses (a removed cell, or a part whose
+    // definition changed: a new voxel material id after a Graphics change or atlas eviction) retire here. Only mesh
+    // removal retired them before, so a recommit with a live mesh left the old recipe holding its slot, and repeated
+    // material rebuilds filled the 65536-slot table. Removals arrive here without defined parts, so this is the one place.
+    if(auto orphans=orphaned_cell_recipes(commits,commit_count,parts);!orphans.empty()){
+        // A released recording may still read these recipes. Scene calls hold api_mutex, which guards record_running:
+        // while it runs, queue the retirement as a deferred call (applied in order once the recording ends, after a
+        // deferred mesh batch that may retire some of them first). Retirement is idempotent per handle generation.
+        if(overlap_from_caller()&&record_running){std::lock_guard q(deferred_mutex);
+            deferred.push_back({[orphans=std::move(orphans)](Renderer& r){for(uint64_t h:orphans)r.retire_cell_recipe(h);return 0;},false});}
+        else for(uint64_t h:orphans)retire_cell_recipe(h); // counted in SevkRecipeStats.retired
+    }
     for(uint32_t i=0;i<commit_count;i++){const auto& c=commits[i];
         if(!c.part_count){if(auto it=voxels.cells.find(c.handle);it!=voxels.cells.end()){voxels.parts-=uint32_t(it->second.size());voxels.cells.erase(it);}continue;}
         auto& cell=voxels.cells[c.handle];voxels.parts-=uint32_t(cell.size());cell.assign(parts+c.part_offset,parts+c.part_offset+c.part_count);voxels.parts+=c.part_count;}
@@ -49,10 +61,29 @@ void voxel_cells_queue_defined(const SevkVoxelCommit* commits,uint32_t commit_co
                     if(r.alive&&r.generation==generation&&k.pipeline==d.pipeline&&k.object_bytes==d.object_bytes&&k.mesh==d.mesh&&k.color==d.color&&k.normal==d.normal&&k.extensions==d.extensions&&k.alpha==d.alpha){out[at].recipe=h;++reused;continue;}}}
             missing.push_back(at);made.push_back(make_world_recipe(source(d),true));}}
     auto t1=clock::now();
-    for(size_t k=0;k<missing.size();++k)out[missing[k]].recipe=publish_world_recipe(std::move(made[k]));
+    for(size_t k=0;k<missing.size();++k){made[k].cell_owned=true;out[missing[k]].recipe=publish_world_recipe(std::move(made[k]));}
     auto t2=clock::now();if(guard.owns_lock())guard.unlock();
     auto& s=voxels.stats;s.recipes_reused+=reused;if(!missing.empty()){++s.recipe_batches;s.recipe_count+=missing.size();s.recipe_ns+=ns(t0,t2);s.recipe_validate_ns+=ns(t0,t1);}
     voxel_cells_queue(commits,commit_count,out.data(),part_count,records,record_count);
+}
+// Live cell-owned recipes of the committed cells' previous parts that the new parts do not keep. Runs before
+// voxel_cells_queue replaces the cells. A removal (no parts) orphans all of its cell's recipes.
+std::vector<uint64_t> orphaned_cell_recipes(const SevkVoxelCommit* commits,uint32_t commit_count,const SevkVoxelPart* resolved){
+    std::vector<uint64_t> orphans;
+    for(uint32_t i=0;i<commit_count;i++){const auto& c=commits[i];auto old=voxels.cells.find(c.handle);if(old==voxels.cells.end())continue;
+        for(const auto& part:old->second){uint64_t h=part.recipe;uint32_t index=uint32_t(h)-1,generation=uint32_t(h>>32);
+            if(!h||index>=world.recipes.size())continue;const auto& r=world.recipes[index];if(!r.alive||!r.cell_owned||r.generation!=generation)continue;
+            bool kept=false;for(uint32_t p=0;p<c.part_count&&!kept;p++)kept=resolved[c.part_offset+p].recipe==h;
+            if(!kept&&std::find(orphans.begin(),orphans.end(),h)==orphans.end())orphans.push_back(h);}}
+    return orphans;
+}
+// Retires one recipe the way mesh removal does (invalidate_world_recipes with retire): its slot returns to the free
+// list and its generation no longer matches, so a stale handle is skipped by the cell emission.
+void retire_cell_recipe(uint64_t h){
+    uint32_t index=uint32_t(h)-1,generation=uint32_t(h>>32);if(!h||index>=world.recipes.size())return;
+    auto& r=world.recipes[index];if(!r.alive||r.generation!=generation)return;
+    r.valid=false;r.alive=false;r.cell_owned=false;r.material_epochs={};brief_recipe(r);remove_recipe_dependencies(r);
+    world.free_recipes.push_back(index);--world.recipe_live;++world.recipe_retired;
 }
 // Writes the frame's voxel draws into out after its other draws. Runs where emit_cells_into runs (recording thread or
 // the async emission job). A part whose recipe retired since its commit (its mesh was removed while this frame was
@@ -184,7 +215,7 @@ void emit_voxels_into(WorldSubmission& out){
      at=0;for(auto& b:shadow_buckets){b.first=at;at+=b.count;}out.voxel_shadow_commands.resize(shadow_entries.size());out.voxel_shadow_draws.resize(shadow_entries.size());}
     if(world.voxel_indexed_requested&&!world.voxel_resident_requested)voxel_group_windows(items);
     auto emit_listed=std::chrono::steady_clock::now();
-    size_t draw_start=out.draws.size();if(draw_start+items.size()>65536)throw std::runtime_error("voxel cell draws exceed the queued frame budget");
+    size_t draw_start=out.draws.size();if(draw_start+items.size()>max_frame_draws)throw std::runtime_error("voxel cell draws exceed the queued frame budget ("+std::to_string(draw_start)+" + "+std::to_string(items.size())+" draws)");
     out.draws.resize(draw_start+items.size());WorldDraw* draws=out.draws.data()+draw_start;
     out.draw_objects.resize(size_t(cursor));uint8_t* objects=out.draw_objects.data();
     const bool indexed=world.voxel_indexed_requested&&!world.voxel_resident_requested;

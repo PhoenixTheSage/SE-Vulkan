@@ -236,6 +236,22 @@ int main(int argc,char** argv){void* ctx=nullptr;try{
     std::vector<uint8_t> replaced_image(80*80*4);ok(sevk_readback(ctx,replaced_image.data(),replaced_image.size()),ctx);uint32_t replaced_red=0;
     for(uint32_t i=0;i<replaced_image.size();i+=4)replaced_red+=replaced_image[i]>=135&&replaced_image[i]<=139&&replaced_image[i+1]<10;
     require(replaced_red>20,"fenced descriptor tables refresh replacement textures on both slots without stale material reads");
+    // Material slots follow the scene, not a fixed 4096: 20,000 textures (32,768 slots) with the NEW parts sampling the
+    // last two, which must render exactly as at 14 slots. One past the device capacity is a capacity refusal.
+    if(caps.texture_capacity>=32768){
+        std::vector<uint64_t> many(20000);many[19998]=many[19999]=42;SevkOpaquePart many_parts[6];std::memcpy(many_parts,parts,sizeof(parts));
+        for(auto& p:many_parts)p.material=p.material==10?19998u:p.material==11?19999u:p.material;
+        auto many_config=config;many_config.parts=many_parts;many_config.material_textures=many.data();many_config.material_count=uint32_t(many.size());
+        ok(sevk_opaque_reference_init(ctx,&many_config),ctx);
+        for(uint32_t pass=0;pass<2;pass++){SevkOpaqueFrame frame{};frame.camera[0]=origin;frame.epoch=2000+pass;frame.flags=1;frame.coefficient=frame.distance_mult=1;frame.maximum_seconds=1;frame.minimum_seconds=.25;frame.smooth_camera_distance=10;
+            ok(sevk_opaque_reference_frame(ctx,&frame,views,view_count),ctx);ok(sevk_begin_frame(ctx,&output),ctx);ok(sevk_request_readback(ctx),ctx);ok(sevk_end_frame(ctx),ctx);}
+        std::vector<uint8_t> many_image(80*80*4);ok(sevk_readback(ctx,many_image.data(),many_image.size()),ctx);uint32_t many_red=0;
+        for(uint32_t i=0;i<many_image.size();i+=4)many_red+=many_image[i]>=135&&many_image[i]<=139&&many_image[i+1]<10;
+        require(many_red>20,"20,000 material textures bind past the old 4096 slots and sample the last ones");
+        auto too_many=many_config;too_many.material_count=caps.texture_capacity+1;
+        require(sevk_opaque_reference_init(ctx,&too_many)==-2,"one texture past the device capacity is a capacity refusal, not an error");
+        ok(sevk_opaque_reference_init(ctx,&config),ctx);
+    }else std::cout<<"Material slot growth not covered: device texture capacity "<<caps.texture_capacity<<"\n";
     // Multiple workgroups must contribute to the SAME compatible NEW group.
     // This catches missing inter-dispatch visibility and compaction races that
     // four-actor fixtures cannot exercise.
@@ -256,6 +272,26 @@ int main(int argc,char** argv){void* ctx=nullptr;try{
         for(uint32_t v=0;v<view_count;v++){require(counts[v]==1,"compatible NEW actors are one GPU group per view, independent of spatial positions");auto& arg=args[v*draw_capacity];require(arg.instance_count==(v==2?65:many_count),"GPU group instance count includes every contributing workgroup");
             std::set<uint32_t> membership;for(uint32_t i=0;i<arg.instance_count;i++){auto& r=refs[arg.first_instance+i];require(r.actor<many_count&&r.view==v,"compacted view reference within admitted capacity");require(membership.insert(r.actor).second,"each actor emitted once into its view group");require(r.rows[3]==float(many[r.actor].translation[0]-origin),"committed transform updated in the correct fenced slot");}
         }
+    }
+    // Past the old fixed limits: more than 8192 actors and more than 1,048,575 reference rows (128 MiB / 128 B), the
+    // ceiling a pasted 65k-block grid hit. Bounded only by the device's storage range: a device at the 128 MiB floor
+    // refuses with the capacity result (-2), never a contract failure.
+    {
+        constexpr uint32_t big_count=9000,big_refs=1100000;
+        std::vector<SevkOpaqueActor> big(big_count);
+        for(uint32_t a=0;a<big_count;a++){big[a]=many[a%many_count];big[a].owner=20000+a;big[a].generation=1;}
+        auto big_config=config;big_config.actors=big.data();big_config.actor_count=big_count;big_config.reference_capacity=big_refs;
+        int32_t made=sevk_opaque_reference_init(ctx,&big_config);
+        if(made==-2)std::cout<<"Scale past the old fixed limits skipped: device storage range is at the 128 MiB floor\n";
+        else{ok(made,ctx);
+            std::vector<SevkOpaqueSelector> big_selectors(big_count);std::vector<SevkOpaqueSelection> big_selected(size_t(big_count)*view_count);std::vector<SevkOpaqueReference> big_refs_out(big_refs);
+            SevkOpaqueFrame frame{};frame.camera[0]=origin;frame.epoch=3000;frame.flags=3;frame.coefficient=frame.distance_mult=1;frame.maximum_seconds=1;frame.minimum_seconds=.25;frame.smooth_camera_distance=10;
+            ok(sevk_opaque_reference_frame(ctx,&frame,views,view_count),ctx);ok(sevk_begin_frame(ctx,&output),ctx);ok(sevk_end_frame(ctx),ctx);
+            ok(sevk_opaque_reference_readback(ctx,big_selectors.data(),big_count,big_selected.data(),uint32_t(big_selected.size()),big_refs_out.data(),big_refs,args.data(),records.data(),uint32_t(args.size()),counts,view_count,&errors),ctx);
+            require(!errors,"scene past the old fixed limits emits without bounded-capacity errors");
+            auto& arg=args[0];require(counts[0]==1&&arg.instance_count==big_count,"every actor past the old 8192 limit reaches the main view");
+            std::vector<bool> seen(big_count);for(uint32_t i=0;i<arg.instance_count;i++){auto& r=big_refs_out[arg.first_instance+i];require(r.actor<big_count&&r.view==0&&!seen[r.actor],"each actor emitted once past the old limits");seen[r.actor]=true;}
+            std::cout<<"Scale past the old fixed limits: "<<big_count<<" actors, "<<big_refs<<" reference rows\n";}
     }
     // Exercise more than 64 scan blocks and the final partial block. Most views
     // are disabled, so empty groups also carry offsets across superblocks.

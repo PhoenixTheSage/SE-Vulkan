@@ -13,6 +13,8 @@ public sealed partial class VulkanScene
     readonly List<MyManualCullTreeData> lightQueryGroups=new List<MyManualCullTreeData>();
     readonly List<bool> lightGroupContained=new List<bool>();
     readonly List<StockLightSelection.Group> lightPointGroups=new List<StockLightSelection.Group>();
+    // One group frustum, reset per group: CullLightGroup reads it synchronously on the Apply thread.
+    readonly BoundingFrustum lightGroupFrustum=new BoundingFrustum();
     readonly struct LightFrustum
     {
         readonly Plane[] planes;
@@ -70,7 +72,7 @@ public sealed partial class VulkanScene
                         // consuming either cached or freshly culled child results.
                         if(IsVisible(group.Actor)&&!group.Actor.IsOccluded(0)){
                             if(lightGroupContained[i])lightQuery.Append((CullResults)group.All);
-                            else CullLightGroup(group,new BoundingFrustum((Matrix)(group.Actor.WorldMatrix*view.Matrix)));
+                            else{lightGroupFrustum.Matrix=(Matrix)(group.Actor.WorldMatrix*view.Matrix);CullLightGroup(group,lightGroupFrustum);}
                         }
                         int count=lightQuery.Points.Count-start;
                         if(count>0)lightPointGroups.Add(new StockLightSelection.Group(start,count,group.Actor.CalculateCameraDistanceSquared()));
@@ -79,7 +81,7 @@ public sealed partial class VulkanScene
             }
             if(Next.RenderSettings.DrawMergeInstanced){var view=Next.Frustum;MergeGroupsDBVH.OverlapAllFrustum(ref view,(MyCullResultsBase)lightQuery);}
         }
-        return (StockLightSelection.Points(lightQuery.Points,lightPointGroups,(int)WorldConstants.PointLightCapacity(Next.RenderSettings.User.LightsQuality),light=>light.Owner.CalculateCameraDistanceSquaredFast()),
+        return (StockLightSelection.Points(lightQuery.Points,lightPointGroups,RenderLimitsState.Current.PointLightBudget(Next.RenderSettings.User.LightsQuality),light=>light.Owner.CalculateCameraDistanceSquaredFast()),
             StockLightSelection.Spots(lightQuery.Spots,light=>light.Owner.CalculateCameraDistanceSquaredFast()));
     }
 }

@@ -1,0 +1,25 @@
+---
+description: Vulkan scales scene size to the player's hardware like DX11; no fixed resource ceilings on grids, voxels, actors or references
+alwaysApply: true
+---
+
+# No hard resource caps
+
+Space Engineers is a sandbox. On DX11 a player can paste as many large grids and voxel maps as their hardware holds. SE-Vulkan must allow the same. Scene size is bounded only by the player's hardware: free VRAM and the Vulkan limits the device reports. It is never bounded by a constant chosen in this repository.
+
+- Size every scene buffer, table and arena from queried device limits (`maxStorageBufferRange`, `maxBufferSize`, `maxDrawIndirectCount`, descriptor limits, heap budget). Never from the spec minimum: 128 MiB `maxStorageBufferRange` is a floor every device meets, not a target.
+- Grow on demand. Reallocate at a larger capacity, or split into chunks when one binding cannot hold the data. Growth may cost one republication; it may not refuse the scene.
+- Where one binding is truly bound by the device, split the data across bindings or pages instead of capping the content.
+- Keep the performance work. Resident GPU scenes, spare slots, in-place membership and batching stay. A redesign that removes a cap must keep their cost on the scenes they were measured on (see `Docs/Performance-*`).
+- A capacity refusal that falls back to the pass path (`gpu_opaque::CapacityError`, `GpuSceneCapacityException`) is a last-resort safety net for out-of-memory. It is not the design, and it never fails a frame.
+- A new fixed limit needs a written reason in `Docs/ResourceCaps.md`: which device limit or format forces it, and what happens past it.
+
+```text
+# BAD
+constexpr storage_range=128u*1024*1024;  // reference rows: 1,048,575, then the publication throws
+
+# GOOD
+storage_range=min(device maxStorageBufferRange, maxBufferSize, heap budget); references grow by reallocation
+```
+
+`Docs/ResourceCaps.md` keeps the audit: each remaining limit, its source, and whether it is device-bound or still to be lifted.

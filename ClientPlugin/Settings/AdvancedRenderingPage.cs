@@ -85,7 +85,7 @@ internal static class AdvancedRenderingPage
             BackendRuntime.RecordFailure("Advanced terminal page: " + e.GetBaseException().Message);
         }
     }
-    static bool Call(object target, string name, params object[] args)
+    internal static bool Call(object target, string name, params object[] args)
     {
         foreach (var method in target.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance))
         {

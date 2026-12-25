@@ -270,7 +270,9 @@ public sealed partial class NativeBackend : IDisposable
     {
         if (result >= 0) return;
         var error = api?.LastError(ctx) ?? IntPtr.Zero;
-        throw new InvalidOperationException("Vulkan native failure " + result + ": " + (Marshal.PtrToStringAnsi(error) ?? "unknown"));
+        var message = "Vulkan native failure " + result + ": " + (Marshal.PtrToStringAnsi(error) ?? "unknown");
+        if (result == GpuSceneCapacityException.Result) throw new GpuSceneCapacityException(message);
+        throw new InvalidOperationException(message);
     }
 
     private static void EnsureLoaded()

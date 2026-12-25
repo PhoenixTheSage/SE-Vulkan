@@ -157,6 +157,7 @@ public sealed partial class Plugin : IPlugin
         if (!File.Exists(marker) || !string.Equals(File.ReadAllText(marker).Trim(), data, StringComparison.OrdinalIgnoreCase)
             || !string.Equals(Path.GetFullPath(MyFileSystem.UserDataPath), data, StringComparison.OrdinalIgnoreCase)) throw new Exception("Private data guard failed.");
         reports = Path.Combine(data, "Reports");world = Path.Combine(data, "World");
+        HoldDisplayAwake();
         if (!File.Exists(Path.Combine(world, "Sandbox.sbc"))) throw new Exception("Private benchmark world missing.");
         expected = Environment.GetEnvironmentVariable("SE_VULKAN_PERF_BACKEND");
         if(expected=="Vulkan"){
@@ -387,8 +388,14 @@ public sealed partial class Plugin : IPlugin
     static readonly bool Uncapped=Environment.GetEnvironmentVariable("SE_VULKAN_HARNESS_UNCAPPED")=="1";
     static readonly FieldInfo LimiterField=AccessTools.Field(typeof(VRageRender.ExternalApp.MyRenderThread),"m_waiter");
     static readonly FieldInfo LimiterTargetField=AccessTools.Field(typeof(VRage.Library.Utils.WaitForTargetFrameRate),"m_targetFrequency");
-    static float limiterReplaced=-1;
+    static float limiterReplaced=-1;static bool vulkanCapLifted;
     static void LiftFrameRateCap(){
+        // Vulkan applies its own cap preference (Config.RenderFrameRate, default "monitor maximum") every frame while
+        // SmoothFrames is loaded, which raced the 1000 Hz written here; with the display asleep the monitor maximum
+        // fell to 60 Hz. Uncapped (-1) there turns the limiter off (EnableMaxSpeed). Reflection: Config is internal,
+        // and the harness must still load against older plugin builds.
+        if(!vulkanCapLifted&&Environment.GetEnvironmentVariable("SE_VULKAN_PERF_BACKEND")=="Vulkan"){vulkanCapLifted=true;
+            try{AccessTools.Property(typeof(ClientPlugin.Config),"RenderFrameRate")?.SetValue(ClientPlugin.Config.Current,-1);}catch(Exception){}}
         var thread=MyRenderProxy.RenderThread;if(thread==null||LimiterField==null||LimiterTargetField==null)return;var waiter=LimiterField.GetValue(thread);if(waiter==null)return;
         float target=(float)LimiterTargetField.GetValue(waiter);if(target==1000f)return;if(limiterReplaced<0)limiterReplaced=target;LimiterTargetField.SetValue(waiter,1000f);}
     // SE_VULKAN_HARNESS_BURST=<n>: during sampling, a full-frame screenshot every update tick for n ticks (burst/NNN.png),

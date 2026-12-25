@@ -189,7 +189,17 @@ class Program
         var reusedStats=backend.GetVoxelCellStats();Check(reusedStats.RecipeCount==definedStats.RecipeCount&&reusedStats.RecipesReused==definedStats.RecipesReused+1,"an unchanged definition keeps its live recipe");
         Check(RenderDefined(21,1000).SequenceEqual(Render(21)),"a changed definition draws the new recipe's pixels");
         Check(backend.GetVoxelCellStats().RecipeCount==reusedStats.RecipeCount+1,"a changed definition registers a new recipe");
+        // The replaced recipe's mesh stays live, so only the cell can free it. Leaving it registered filled the 65536-slot
+        // table after repeated voxel material rebuilds (Graphics menu, atlas eviction). Recipe stats are a snapshot taken at
+        // a packet frame's world queue, before that frame's cell queue: each reading renders one warm packet frame.
+        NativeRecipeStats Probe(){Render();return backend.GetRecipeStats();}
+        Probe();var settled=Probe();
+        for(int round=0;round<4;++round)RenderDefined(round%2==0?20u:21u,1000);
+        var alternated=Probe();
+        Check(alternated.Live==settled.Live&&alternated.Retired==settled.Retired+4,$"each changed definition retires the cell's previous recipe (live {settled.Live}->{alternated.Live}, retired {settled.Retired}->{alternated.Retired})");
         backend.RemoveVoxelCell(1000);RenderResident(commit:false);
+        var removed=Probe();
+        Check(removed.Live==alternated.Live-1&&removed.Retired==alternated.Retired+1,$"removing a defined cell retires its recipe (live {alternated.Live}->{removed.Live})");
         // Variable-rate voxel shading (SE_VULKAN_SHADING_RATE, off by default): each frame's lit scene picks the next frame's
         // rates. A permissive contrast limit coarsens tiles and changes voxel pixels a little; turning it off restores them.
         var rate=backend.GetShadingRateStats();
@@ -198,7 +208,7 @@ class Program
         {
             // The three-material cell blends its layers across the triangle, so 2x2 shading shows as small steps.
             // Scaled across the view so whole tiles lie inside it (edge tiles keep full rate).
-            var wide=MatrixD.CreateScale(8,8,1);byte[] blended=Render(21,wide);backend.SetShadingRate(true,.99f);Render(21,wide);Render(21,wide);byte[] coarse=Render(21,wide);rate=backend.GetShadingRateStats();
+            var wide=MatrixD.CreateScale(8,8,1);backend.SetShadingRate(false);byte[] blended=Render(21,wide);backend.SetShadingRate(true,.99f);Render(21,wide);Render(21,wide);byte[] coarse=Render(21,wide);rate=backend.GetShadingRateStats();
             int changed=0;long error=0;for(int i=0;i<coarse.Length;++i)if(i%4!=3&&coarse[i]!=blended[i]){changed++;error+=Math.Abs(coarse[i]-blended[i]);}
             Console.WriteLine($"shading rate: tiles 1x1 {rate.Tiles1x1} 2x1 {rate.Tiles2x1} 1x2 {rate.Tiles1x2} 2x2 {rate.Tiles2x2}, attached {rate.AttachedFrames}, changed channels {changed}, mean error {(changed>0?(double)error/changed:0):F2}");
             Check(rate.AttachedFrames>=2&&rate.Tiles2x2>0,"a permissive contrast limit shades voxel tiles at 2x2");
@@ -208,6 +218,7 @@ class Program
             Check(rate.Tiles1x1>0,"a strict contrast limit keeps voxel edge tiles at full rate");
             backend.SetShadingRate(Environment.GetEnvironmentVariable("SE_VULKAN_SHADING_RATE")=="1",.05f);
         }
+        MipDetailChecks.Run(backend,constants,101,102,projection,light,Check);
         backend.BeginUploads();backend.UploadVoxelMesh(104,new[]{V(-.3f,-.3f),V(.3f,-.3f),V(0,.3f)},indices);backend.EndUploads();byte[] mined=Render();Check(mined.Where((v,i)=>v!=single[i]).Count()>100,"replacement cell geometry removes mined surface pixels");
         for(int material=0;material<3;++material)Floats(material*240+128,1,0,0);backend.SetVoxelMaterial(103,constants,new ulong[]{100,101,102});backend.BeginUploads();backend.UploadVoxelMesh(104,new[]{V(-4,-4),V(4,-4),V(0,4)},indices);backend.EndUploads();var previousProjection=projection;projection=MatrixD.CreatePerspectiveFieldOfView(Math.PI/2,1,.1,1000000);projection.M33=projection.M34-projection.M33;projection.M43=projection.M44-projection.M43;MatrixD farObject=MatrixD.CreateScale(5000)*MatrixD.CreateTranslation(0,0,-40000);var flat=Render(world:farObject);var sphere=Render(world:farObject,spherize:2000,spherizeCenter:new Vector3D(0,0,-50000));Check(flat.Where((v,i)=>v!=sphere[i]).Count()>5,"stock distant planet spherization changes rasterized geometry");projection=previousProjection;
         var fake=new Clipmap();var meshCountsAtHandoff=new List<ulong>();using var scene=new VulkanVoxels(backend,beforeResourceChange:()=>meshCountsAtHandoff.Add(backend.GetVoxelStats().Meshes));Check(scene.Process(new MyRenderMessageVoxelCreate{Id=5,Clipmap=fake,WorldMatrix=MatrixD.Identity,Size=new Vector3I(32),RenderFlags=RenderFlags.Visible}),"voxel actor binds game LOD controller");scene.FlushMessages();

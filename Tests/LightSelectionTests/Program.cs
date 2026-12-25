@@ -76,9 +76,47 @@ class Program
             var input=Inputs(count,ties);var actual=StockLightSelection.Spots(input,item=>item.Owner.CalculateCameraDistanceSquaredFast()).Select(item=>ids[item]);
             Check(actual.SequenceEqual(Reference(input,new List<StockLightSelection.Group>(),0,true)),"spot ordering differs from installed method");
         }
+        // Shadow maps: the ranking matches the installed comparer (distance, then the last index) and does not follow query order.
+        var comparer=(IComparer)new ComparerAdapter(assembly.GetType("VRageRender.MyLightsCameraDistanceComparer",true));
+        var lastIndex=lightType.GetField("LastSpotShadowIndex",Fields);
+        foreach(int limit in new[]{4,24})for(int variant=0;variant<200;variant++){
+            int count=random.Next(33);var stock=new List<MyLightComponent>();var ours=new List<Caster>();
+            for(int i=0;i<count;i++){
+                // Distinct last indices, so equal distances still have one right order.
+                float x=random.Next(6);var item=pool[i];lastIndex.SetValue(item,i);
+                typeof(MyActor).GetField("m_aabb",Fields).SetValue(item.Owner,new BoundingBoxD(new Vector3D(x,0,0),new Vector3D(x+1,1,1)));
+                stock.Add(item);ours.Add(new Caster{Id=i,ShadowDistance=item.Owner.CalculateCameraDistanceSquared(),LastSpotShadowIndex=i});
+            }
+            for(int i=count-1;i>0;i--){int j=random.Next(i+1);(ours[i],ours[j])=(ours[j],ours[i]);}
+            stock.Sort((a,b)=>comparer.Compare(a,b));StockLightSelection.RankShadowCasters(ours,limit);
+            Check(ours.Select(item=>item.Id).SequenceEqual(stock.Select(item=>ids[item])),"shadow caster ranking differs from installed comparer");
+            Check(ours.Select((item,i)=>item.LastSpotShadowIndex==(i<limit?i:int.MaxValue)).All(ok=>ok),"shadow caster indices");
+        }
+        foreach(bool inside in new[]{false,true}){
+            // Query order shuffled every frame, as incremental culling does; inside: the camera is in every light's bounds.
+            var casters=Enumerable.Range(0,12).Select(i=>new Caster{Id=i,ShadowDistance=inside?0:i/2}).ToList();int[] first=null;
+            for(int frame=0;frame<200;frame++){
+                for(int i=casters.Count-1;i>0;i--){int j=random.Next(i+1);(casters[i],casters[j])=(casters[j],casters[i]);}
+                StockLightSelection.RankShadowCasters(casters,4);
+                var shadowed=casters.Where(item=>item.LastSpotShadowIndex<4).Select(item=>item.Id).OrderBy(id=>id).ToArray();first??=shadowed;
+                Check(shadowed.Length==4&&shadowed.SequenceEqual(first),"shadowed set changed with the query order");
+            }
+        }
         string output=Path.GetFullPath("TestResults/LightSelectionTests");Directory.CreateDirectory(output);
         File.WriteAllText(Path.Combine(output,"result.json"),JsonSerializer.Serialize(new{Checks=checks,StockAssemblySha256=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(assembly.Location))),Scope="Exact ordered selected IDs versus installed private DX11 methods on identical synthetic query inputs; excludes spatial discovery, GPU and live scene appearance."},new JsonSerializerOptions{WriteIndented=true}));
         Console.WriteLine(checks+" installed-method light selection checks passed.");return 0;
+    }
+    sealed class Caster:StockLightSelection.IShadowCaster
+    {
+        public int Id;
+        public float ShadowDistance {get;set;}
+        public int LastSpotShadowIndex {get;set;}=int.MaxValue;
+    }
+    // The installed comparer is internal and typed on the internal light component.
+    sealed class ComparerAdapter(Type type):IComparer
+    {
+        readonly object instance=Activator.CreateInstance(type,true);readonly MethodInfo compare=type.GetMethod("Compare");
+        public int Compare(object a,object b)=>(int)compare.Invoke(instance,new[]{a,b});
     }
     sealed class FixtureScene:MyScene
     {

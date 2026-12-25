@@ -518,10 +518,7 @@ void guest_refresh_frame() {
     // viewport dimensions, rather than allocating producers at presentation size.
     auto output=present_extent.width?present_extent:extent;
     uint32_t render_w=extent.width,render_h=extent.height;
-    if(world.current().queued) {
-        render_w=std::max(1u,uint32_t(std::lround((sprite_w?sprite_w:output.width)*render_fraction)));
-        render_h=std::max(1u,uint32_t(std::lround((sprite_h?sprite_h:output.height)*render_fraction)));
-    }
+    if(world.current().queued) {auto size=world_render_extent(output);render_w=size.width;render_h=size.height;}
     float width = float(std::max(1u, render_w)), height = float(std::max(1u, render_h));
     extras.render[0] = extras.scene[0] = width; extras.render[1] = extras.scene[1] = height;
     extras.inv_render[0] = extras.inv_scene[0] = 1.f / width; extras.inv_render[1] = extras.inv_scene[1] = 1.f / height;

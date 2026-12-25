@@ -149,6 +149,15 @@ partial class Program
         }
         var mixedDense=Enumerable.Range(0,32).Select(_=>{var value=TileLight(0,0,-2,8,.01f);value.Flags=1;return value;}).Concat(Enumerable.Range(0,4096).Select(_=>TileLight(0,0,-2,8,1f/4096))).ToArray();
         TileFrame(true,mixedDense);TileFrame(true,mixedDense);TileFrame(true,mixedDense);Check(backend.GetLightTileStats().Points==4096,"32 independent spotlight entries do not displace any of 4096 point lights");
+        // Raised point-light limit (Config.PointLightLimit) at Extreme: 8192 points, each tile still lists its first 4096 (maxTileLights).
+        lightingSettings.User.LightsQuality=MyRenderQualityEnum.EXTREME;backend.SetRenderLimits(409600,8192,16);
+        var raised=Enumerable.Range(0,8192).Select(_=>TileLight(0,0,-2,8,1)).ToArray();
+        var raisedConservative=TileFrame(false,raised);var raisedHdr=backend.ReadbackLightingStage(3,64,64);
+        Check(raisedHdr.Where((v,k)=>k%4<3).All(float.IsFinite)&&raisedHdr.Where((v,k)=>k%4<3).Zip(referenceDenseHdr.Where((v,k)=>k%4<3),(a,b)=>Math.Abs(a/4096-b)).Max()<.002,"8192 points past the 4096 per-tile list light each pixel with the first 4096");
+        Check(TileFrame(true,raised).SequenceEqual(raisedConservative),"raised point-light limit: GPU and conservative tiles list the same first 4096 lights");
+        TileFrame(true,raised);TileFrame(true,raised);var raisedStats=backend.GetLightTileStats();
+        Check(raisedStats.Points==8192&&raisedStats.Assignments>4096&&raisedStats.Assignments<=(ulong)raisedStats.Tiles*4096,"raised point-light limit submits 8192 points and no tile lists more than 4096");
+        backend.SetLights(Array.Empty<NativeLight>());backend.SetRenderLimits(409600,4096,16);
         backend.SetLightTiles(false);backend.SetLights(Array.Empty<NativeLight>());light=savedLight;lightingSettings.User.LightsQuality=MyRenderQualityEnum.LOW;
         Check(backend.GetStats().ValidationErrors==0,"dense mixed local lights have zero core and synchronization validation errors");
         if(lightCapacityOnly){File.WriteAllText(Path.Combine(output,"light-capacity-result.json"),System.Text.Json.JsonSerializer.Serialize(new{Checks=checks,ValidationErrors=backend.GetStats().ValidationErrors}));Console.WriteLine(checks+" local-light capacity checks passed.");return 0;}

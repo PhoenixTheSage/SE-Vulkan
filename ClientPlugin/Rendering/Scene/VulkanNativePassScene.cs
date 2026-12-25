@@ -419,9 +419,10 @@ public sealed partial class VulkanScene
         }
         entry.Parts=parts.ToArray();
         if(!complete)return entry;
-        // One entry per LOD model the actor has shown glass at; replace a stale entry for the same model in place.
+        // One entry per LOD model the actor has shown glass at; replace a stale entry for the same model in place. No lambda:
+        // one capturing `model` made C# allocate its closure on entry, on every call and cache hit (~150 MB per combat leg).
         if(entries==null)actor.PassGlass=new[]{entry};
-        else{int i=Array.FindIndex(entries,e=>ReferenceEquals(e.Model,model));if(i>=0)entries[i]=entry;else{Array.Resize(ref entries,entries.Length+1);entries[entries.Length-1]=entry;actor.PassGlass=entries;}}
+        else{int i=-1;for(int k=0;k<entries.Length;k++)if(ReferenceEquals(entries[k].Model,model)){i=k;break;}if(i>=0)entries[i]=entry;else{Array.Resize(ref entries,entries.Length+1);entries[entries.Length-1]=entry;actor.PassGlass=entries;}}
         return entry;
     }
     private void DrawNativePassGlass(NativePassTransparent ticket)

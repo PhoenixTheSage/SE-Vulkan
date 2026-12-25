@@ -5,6 +5,7 @@
 #include "ray_policy.h"
 #include "ray_transform.h"
 #include "gpu_opaque_admission.h"
+#include "render_limits.h"
 #include "world_instance_arena.h"
 #include "world_indirect_plan.h"
 #include "world_object_records.h"
@@ -14,6 +15,7 @@
 #include "native_pass_scene.h"
 #include "old_cells.h"
 #include "gpu_opaque_registry.h"
+#include "gpu_source_rows.h"
 #include "gpu_appearance_arena.h"
 #include "gpu_scene_costs.h"
 #include "gpu_opaque_view_batches.h"
@@ -256,7 +258,7 @@ struct AtlasTransient { uint64_t completion{};std::vector<VkDescriptorSet> sets;
 struct OpaqueReferenceState {
     struct Depth {Image image;uint32_t width{},height{};bool valid{};double camera[3]{};float projection[16]{};};
     std::vector<Depth> depths;
-    struct Slot {Buffer actors,views,selections,groups,references,args,draws,counts,stock_objects,stock_colour,stock_depth,stock_draws,scan,object_inputs,parts,runs;VkDescriptorSet set{};std::vector<uint64_t> versions,appearance_versions;std::vector<std::pair<uint32_t,uint32_t>> pending_parts;uint64_t run_plan_revision{};};
+    struct Slot {Buffer actors,views,selections,groups,references,args,draws,counts,stock_objects,stock_colour,stock_depth,stock_draws,scan,object_inputs,parts,runs,totals;bool totals_pending{};VkDescriptorSet set{};std::vector<uint64_t> versions,appearance_versions;std::vector<std::pair<uint32_t,uint32_t>> pending_parts;uint64_t run_plan_revision{};};
     std::array<Slot,2> slots;VkQueryPool compute_timing{};bool compute_timing_valid[2]{};
     Buffer families,parts,sources,vertices,indices,selectors,spot_signatures,role_parts;
     VkDescriptorSetLayout descriptor_layout{};VkPipelineLayout layout{};VkDescriptorPool pool{};
@@ -264,8 +266,13 @@ struct OpaqueReferenceState {
     struct Range {uint32_t first,capacity;};std::vector<Range> ranges;
     std::vector<SevkOpaqueActor> actors;std::vector<SevkOpaqueFamily> family_inputs;std::vector<SevkOpaquePart> part_inputs,gpu_part_inputs;bool needs_distance_fade{};
     uint64_t reference_colour_bound{},reference_depth_bound{},reference_forward_bound{};std::vector<uint8_t> source_inputs;
+    // Visible-based sizing (Docs/ResourceCaps.md): reference_capacity follows what the GPU emitted, up to
+    // reference_worst (every part in every view). The worst-case validation is skipped for such a publication.
+    bool observed_references{};uint64_t reference_worst{};
     gpu_opaque::AppearanceArena object_inputs;
-    std::vector<uint64_t> material_ids;std::array<bool,2> materials_dirty{};
+    // material_ids: one id per allocated texture slot (gpu_opaque::texture_slots); 0 is the fallback texture.
+    // materials_dirty: rewrite every slot of that frame slot's set; material_updates: rewrite only these slots.
+    std::vector<uint64_t> material_ids;std::array<bool,2> materials_dirty{};std::array<std::vector<uint32_t>,2> material_updates;
     std::vector<uint64_t> versions;std::vector<SevkOpaqueView> views;
     SevkOpaqueFrame frame{};uint32_t part_count{},view_count{},view_capacity{},reference_capacity{},draw_capacity{},source_count{},last_slot{};
     uint64_t revision{};uint32_t batch_count=1;bool initialized{},frame_ready{},published{},run_region{};
@@ -298,7 +305,9 @@ struct OpaqueStockState {
     std::array<Pipeline,28> newer;std::array<Pipeline,2656> older;
     VkDescriptorSetLayout indexed_layout{};VkDescriptorPool pool{};
     std::array<std::array<VkDescriptorSet,2>,2> indexed_sets{};
-    std::array<bool,2> materials_dirty{true,true};
+    std::array<bool,2> materials_dirty{true,true};std::array<std::vector<uint32_t>,2> material_updates;
+    // Texture slots the pool and its sets were allocated for; they are rebuilt when a publication changes it.
+    uint32_t pool_slots{};
     struct Batch {SevkOpaqueStockBatch input;VkBuffer vertices{},indices{};};
     struct Geometry {uint64_t id,stamp;VkBuffer vertices,indices;VkDeviceSize vertex_offset,index_offset;};
     std::vector<Batch> batches;std::vector<Geometry> geometry;
@@ -326,7 +335,12 @@ struct GpuResidentState {uint64_t publications{},frames{};gpu_scene::Registry re
     std::array<uint64_t,5> topology_counts{};
     // In-place membership (gpu_scene_place_members): published slots no registered actor occupies, source rows
     // in use (the rest of the published source table is spare), and counters.
-    std::vector<uint32_t> free_slots;uint32_t source_used{};uint64_t placed{},tombstoned{},placement_fallbacks{},repartitions{},appended_families{};
+    std::vector<uint32_t> free_slots;uint32_t source_used{};uint64_t placed{},tombstoned{},placement_fallbacks{},repartitions{},appended_families{},appended_sources{};
+    // Spare source-row reserve multiplier, doubled by a publication that follows running out of rows.
+    uint32_t source_spare_scale=1;bool source_rows_exhausted=false;
+    // Published slots referencing each placed source; a source that drops to none retires its rows into source_rows
+    // (gpu_source_rows.h), which later sources reuse. reused_sources counts sources placed into reclaimed rows.
+    std::unordered_map<const gpu_scene::Source*,uint32_t> source_refs;std::vector<std::shared_ptr<const gpu_scene::Source>> source_unrefs;gpu_scene::SourceRows source_rows;uint64_t retired_sources{},reused_sources{};
     std::unordered_map<uint64_t,uint32_t> actor_indices;
     // Hash maps: every moved actor looks up both each frame (a few hundred on Pertam), and an ordered map's walk over
     // scattered nodes cost more than the rest of its staging. Neither is iterated.
@@ -365,7 +379,8 @@ struct RecipeDependencyHash {size_t operator()(const RecipeDependency& k)const n
 // A bucket is erased once empty, and no recipe then points at it.
 struct RecipeBucket {std::vector<uint32_t> recipes;};
 struct RecipeDependencyRef {RecipeDependency dep;RecipeBucket* bucket;uint32_t slot;};
-struct WorldRecipe {uint32_t index=UINT32_MAX;std::vector<RecipeDependencyRef> dependencies;SevkWorldDraw packet{};Mesh* geometry{};uint32_t generation{};bool alive{},valid{};uint64_t arrays[3]{},random{};
+// cell_owned: registered by a defined voxel commit for one cell part; only that cell refers to it, so the cell retires it.
+struct WorldRecipe {uint32_t index=UINT32_MAX;std::vector<RecipeDependencyRef> dependencies;SevkWorldDraw packet{};Mesh* geometry{};uint32_t generation{};bool alive{},valid{},cell_owned{};uint64_t arrays[3]{},random{};
     // Plan 2 D2: the recording thread writes the material cache per draw while Build reads packet and geometry for
     // the next frame's draws; its own cache line keeps those writes from invalidating the lines Build reads.
     alignas(64) std::array<VkDescriptorSet,2> materials{};std::array<uint64_t,2> material_epochs{};};
@@ -522,11 +537,14 @@ struct TransparentDraw {SevkTransparentDraw packet{};std::vector<uint8_t> object
 struct OutputBillboardProgram {VkShaderModule vs{},ps{};std::vector<VkVertexInputAttributeDescription> attributes;VkPipeline pipeline{},ldr_hdr{};VkFormat format{};VkPipelineLayout layout{};};
 struct TransparencyState { VkDescriptorSetLayout layout{},resolve_layout{};VkPipelineLayout pipeline_layout{},resolve_pipeline_layout{};WorldPipeline glass[10]{},glass_depth[10]{},glass_culled[10]{},glass_depth_culled[10]{},glass_depth_old[10]{};Image glass_layers[2]{};VkSampler point_sampler{};bool layers_initialized[2]{};VkPipeline billboards[32]{},other_hdr_billboards[32]{},top_billboards[32]{},other_hdr_top_billboards[32]{},ldr_billboards[32]{};OutputBillboardProgram output_billboards[32]{};Image output_depth{};uint32_t output_width{},output_height{};bool output_depth_ready{};float custom_projections[512]{};VkImageView ldr_view{};VkImage ldr_image{};VkDescriptorSetLayout billboard_layout{};VkPipelineLayout billboard_pipeline_layout{};Buffer billboard_vertices[2]{},billboard_data[2]{},billboard_projections[2]{},billboard_indices{};std::vector<SevkBillboardDraw> billboard_draws;VkPipeline resolve{},other_hdr_resolve{};Image accum{},coverage{},csm{};Buffer objects[2]{},materials[2]{},instances[2]{},shadow_constants[2]{};std::vector<TransparentDraw> draws;uint32_t width{},height{};bool initialized{};SevkTransparencyStats stats{sizeof(SevkTransparencyStats),SEVK_ABI_VERSION};};
 struct ParticleStage {VkShaderModule module{};VkDescriptorSetLayout layout{};VkPipelineLayout pipeline_layout{};VkPipeline pipeline{};std::vector<std::pair<uint32_t,VkDescriptorType>> bindings;};
-struct ParticleState {ParticleStage stages[10]{};Buffer particle{},dead{},alive[2]{},counters[4]{},draw_args{},sim_args{},active{};VkBufferView draw_view{},sim_view{};Buffer emitters[2]{},emit_constants[2]{},readback[2]{},indices{};std::vector<uint8_t> packet;uint32_t count{},index{};uint64_t atlas{};uint64_t generation_token[2]{},generation_completion[2]{};uint32_t generation_frame[2]{},generation_sim[2]{};bool generation_pending[2]{},generation_draw[2]{};bool initialized{},reset{},queued{},readback_valid[2]{};SevkParticleStats stats{sizeof(SevkParticleStats),SEVK_ABI_VERSION};};
-struct ShadingRateState {VkDescriptorSetLayout layout{};VkPipelineLayout pipeline_layout{};VkPipeline pipeline{};VkDescriptorPool pool{};VkDescriptorSet sets[2]{};Buffer counts[2]{},tallies[2]{};bool counted[2]{};Image image{};uint32_t width{},height{},texel{16};float threshold{.05f};bool supported{},enabled{},ready{};VkRenderingFragmentShadingRateAttachmentInfoKHR info{};struct{uint64_t built_frames{},attached_frames{};uint32_t tiles[4]{};} stats;};
+struct ParticleState {ParticleStage stages[10]{};Buffer particle{},dead{},alive[2]{},counters[4]{},draw_args{},sim_args{},active{};VkBufferView draw_view{},sim_view{};Buffer emitters[2]{},emit_constants[2]{},readback[2]{},indices{};std::vector<uint8_t> packet;uint32_t count{},index{};uint64_t atlas{};uint64_t generation_token[2]{},generation_completion[2]{};uint32_t generation_frame[2]{},generation_sim[2]{};bool generation_pending[2]{},generation_draw[2]{};bool initialized{},reset{},queued{},readback_valid[2]{};uint32_t capacity{render_limits::default_particles};SevkParticleStats stats{sizeof(SevkParticleStats),SEVK_ABI_VERSION};};
+struct ShadingRateState {VkDescriptorSetLayout layout{};VkPipelineLayout pipeline_layout{};VkPipeline pipeline{};VkDescriptorPool pool{};VkDescriptorSet sets[2]{};Buffer counts[2]{},tallies[2]{};bool counted[2]{};Image image{};uint32_t width{},height{},texel{16};float threshold{.05f};bool supported{},enabled{},upscaled{},ready{};VkRenderingFragmentShadingRateAttachmentInfoKHR info{};struct{uint64_t built_frames{},attached_frames{};uint32_t tiles[4]{};} stats;};
 struct FlareState {VkDescriptorSetLayout layout{};VkPipelineLayout pipeline_layout{};VkPipeline pipeline{};Buffer queries[2]{},results[2]{},constants[2]{},readback[2]{};std::vector<SevkFlareQuery> packet;std::vector<SevkFlareRasterQuery> raster_packet;std::vector<SevkFlareResult> completed;float projection[16]{};uint32_t counts[2]{};bool valid[2]{};} ;
 struct DecalBatch {uint32_t role{};uint64_t textures[4]{};std::vector<uint32_t> draws;};
-struct DecalState {VkPipeline pipelines[9]{};VkDescriptorSetLayout layout{};VkPipelineLayout pipeline_layout{};Buffer constants[2]{},indices{};Image normals{};uint32_t width{},height{};bool initialized{};std::vector<SevkDecalDraw> draws;std::vector<DecalBatch> batches;};
+struct DecalBatchKey {uint32_t role{};uint64_t textures[4]{};bool operator==(const DecalBatchKey& o)const{return role==o.role&&!std::memcmp(textures,o.textures,32);}};
+struct DecalBatchKeyHash {size_t operator()(const DecalBatchKey& k)const{uint64_t h=k.role*0x9E3779B97F4A7C15ull;for(uint64_t t:k.textures)h=(h^t)*0x100000001B3ull;return size_t(h^(h>>29));}};
+// open: the batch still being filled for each role and texture set (prepare_decals).
+struct DecalState {VkPipeline pipelines[9]{};VkDescriptorSetLayout layout{};VkPipelineLayout pipeline_layout{};Buffer constants[2]{},indices{};Image normals{};uint32_t width{},height{};bool initialized{};std::vector<SevkDecalDraw> draws;std::vector<DecalBatch> batches;std::unordered_map<DecalBatchKey,uint32_t,DecalBatchKeyHash> open;};
 struct PostImage {Image image;uint32_t width{},height{};VkImageLayout layout{};VkFormat format{};bool armed{};};
 struct NativeCatalogResource {uint32_t binding{},dim{},arrayed{},depth{},number{};VkDescriptorType type{};bool owner_input{};};
 struct PostStage {uint64_t generation{},executions{},last_completion{};uint32_t last_frame{};VkDescriptorSetLayout layout{};VkPipelineLayout pipeline_layout{};VkPipeline pipeline{},other_hdr{};std::vector<std::pair<uint32_t,VkDescriptorType>> bindings;std::vector<NativeCatalogResource> catalog;uint32_t storage_format{};bool compute{},probe_full_view{},track_geometry{true};WorldPipeline geometry{};std::vector<VkPipeline> pipelines;std::vector<VkShaderModule> modules;std::vector<VkVertexInputAttributeDescription> attributes;};
@@ -808,10 +826,17 @@ struct Renderer {uint32_t recipe_generation=1;
         if(tracked)reflex.mark(output.parent,output.ordinal?11:5,output.epoch);
         return result;
     }
-    bool reflex_extension{};
+    bool reflex_extension{};bool memory_budget_extension{};
     uint32_t reflex_version{};
     VkPresentModeKHR actual_present_mode=VK_PRESENT_MODE_FIFO_KHR;uint32_t swapchain_generation{};
     bool exclusive_extension{}, exclusive_requested{}, exclusive_swapchain{}, exclusive_held{}, exclusive_denied{}; void* exclusive_monitor{};
+    // Recovery state. A lost exclusive mode stays lost with the driver until it is released, so marking it
+    // unheld alone made every later acquire fail and skip its frame; the screen froze on the last image.
+    // exclusive_lost: a present reported the loss and the next begin_frame releases it.
+    // exclusive_released: released after a loss with no successful present since; a second loss falls back.
+    // exclusive_fallback: rebuild without the exclusive chain until sevk_set_exclusive_fullscreen asks again.
+    // exclusive_extent_moves: consecutive builds whose acquisition moved the surface extent.
+    bool exclusive_lost{}, exclusive_released{}, exclusive_fallback{}; uint32_t exclusive_extent_moves{};
     VkFormat color_format{ VK_FORMAT_R8G8B8A8_SRGB }; VkExtent2D extent{}, output_extent{}, present_extent{}; uint32_t sprite_w{}, sprite_h{};
     std::vector<VkImage> swap_images; std::vector<VkImageView> swap_views;
     std::vector<VkSemaphore> present_semaphores; std::vector<bool> image_initialized;
@@ -1039,7 +1064,8 @@ struct Renderer {uint32_t recipe_generation=1;
         present_flow.last_call_us=uint32_t((value.end_ns-value.begin_ns)/1000);present_flow.total_call_ns+=value.end_ns-value.begin_ns;
         if(present_flow.last_completed_ns)present_flow.total_interval_ns+=value.end_ns-present_flow.last_completed_ns;
         present_flow.last_completed_ns=value.end_ns;present_flow.completed_calls++;present_flow.result=uint32_t(value.result);
-        if(value.result==VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT){exclusive_held=false;return;}
+        if(value.result==VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT){exclusive_held=false;exclusive_lost=true;return;}
+        if(value.result==VK_SUCCESS||value.result==VK_SUBOPTIMAL_KHR)exclusive_released=false;
         if(value.result==VK_ERROR_OUT_OF_DATE_KHR){surface_dirty=true;return;}
         if(value.result==VK_SUBOPTIMAL_KHR)surface_poll_due=true;
         else if(value.result!=VK_SUCCESS && value.result!=VK_SUBOPTIMAL_KHR && propagate)check_gpu(value.result,"present rendered frame");
@@ -1084,6 +1110,11 @@ struct Renderer {uint32_t recipe_generation=1;
     std::unordered_map<uint64_t, Mesh> meshes;
     std::vector<Retired> retired;
     SevkGpuOpaqueCapabilities opaque_caps{sizeof(SevkGpuOpaqueCapabilities),SEVK_ABI_VERSION};
+    // Largest single GPU-scene binding: the device's maxStorageBufferRange (gpu_opaque::binding_range), set at device creation.
+    uint64_t opaque_range=gpu_opaque::storage_range;
+    // descriptorBindingVariableDescriptorCount is enabled: the stock texture layout declares the device capacity and each
+    // set is allocated with the slots its publication uses (gpu_opaque::texture_capacity).
+    bool opaque_variable_textures{};
     OpaqueReferenceState opaque_reference;
     IndexedMotionState indexed_motion;uint64_t opaque_source_epoch{};
     // Bumped whenever GPU-scene families, parts or stock batches change (publication, append, stock registration).
@@ -1094,21 +1125,36 @@ struct Renderer {uint32_t recipe_generation=1;
     // SE_VULKAN_GPU_OPAQUE_IN_PLACE=0: every resident membership change republishes the whole topology.
     // Set by publish_gpu_scene around init when spare slots exist: OLD families get room for in-place additions.
     bool gpu_range_headroom{};
+    // Visible-based reference sizing (Docs/ResourceCaps.md). A derived publication whose worst case (every part in
+    // every view) passes the floor reserves twice the largest reference total the GPU has emitted instead, at least the
+    // floor, and grows once a frame passes three quarters of it. A frame past capacity draws the references that fit.
+    // SE_VULKAN_GPU_OPAQUE_VISIBLE_SIZING=0 always reserves the worst case. SE_VULKAN_GPU_OPAQUE_REFERENCE_FLOOR (rows,
+    // default 1048576) keeps worst-case sizing for every scene the old fixed ceiling held.
+    bool gpu_visible_sizing=[]{auto v=std::getenv("SE_VULKAN_GPU_OPAQUE_VISIBLE_SIZING");return !(v&&std::strcmp(v,"0")==0);}();
+    uint64_t gpu_reference_floor=[]{auto v=std::getenv("SE_VULKAN_GPU_OPAQUE_REFERENCE_FLOOR");return v?std::max<uint64_t>(1,std::strtoull(v,nullptr,10)):uint64_t(1)<<20;}();
+    bool gpu_observed_references{};uint64_t gpu_reference_worst{},opaque_reference_grow_to{},opaque_reference_growths{}; // set by publish_gpu_scene around init
+    std::atomic<uint64_t> opaque_reference_peak{},opaque_reference_last{};std::atomic<bool> opaque_reference_overflowed{};
+    // Recording thread: a completed frame's whole reference total (also past capacity) and its overflow bit.
+    void note_opaque_reference_total(uint32_t total,bool overflow){opaque_reference_last.store(total);uint64_t peak=opaque_reference_peak.load();
+        while(total>peak&&!opaque_reference_peak.compare_exchange_weak(peak,total)){}if(overflow)opaque_reference_overflowed.store(true);}
     // SE_VULKAN_GPU_OPAQUE_RETAIN_FAMILIES=0 publishes only families that have actors at that moment.
     bool gpu_retain_families=[]{auto v=std::getenv("SE_VULKAN_GPU_OPAQUE_RETAIN_FAMILIES");return !(v&&std::strcmp(v,"0")==0);}();
     // SE_VULKAN_GPU_OPAQUE_RANGE_REPARTITION=0 republishes on a batch range overflow instead of re-cutting the arena.
     bool gpu_range_repartition=[]{auto v=std::getenv("SE_VULKAN_GPU_OPAQUE_RANGE_REPARTITION");return !(v&&std::strcmp(v,"0")==0);}();
     static uint64_t old_range_slots(uint32_t n,bool headroom){return headroom&&n?uint64_t(n)+n/4+1:n;}
     bool gpu_in_place=[](){auto value=std::getenv("SE_VULKAN_GPU_OPAQUE_IN_PLACE");return !(value&&std::strcmp(value,"0")==0);}();
+    // SE_VULKAN_GPU_OPAQUE_SOURCE_REUSE=0: new instance sources only append past source_used (gpu_source_rows.h off).
+    bool gpu_source_reuse=[](){auto value=std::getenv("SE_VULKAN_GPU_OPAQUE_SOURCE_REUSE");return !(value&&std::strcmp(value,"0")==0);}();
     // SE_VULKAN_GPU_OPAQUE_APPEND_FAMILIES=0: a family new to the published topology republishes it (about 110 ms on
     // Pertam's 6,350 actors) instead of joining in place.
     bool gpu_append_families=[](){auto value=std::getenv("SE_VULKAN_GPU_OPAQUE_APPEND_FAMILIES");return !(value&&std::strcmp(value,"0")==0);}();
     bool gpu_owned_inputs=[](){auto value=std::getenv("SE_VULKAN_GPU_OPAQUE_OWNED_INPUTS");return value&&std::strcmp(value,"1")==0;}();
     bool opaque_conditional{};
     SevkStats stats{}; std::string error, shader_directory, cache_directory, recent_validation, last_validation_error;
-    // Stock point quality reaches 4096. Spotlight slots retain their separate
-    // 64-entry mask/index contract; scene submission places spots first.
-    std::array<SevkLight, 4096+64> lights{}; uint32_t light_count{};
+    // Point lights up to the user limit (render_limits.h; 4096, stock EXTREME, by default). Spotlight
+    // slots keep their separate 64-entry mask/index contract; scene submission places spots first.
+    std::vector<SevkLight> lights=std::vector<SevkLight>(render_limits::max_point_lights+64); uint32_t light_count{};
+    uint32_t point_light_limit{render_limits::default_point_lights},shadowed_spot_limit{render_limits::default_shadowed_spots};
     RayState ray; SevkFrameInfo submitted_frame{};
     critical_profile::State critical;
     StockGBuffer stock;
@@ -1187,6 +1233,9 @@ struct Renderer {uint32_t recipe_generation=1;
         r.at=now;r.cycles_at=cycles;r.open=name;if(std::strcmp(name,"frame end")==0){r.open=nullptr;if(timing_reports_active)++r.frames;}}
     // Workers recording secondaries (parallel NEW main) must not write marks into the primary command buffer.
     static inline thread_local bool tl_suppress_marks=false;
+    // Per-thread spot recording split (cull, CPU-listed casters, GPU-scene pass batches); the GPU spot path keeps it per plan.
+    struct SpotSplit{uint64_t prepare_cycles,cpu_cycles,pass_cycles;uint32_t cpu_draws,pass_draws;};
+    static inline thread_local SpotSplit spot_split{};
     void frame_mark(const char* name){if(tl_suppress_marks)return;if(barrier_census::enabled){barrier_census::mark=name;if(std::strcmp(name,"frame begin")==0){std::lock_guard guard(barrier_census::lock);++barrier_census::frames;}}auto cmd=slots[slot_index].command;gpu_mark(cmd,name,next_completion+1);gpu_pass_mark(cmd,name);cpu_lap(name);
         if(profile_markers && vkCmdBeginDebugUtilsLabelEXT && vkCmdEndDebugUtilsLabelEXT){
             if(profile_label_open)vkCmdEndDebugUtilsLabelEXT(cmd);
@@ -1390,6 +1439,22 @@ struct Renderer {uint32_t recipe_generation=1;
             if(it->completion<=complete){destroy_texture(it->texture);destroy_mesh(it->mesh);}else{if(keep!=it)*keep=std::move(*it);++keep;}}
         retired.erase(keep,retired.end());}
     }
+    // Allocation failures name the request and VMA's per-heap totals (its own blocks and allocations against its budget
+    // estimate; VK_EXT_memory_budget is not enabled, so other processes' use is not seen). Photo-mode voxels hit
+    // VK_ERROR_OUT_OF_DEVICE_MEMORY at the end of a world load with no size to tell a full heap from a runaway request.
+    std::atomic<uint64_t> budget_fallbacks{};
+    static std::string hex_flags(uint32_t v){char text[16];std::snprintf(text,sizeof(text),"%X",v);return text;}
+    std::string memory_report(){
+        if(!allocator)return "no allocator";
+        const VkPhysicalDeviceMemoryProperties* props{};vmaGetMemoryProperties(allocator,&props);
+        VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};vmaGetHeapBudgets(allocator,budgets);std::string text="heaps";
+        auto mib=[](VkDeviceSize b){return std::to_string(b>>20)+" MiB";};
+        for(uint32_t h=0;h<props->memoryHeapCount;++h){const auto& b=budgets[h];
+            text+=" ["+std::to_string(h)+(props->memoryHeaps[h].flags&VK_MEMORY_HEAP_DEVICE_LOCAL_BIT?" device":" host")+" size "+mib(props->memoryHeaps[h].size)
+                +": blocks "+mib(b.statistics.blockBytes)+" in "+std::to_string(b.statistics.blockCount)+", allocations "+mib(b.statistics.allocationBytes)+" in "+std::to_string(b.statistics.allocationCount)
+                +", budget "+mib(b.budget)+"]";}
+        return text;
+    }
     Buffer make_buffer(VkDeviceSize bytes, VkBufferUsageFlags usage, bool host, bool cpu_read=false,bool device_local=false) {
         if(lazy_batch_open())batching_uploads=true;
         if(batching_uploads && host && usage==VK_BUFFER_USAGE_TRANSFER_SRC_BIT) {
@@ -1405,8 +1470,19 @@ struct Renderer {uint32_t recipe_generation=1;
         if (host){memory.flags=(cpu_read?VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT:VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT)|VMA_ALLOCATION_CREATE_MAPPED_BIT;
             if(cpu_read)memory.requiredFlags=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_CACHED_BIT;}
         if(device_local){memory.usage=VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;memory.requiredFlags=VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT|(host?VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT:0);memory.flags=host?(VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT|VMA_ALLOCATION_CREATE_MAPPED_BIT):0;}
+        // Stay inside each heap's budget: when VRAM is at budget VMA moves on to the next allowed memory type (system
+        // memory) instead of overcommitting VRAM. Photo-mode voxels (about 35,000 LOD0 asteroid cells) put 15.0 GB of
+        // buffers on a 16 GB card's 12.8 GB budget; the next buffer that had to be device-local then failed with
+        // VK_ERROR_OUT_OF_DEVICE_MEMORY. DX11 survives the same cells because D3D11 pages the overflow to system memory.
+        // A request that still fails retries without the budget, then (device-local preference) without requiring VRAM.
+        memory.flags|=VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
         VmaAllocationInfo allocation{};
-        check(vmaCreateBuffer(allocator, &info, &memory, &result.handle, &result.memory, &allocation), "allocate buffer");
+        VkResult made=vmaCreateBuffer(allocator, &info, &memory, &result.handle, &result.memory, &allocation);
+        if(made==VK_ERROR_OUT_OF_DEVICE_MEMORY||made==VK_ERROR_OUT_OF_HOST_MEMORY){memory.flags&=~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+            if(device_local)memory.requiredFlags&=~VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            made=vmaCreateBuffer(allocator, &info, &memory, &result.handle, &result.memory, &allocation);if(made==VK_SUCCESS)++budget_fallbacks;}
+        if(made!=VK_SUCCESS)
+            throw std::runtime_error("allocate buffer failed (VkResult "+std::to_string(int(made))+"): "+std::to_string(bytes)+" bytes, usage 0x"+hex_flags(usage)+(host?(cpu_read?", host readback":", host write"):"")+(device_local?", device-local":"")+"; "+memory_report());
         result.mapped = allocation.pMappedData; result.bytes=bytes;result.usage=usage;return result;
     }
     Image make_image(uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags aspect, uint32_t mip_count = 1,uint32_t layers=1,bool array_view=false) {
@@ -1417,7 +1493,8 @@ struct Renderer {uint32_t recipe_generation=1;
         if(layers==6 && !array_view)image.flags|=VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
         image.tiling = VK_IMAGE_TILING_OPTIMAL; image.usage = usage; image.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         VmaAllocationCreateInfo memory{}; memory.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-        check(vmaCreateImage(allocator, &image, &memory, &result.handle, &result.memory, nullptr), "allocate image");
+        if(VkResult made=vmaCreateImage(allocator, &image, &memory, &result.handle, &result.memory, nullptr);made!=VK_SUCCESS)
+            throw std::runtime_error("allocate image failed (VkResult "+std::to_string(int(made))+"): "+std::to_string(width)+"x"+std::to_string(height)+" format "+std::to_string(int(format))+", "+std::to_string(mip_count)+" mips, "+std::to_string(layers)+" layers; "+memory_report());
         VkImageViewCreateInfo view{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO }; view.image = result.handle; view.viewType = array_view?VK_IMAGE_VIEW_TYPE_2D_ARRAY:(layers==6?VK_IMAGE_VIEW_TYPE_CUBE:VK_IMAGE_VIEW_TYPE_2D);
         view.format = format; view.subresourceRange = { aspect, 0, mip_count, 0, layers };
         try { check(vkCreateImageView(device, &view, nullptr, &result.view), "create image view"); }
@@ -1512,7 +1589,7 @@ struct Renderer {uint32_t recipe_generation=1;
         }
         const char* marker_env=std::getenv("SE_VULKAN_PROFILE_MARKERS");profile_markers=marker_env && std::strcmp(marker_env,"1")==0;
         if(const char* world_queue=std::getenv("SE_VULKAN_DEFERRED_WORLD_QUEUE");world_queue&&std::strcmp(world_queue,"1")==0)deferred_world_queue=true;
-        record_stage.place("SE_VULKAN_STAGE_CPU",default_thread_cpu(3));
+        record_stage.place("SE_VULKAN_STAGE_CPU",default_thread_cpu(3));record_stage.raise(sevk_jobs::stage_os_priority());
         if(const char* recipes=std::getenv("SE_VULKAN_PARALLEL_RECIPES");recipes&&std::strcmp(recipes,"0")==0)parallel_recipes=false;
         if(const char* cell_publish=std::getenv("SE_VULKAN_DEFERRED_CELL_PUBLISH");cell_publish&&std::strcmp(cell_publish,"1")==0)deferred_cell_publish=true;
         if(const char* pass_spots=std::getenv("SE_VULKAN_PARALLEL_PASS_SPOTS");pass_spots&&std::strcmp(pass_spots,"0")==0)parallel_pass_spots=false;
@@ -1595,7 +1672,8 @@ struct Renderer {uint32_t recipe_generation=1;
         opaque_caps.max_group_invocations=ol.maxComputeWorkGroupInvocations;opaque_caps.max_group_x=ol.maxComputeWorkGroupSize[0];
         opaque_caps.max_stage_resources=ol.maxPerStageResources;
         const char* opaque_env=std::getenv("SE_VULKAN_GPU_OPAQUE");opaque_caps.requested=opaque_env&&std::strcmp(opaque_env,"1")==0;
-        gpu_opaque::admit(opaque_caps);
+        gpu_opaque::admit(opaque_caps);opaque_range=gpu_opaque::binding_range(opaque_caps.max_storage_range);
+        opaque_variable_textures=opaque_caps.enabled&&opaque12.descriptorBindingVariableDescriptorCount;opaque_caps.texture_capacity=gpu_opaque::texture_capacity(opaque_caps,opaque_variable_textures);
         world.indirect_supported=optional.features.multiDrawIndirect && optional.features.drawIndirectFirstInstance;
         world.indirect_limit=indirect_properties.limits.maxDrawIndirectCount;
         const char* indirect_env=std::getenv("SE_VULKAN_WORLD_INDIRECT");world.indirect_requested=indirect_env && std::strcmp(indirect_env,"1")==0;
@@ -1613,7 +1691,7 @@ struct Renderer {uint32_t recipe_generation=1;
         tenant.without_format=optional.features.shaderStorageImageReadWithoutFormat && optional.features.shaderStorageImageWriteWithoutFormat;
         features.features.shaderStorageImageReadWithoutFormat=features.features.shaderStorageImageWriteWithoutFormat=tenant.without_format?VK_TRUE:VK_FALSE;
         if(opaque_caps.enabled){features.features.shaderFloat64=VK_TRUE;f11.shaderDrawParameters=VK_TRUE;
-            f12.drawIndirectCount=VK_TRUE;f12.runtimeDescriptorArray=VK_TRUE;f12.shaderSampledImageArrayNonUniformIndexing=VK_TRUE;}
+            f12.drawIndirectCount=VK_TRUE;f12.runtimeDescriptorArray=VK_TRUE;f12.shaderSampledImageArrayNonUniformIndexing=VK_TRUE;f12.descriptorBindingVariableDescriptorCount=opaque_variable_textures?VK_TRUE:VK_FALSE;}
         {VkPhysicalDeviceVulkan13Properties p13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};VkPhysicalDeviceVulkan11Properties p11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES,&p13};
          VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,&p11};vkGetPhysicalDeviceProperties2(physical,&props);
          VkPhysicalDeviceVulkan13Features s13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};VkPhysicalDeviceVulkan12Features s12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,&s13};
@@ -1657,6 +1735,8 @@ struct Renderer {uint32_t recipe_generation=1;
         reflex_version=reflex_plan.version;reflex_extension=reflex_plan.enabled;
         if(env_flag("SE_VULKAN_REFLEX_TRACE",false))std::fprintf(stderr,"Reflex device plan: revision=%u enabled=%u presentId=%u\n",reflex_version,reflex_extension?1u:0u,reflex_present_id.presentId);
         if(reflex_extension){device_extensions.push_back(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);device_extensions.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);}
+        // The OS VRAM budget (rather than VMA's 80%-of-heap guess) for allocations that should stay inside it: see make_buffer.
+        memory_budget_extension=has(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);if(memory_budget_extension)device_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 #if defined(_WIN32)
         exclusive_extension=surface&&surface_capabilities2&&has(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);if(exclusive_extension)device_extensions.push_back(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
 #endif
@@ -1730,6 +1810,7 @@ struct Renderer {uint32_t recipe_generation=1;
         VmaAllocatorCreateInfo vma{}; vma.physicalDevice = physical; vma.device = device; vma.instance = instance;
         vma.vulkanApiVersion = minimum_api; vma.pVulkanFunctions = &functions;
         if(ray.supported)vma.flags|=VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+        if(memory_budget_extension)vma.flags|=VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
         check(vmaCreateAllocator(&vma, &allocator), "create Vulkan 1.4 memory allocator");
         VkSemaphoreTypeCreateInfo type{ VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO }; type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
         VkSemaphoreCreateInfo semaphore{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type }; check(vkCreateSemaphore(device, &semaphore, nullptr, &timeline), "create timeline");
@@ -1759,11 +1840,13 @@ struct Renderer {uint32_t recipe_generation=1;
         anisotropy_samples = normalized;
         replace_material_sampler();
     }
-    // Temporal upscalers (DLSS, FSR) need textures sampled at display-resolution mips: bias by
-    // log2(render/display) while one renders below output size, as both SDK guides prescribe.
+    // Temporal upscalers (DLSS, FSR, registered ones) need textures sampled at display-resolution mips: bias by
+    // log2(render/display) while one renders below output size, as the SDK guides prescribe. Coarse voxel shading
+    // doubles the derivatives, which costs the mip this bias restores, so it pauses for those frames.
     void update_mip_bias() {
-        bool upscaling = (ngx_active() || fsr_active()) && render_fraction < 1.f;
-        float bias = upscaling ? std::log2(render_fraction) : 0.f;
+        const float fraction = upscaler_fraction().value_or(1.f);
+        shading_rate.upscaled = fraction < 1.f;
+        float bias = shading_rate.upscaled ? std::log2(fraction) : 0.f;
         if (bias == mip_bias) return;
         mip_bias = bias;
         replace_material_sampler();
@@ -1998,9 +2081,11 @@ struct Renderer {uint32_t recipe_generation=1;
                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         }
     }
-    void release_exclusive() {
+    // lost: the driver reported the mode lost. It still counts the swapchain as exclusive until released,
+    // so release even though exclusive_held is already false.
+    void release_exclusive(bool lost=false) {
 #if defined(_WIN32)
-        if (exclusive_held && swapchain && vkReleaseFullScreenExclusiveModeEXT) {
+        if ((exclusive_held || (lost && exclusive_swapchain)) && swapchain && vkReleaseFullScreenExclusiveModeEXT) {
             VkResult result = reflex.host_call([&]{return vkReleaseFullScreenExclusiveModeEXT(device, swapchain);});
             if (result != VK_SUCCESS && result != VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT && result != VK_ERROR_SURFACE_LOST_KHR)
                 exclusive_held = false;
@@ -2018,6 +2103,25 @@ struct Renderer {uint32_t recipe_generation=1;
 #else
         (void)deny_on_failure;
 #endif
+    }
+    // Drops exclusive presentation for this settings generation; the next build omits the exclusive chain.
+    void fall_back_from_exclusive() {
+        if (exclusive_fallback) return;
+        exclusive_fallback = true; surface_dirty = true;
+        record_count("exclusive fullscreen fallbacks", 1.0);
+        if (env_flag("SE_VULKAN_EXCLUSIVE_TRACE", false)) std::fprintf(stderr, "Exclusive fullscreen: falling back to windowed presentation\n");
+    }
+    // A present (direct or decoupled) reported the exclusive mode lost. Release it with the driver so the
+    // swapchain presents windowed again; a second loss before any present succeeds falls back for good.
+    void recover_exclusive_loss() {
+        if (!exclusive_lost) return;
+        exclusive_lost = false;
+        record_count("exclusive fullscreen losses", 1.0);
+        if (!exclusive_swapchain || !swapchain) return;
+        if (exclusive_released) { fall_back_from_exclusive(); return; }
+        join_present(false); if (present_queue) wait_decoupled_copies();
+        { std::lock_guard exclusive(queue_mutex); release_exclusive(true); }
+        exclusive_released = true;
     }
     void destroy_targets(bool device_idle=false) {
         if(!device_idle){join_present(false);wait_decoupled_copies();}
@@ -2150,7 +2254,8 @@ struct Renderer {uint32_t recipe_generation=1;
             VkSurfaceFullScreenExclusiveInfoEXT exclusive_info{ VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT };
             bool exclusive_chain = false;
             exclusive_denied = false; exclusive_held = false;
-            if (exclusive_requested && exclusive_extension && exclusive_monitor && vkGetPhysicalDeviceSurfaceCapabilities2KHR) {
+            exclusive_lost = exclusive_released = false;
+            if (exclusive_requested && !exclusive_fallback && exclusive_extension && exclusive_monitor && vkGetPhysicalDeviceSurfaceCapabilities2KHR) {
                 exclusive_win32.hmonitor = static_cast<HMONITOR>(exclusive_monitor);
                 exclusive_info.pNext = &exclusive_win32;
                 exclusive_info.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_APPLICATION_CONTROLLED_EXT;
@@ -2174,6 +2279,19 @@ struct Renderer {uint32_t recipe_generation=1;
 #if defined(_WIN32)
             exclusive_swapchain = exclusive_chain;
             if (exclusive_chain) try_acquire_exclusive(true);
+            // Acquisition can resize the window or switch the display mode under the swapchain just built.
+            // Rebuild at the new extent on the next frame; if acquiring moves it again, stop acquiring.
+            if (exclusive_held) {
+                VkSurfaceCapabilitiesKHR after{};
+                if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, &after) == VK_SUCCESS && after.currentExtent.width != UINT32_MAX &&
+                    (after.currentExtent.width != extent.width || after.currentExtent.height != extent.height)) {
+                    surface_poll_due = true;
+                    if (++exclusive_extent_moves >= 2) fall_back_from_exclusive();
+                } else exclusive_extent_moves = 0;
+            }
+            if (env_flag("SE_VULKAN_EXCLUSIVE_TRACE", false) && exclusive_requested)
+                std::fprintf(stderr, "Exclusive fullscreen: swapchain %ux%u chain=%u held=%u denied=%u fallback=%u\n", extent.width, extent.height,
+                    exclusive_chain ? 1u : 0u, exclusive_held ? 1u : 0u, exclusive_denied ? 1u : 0u, exclusive_fallback ? 1u : 0u);
 #endif
             actual_present_mode=mode;++swapchain_generation;
             count = 0; check(vkGetSwapchainImagesKHR(device, swapchain, &count, nullptr), "query swap images"); swap_images.resize(count);
@@ -2425,6 +2543,7 @@ struct Renderer {uint32_t recipe_generation=1;
         submitted_frame=frame;jitter_begin_frame();
         guest.depth_ready=0;++guest.catalog_epoch;
         if(!deferred_acquire)join_present();
+        if(!recording)recover_exclusive_loss();
         match_surface_extent();lap(0);
         if (recording) throw std::runtime_error("frame already begun");
         update_mip_bias();
@@ -2492,18 +2611,31 @@ struct Renderer {uint32_t recipe_generation=1;
         auto acquire_locked=[&]{std::lock_guard exclusive(queue_mutex);return reflex.host_call([&]{return vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, slot.acquired, VK_NULL_HANDLE, &image_index);});};
         {std::lock_guard exclusive(queue_mutex);try_acquire_exclusive(false);}
         VkResult result = acquire_locked();
+        auto rebuild=[&]{uint32_t logical_w=sprite_w?sprite_w:extent.width,logical_h=sprite_h?sprite_h:extent.height;
+            if(extent.width&&extent.height)resize_output(extent.width,extent.height,logical_w,logical_h,vsync);return !suspended&&swapchain;};
         if (result == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) {
-            exclusive_held = false; {std::lock_guard exclusive(queue_mutex);try_acquire_exclusive(false);}
-            if (exclusive_held) result = acquire_locked();
-            else return 1;
+            // The driver keeps the swapchain exclusive until it is released; without the release every later
+            // acquire returned MODE_LOST and the frame froze. Release, try once to regain it, and otherwise
+            // present windowed. A loss that survives the release drops the exclusive chain.
+            exclusive_held = false;
+            {std::lock_guard exclusive(queue_mutex);release_exclusive(true);try_acquire_exclusive(false);}
+            result = acquire_locked();
+            if (result == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) {
+                exclusive_held = false; fall_back_from_exclusive();
+                if(!can_resize)return 1;
+                surface_dirty=false;if(!rebuild())return 1;
+                result = acquire_locked();
+                if(result!=VK_SUCCESS&&result!=VK_SUBOPTIMAL_KHR)return 1;
+            }
         }
         if (result == VK_ERROR_OUT_OF_DATE_KHR) {
             if(!can_resize){surface_dirty=true;return 1;}
-            uint32_t logical_w=sprite_w?sprite_w:extent.width,logical_h=sprite_h?sprite_h:extent.height;
-            if(extent.width&&extent.height)resize_output(extent.width,extent.height,logical_w,logical_h,vsync);
-            if(suspended||!swapchain)return 1;
+            if(!rebuild())return 1;
             result = acquire_locked();
-            if(result==VK_ERROR_OUT_OF_DATE_KHR)return 1;
+            // A fresh swapchain at the surface's own extent should not be out of date. If an exclusive one is,
+            // acquisition is what keeps invalidating it: rebuild once more without the exclusive chain.
+            if(result==VK_ERROR_OUT_OF_DATE_KHR&&exclusive_swapchain){fall_back_from_exclusive();surface_dirty=false;if(!rebuild())return 1;result=acquire_locked();}
+            if(result==VK_ERROR_OUT_OF_DATE_KHR||result==VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT)return 1;
         }
         if (result == VK_SUBOPTIMAL_KHR) surface_poll_due=true;
         if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) check(result, "acquire swap image");
@@ -2730,7 +2862,10 @@ struct Renderer {uint32_t recipe_generation=1;
         post.after_tonemap = nullptr; post.display_graded = false;
         // The world may render below the selected mode. The swapchain image stays
         // present_extent, and the following pass stretches the world across it.
-        if(world.current().queued){auto saved_output=extent;uint32_t logical_w=sprite_w?sprite_w:output_extent.width,logical_h=sprite_h?sprite_h:output_extent.height;extent={std::max(1u,uint32_t(std::lround(logical_w*render_fraction))),std::max(1u,uint32_t(std::lround(logical_h*render_fraction)))};
+        if(world.current().queued){auto saved_output=extent;
+            // The queued Frame owns the world size it was built for; render_fraction (just refreshed from the live
+            // upscaler request) reaches the snapshot and the next stage A resolves the new size.
+            extent=world_render_extent(output_extent);
             resolution_stats.width=extent.width;resolution_stats.height=extent.height;resolution_stats.output_width=output_extent.width;resolution_stats.output_height=output_extent.height;resolution_stats.fraction=render_fraction;
             try{render_world();}catch(...){extent=saved_output;throw;}extent=saved_output;
         }else {frame_mark("menu shadows");render_shadows();}
@@ -3086,6 +3221,7 @@ template<class Fn> int32_t call(void* context, Fn&& fn) {
             for(void* frame:frames){auto& site=renderer->call_sites[frame];++site[0];site[1]+=us;if(presenting)site[2]+=us;if(gap){for(auto* sites:{&renderer->gap_sites,waited_frame?&renderer->gap_waited_sites:nullptr})if(sites){auto& g=(*sites)[frame];++g[0];g[1]+=gap_start;g[2]+=us;g[3]+=gap_entry>=0&&gap_entry<=int64_t(gap_start)?uint64_t(gap_entry):gap_start;}}}return result;}
 #endif
         return fn(*renderer); }
+    catch (const gpu_opaque::CapacityError& e) { global_error = e.what(); return gpu_opaque::capacity_result; }
     catch (const std::exception& e) { global_error = e.what(); return -1; }
     catch (...) { global_error = "unknown native Vulkan error"; return -1; }
 }
@@ -3145,6 +3281,7 @@ template<class Fn> int32_t call_scene(void* context, Fn&& fn) {
         if(renderer->record_running)renderer->flush_deferred_scene();else{renderer->await_recording(lock);renderer->flush_deferred();}
         return fn(*renderer);
     }
+    catch (const gpu_opaque::CapacityError& e) { global_error = e.what(); return gpu_opaque::capacity_result; }
     catch (const std::exception& e) { global_error = e.what(); return -1; }
     catch (...) { global_error = "unknown native Vulkan error"; return -1; }
 }
@@ -3239,7 +3376,8 @@ int32_t SEVK_CALL sevk_set_model_texture_quality(void* context, uint32_t mip_ski
 int32_t SEVK_CALL sevk_resize(void* context, uint32_t width, uint32_t height, uint32_t vsync) { return call(context, [&](Renderer& r) { r.resize(width,height,vsync != 0); return 0; }); }
 int32_t SEVK_CALL sevk_resize_output(void* context,uint32_t width,uint32_t height,uint32_t logical_width,uint32_t logical_height,uint32_t vsync) { return call(context,[&](Renderer& r) { r.resize_output(width,height,logical_width,logical_height,vsync!=0);return 0; }); }
 int32_t SEVK_CALL sevk_set_exclusive_fullscreen(void* context, uint32_t enabled, void* monitor) { return call(context, [&](Renderer& r) {
-    r.exclusive_requested = enabled != 0 && monitor != nullptr; r.exclusive_monitor = r.exclusive_requested ? monitor : nullptr; r.exclusive_denied = false; return 0; }); }
+    r.exclusive_requested = enabled != 0 && monitor != nullptr; r.exclusive_monitor = r.exclusive_requested ? monitor : nullptr; r.exclusive_denied = false;
+    r.exclusive_fallback = r.exclusive_lost = r.exclusive_released = false; r.exclusive_extent_moves = 0; return 0; }); }
 int32_t SEVK_CALL sevk_get_exclusive_fullscreen(void* context, uint32_t* acquired) { return call(context, [&](Renderer& r) { if (!acquired) throw std::runtime_error("exclusive fullscreen output is required"); *acquired = r.exclusive_held ? 1u : 0u; return 0; }); }
 int32_t SEVK_CALL sevk_get_gpu_opaque_capabilities(void* context,SevkGpuOpaqueCapabilities* caps){
     return call(context,[&](Renderer& r){if(!caps||caps->size!=sizeof(*caps)||caps->abi_version!=SEVK_ABI_VERSION)throw std::runtime_error("GPU opaque caps ABI mismatch");*caps=r.opaque_caps;return 0;});
@@ -3280,9 +3418,9 @@ int32_t SEVK_CALL sevk_upload_texture_mips(void* context, uint64_t id, uint32_t 
     return call(context, [&](Renderer& r) { r.upload_texture(id,width,height,format,srgb!=0,data,bytes,false,mip_count); return 0; });
 }
 int32_t SEVK_CALL sevk_set_lights(void* context, const SevkLight* lights, uint32_t count) {
-    return call_deferrable(context,[lights_copy=copy_in(lights,count),count](Renderer& r){auto* lights=lights_copy.get(); if (r.recording || count>r.lights.size() || (!lights && count)) throw std::runtime_error("invalid local light batch");
+    return call_deferrable(context,[lights_copy=copy_in(lights,count),count](Renderer& r){auto* lights=lights_copy.get(); if (r.recording || count>r.point_light_limit+64 || (!lights && count)) throw std::runtime_error("invalid local light batch");
         if(count>64 && (!r.world.lights[0]||!r.world.lights[1]||!r.world.lights[2]))throw std::runtime_error("large local light batches require stock world lighting");
-        uint32_t points=0;for(uint32_t i=0;i<count;++i){if(lights[i].flags&1){if(i>=64)throw std::runtime_error("spotlight identity exceeds the 64-slot shadow mask");}else if(++points>4096)throw std::runtime_error("stock point-light capacity exceeded");}
+        uint32_t points=0;for(uint32_t i=0;i<count;++i){if(lights[i].flags&1){if(i>=64)throw std::runtime_error("spotlight identity exceeds the 64-slot shadow mask");}else if(++points>r.point_light_limit)throw std::runtime_error("point-light limit exceeded");}
         if (count) std::memcpy(r.lights.data(),lights,count*sizeof(SevkLight)); r.light_count=count; return 0; });
 }
 int32_t SEVK_CALL sevk_set_shadow_cascades(void* context,const float* matrices,uint32_t count,const float* splits) {
@@ -3813,11 +3951,15 @@ int32_t SEVK_CALL sevk_queue_billboards(void* ctx,const SevkBillboardDraw* draws
 
 int32_t SEVK_CALL sevk_init_particles(void* ctx,uint32_t stage,const void* spv,uint64_t bytes){return call(ctx,[&](Renderer& r){r.init_particles(stage,spv,bytes);return 0;});}
 int32_t SEVK_CALL sevk_queue_particles(void* ctx,const void* data,uint32_t count,uint32_t bytes,uint64_t atlas,uint32_t reset){return call_deferrable(ctx,[data_copy=copy_bytes(data,bytes),count,bytes,atlas,reset](Renderer& r){const void* data=data_copy.get();if(r.recording||count>1024||bytes!=count*464||(!data&&count)||reset>1||(count&&!r.world.arrays.count(atlas)))throw std::runtime_error("invalid particle emitter batch/atlas");r.particles.packet.clear();if(bytes){auto* p=static_cast<const uint8_t*>(data);r.particles.packet.assign(p,p+bytes);}r.particles.count=count;r.particles.atlas=atlas;r.particles.reset|=reset!=0;r.particles.queued=count!=0||r.particles.initialized&&(atlas!=0||reset!=0);return 0;});}
+int32_t SEVK_CALL sevk_set_render_limits(void* ctx,uint32_t particles,uint32_t point_lights,uint32_t shadowed_spots){return call_deferrable(ctx,[particles,point_lights,shadowed_spots](Renderer& r){
+    if(r.recording||!render_limits::valid(particles,point_lights,shadowed_spots))throw std::runtime_error("invalid render limits");
+    r.set_particle_capacity(particles);r.point_light_limit=point_lights;r.shadowed_spot_limit=shadowed_spots;return 0;});}
+int32_t SEVK_CALL sevk_get_render_limits(void* ctx,uint32_t* particles,uint32_t* point_lights,uint32_t* shadowed_spots){if(!particles||!point_lights||!shadowed_spots)return -1;return call(ctx,[&](Renderer& r){*particles=r.particles.capacity;*point_lights=r.point_light_limit;*shadowed_spots=r.shadowed_spot_limit;return 0;});}
 int32_t SEVK_CALL sevk_get_particle_stats(void* ctx,SevkParticleStats* stats){return call(ctx,[&](Renderer& r){if(!stats||stats->size!=sizeof(*stats)||stats->abi_version!=SEVK_ABI_VERSION)throw std::runtime_error("invalid particle stats");*stats=r.particles.stats;return 0;});}
 int32_t SEVK_CALL sevk_readback_particle_buffer(void* ctx,const SevkParticleReadback* request){if(!request)return -1;return call(ctx,[&](Renderer& r){r.readback_particle_buffer(*request);return 0;});}
 
 int32_t SEVK_CALL sevk_init_decals(void* ctx,uint32_t role,const void* vertex,uint64_t vb,const void* pixel,uint64_t pb){return call(ctx,[&](Renderer& r){r.init_decals(role,vertex,vb,pixel,pb);return 0;});}
-int32_t SEVK_CALL sevk_queue_decals(void* ctx,const SevkDecalDraw* draws,uint32_t count){return call_deferrable(ctx,[draws_copy=copy_in(draws,count),count](Renderer& r){auto* draws=draws_copy.get();if(r.recording||count>16384||(!draws&&count))throw std::runtime_error("invalid decal batch");for(uint32_t i=0;i<count;++i){auto& d=draws[i];if(d.size!=sizeof(d)||d.role>8||!r.decals.pipelines[d.role])throw std::runtime_error("invalid decal role/layout");for(uint64_t texture:{d.alpha,d.color,d.normal,d.extensions})if(!r.textures.count(texture))throw std::runtime_error("missing decal texture");}r.decals.draws.clear();if(count)r.decals.draws.assign(draws,draws+count);return 0;});}
+int32_t SEVK_CALL sevk_queue_decals(void* ctx,const SevkDecalDraw* draws,uint32_t count){return call_deferrable(ctx,[draws_copy=copy_in(draws,count),count](Renderer& r){auto* draws=draws_copy.get();if(r.recording||(!draws&&count))throw std::runtime_error("invalid decal batch");for(uint32_t i=0;i<count;++i){auto& d=draws[i];if(d.size!=sizeof(d)||d.role>8||!r.decals.pipelines[d.role])throw std::runtime_error("invalid decal role/layout");for(uint64_t texture:{d.alpha,d.color,d.normal,d.extensions})if(!r.textures.count(texture))throw std::runtime_error("missing decal texture");}r.decals.draws.clear();if(count)r.decals.draws.assign(draws,draws+count);return 0;});}
 
 int32_t SEVK_CALL sevk_queue_flares(void* ctx,const float* matrix,const SevkFlareQuery* queries,uint32_t count){return call(ctx,[&](Renderer& r){if(r.recording||count>4096||(!queries&&count)||!matrix)throw std::runtime_error("invalid flare query packet");for(uint32_t i=0;i<count;++i)if(!std::isfinite(queries[i].position[0])||!std::isfinite(queries[i].position[1])||!std::isfinite(queries[i].position[2])||!std::isfinite(queries[i].radius)||queries[i].radius<0)throw std::runtime_error("nonfinite flare query");std::memcpy(r.flares.projection,matrix,64);r.flares.raster_packet.clear();r.flares.packet.clear();if(count)r.flares.packet.assign(queries,queries+count);return 0;});}
 int32_t SEVK_CALL sevk_queue_flare_raster(void* ctx,const SevkFlareRasterQuery* queries,uint32_t count){return call_deferrable(ctx,[queries_copy=copy_in(queries,count),count](Renderer& r){auto* queries=queries_copy.get();
@@ -3842,6 +3984,8 @@ int32_t SEVK_CALL sevk_get_light_tile_stats(void* ctx,SevkLightTileStats* stats)
 #include "native_pass_exports.inc"
 #include "old_cells_exports.inc"
 #include "voxel_cells_exports.inc"
+int32_t SEVK_CALL sevk_critical_slow_recordings(void* ctx,SevkSlowRecording* out,uint32_t capacity,uint32_t* written){
+    return call_unlocked(ctx,[&](Renderer& r){if(!written||(capacity&&!out))throw std::runtime_error("invalid slow recording buffer");*written=r.critical.take_slow(out,capacity);return 0;});}
 int32_t SEVK_CALL sevk_critical_begin(void* ctx,uint32_t stride){return call(ctx,[&](Renderer& r){if(r.recording||stride>1024)throw std::runtime_error("invalid critical sample stride");r.critical.begin(stride);return 0;});}
 // Tickets travel with a managed launch record. Profiling handoff uses only the
 // profiler mutex: waiting on the API/recording gate here would serialize the

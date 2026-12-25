@@ -2,9 +2,15 @@
 
 ## Unreleased
 
+- Voxel textures keep output-resolution detail under DLSS and FSR. Variable-rate terrain shading (on by default) shades low-contrast tiles at 2x2, which samples one mip coarser and cancelled the upscaler's mip bias: at DLSS Performance, asteroids lost the whole correction and were shaded at a quarter of the output width and height. Coarse shading now pauses while an upscaler renders below output size and resumes at native resolution.
+
+- The upscaler mip bias also applies to upscalers that plugins register with `sevk_register_upscaler`; it covered only DLSS and FSR.
+
 - Ray-tracing plugins can run DLSS Ray Reconstruction through the tenant session (commands 11 and 12), sharing the renderer's NGX instance with DLSS.
 
 - Fix an access violation at exit after DLSS had run: the driver's NGX device shutdown damaged the Vulkan device object before it was destroyed.
+
+- Uploads from a thread without a Reflex output join the open upload batch instead of failing with "Reflex upload batch crossed output owners". Two different outputs still cannot share a batch.
 
 - `sevk_restart_guest_history` drops temporal history for the open frame only. Anomaly uses it when a pack first requests a temporal product, which used to cost two frames of history on Vulkan and one on DX11.
 

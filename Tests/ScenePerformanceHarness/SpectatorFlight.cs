@@ -45,7 +45,7 @@ public sealed partial class Plugin
         public long[] Ticks,Calls;
         public long MeshUpdates,LodChanges,Groups,ResidentBytes,Recipes;
         public int Gc0,Gc1,Gc2;public double GcPauseMs;
-        public double GameUpdateMaxMs;public string SlowPhases;
+        public double GameUpdateMaxMs;public string SlowPhases;public int Booms;
     }
     static readonly List<FlightRow> flightRows=new(1<<16);
     static long flightStartTicks;
@@ -113,11 +113,13 @@ public sealed partial class Plugin
     {
         if(slot<=Acc.Plan)voxelDepth++;
         if(slot==Acc.Update){nativeIndex[0]=0;nativeIndex[1]=0;}
+        if(slot==Acc.RenderDraw)DissectBegin();
         __state=Stopwatch.GetTimestamp();
     }
     static void AccEnd(Acc slot,long __state)
     {
         long elapsed=Stopwatch.GetTimestamp()-__state;
+        if(slot==Acc.RenderDraw)DissectEnd();
         if(slot<=Acc.Plan)voxelDepth--;
         if(slot==Acc.Join&&voxelDepth<=0)return;
         Interlocked.Add(ref accTicks[(int)slot],elapsed);Interlocked.Increment(ref accCalls[(int)slot]);
@@ -146,11 +148,20 @@ public sealed partial class Plugin
     void CloseFlightWindow()
     {
         if(flightWindowLeg==null||!ClientPlugin.Diagnostics.RendererCpuProfiler.Enabled){flightWindowLeg=null;return;}
+        long closeStart=Stopwatch.GetTimestamp();string closing=flightWindowLeg;try{CloseFlightWindowBody();}
+        finally{lock(windowCloses)windowCloses.Add(new{Leg=closing,T=Math.Round((closeStart-flightStartTicks)/(double)Stopwatch.Frequency,3),Ms=Math.Round((Stopwatch.GetTimestamp()-closeStart)*1000.0/Stopwatch.Frequency,2)});}
+    }
+    // Leg-window closes on the update thread (start time and cost), written to slow-draws.json: the first close of a
+    // run coincided with a blocked Vulkan Draw at the end of the first recorded leg.
+    static readonly List<object> windowCloses=new();
+    void CloseFlightWindowBody()
+    {
+        TakeSlowRecordings(flightWindowLeg);
         var totals=flightWindow.Capture();var tails=flightWindow.CaptureTails();var names=Enum.GetNames(typeof(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase));
         var backend=(flightRenderer==null?null:BackendField?.GetValue(flightRenderer)) as ClientPlugin.Rendering.Interop.NativeBackend;ulong[] topology=null,costs=null;
         try{topology=backend?.GetGpuTopologyCounts();costs=backend?.GetGpuCpuCosts();}catch{}
         object churn;lock(gpuChurn){churn=gpuChurn.OrderByDescending(e=>e.Value[0]+e.Value[1]).Take(25).ToDictionary(e=>e.Key,e=>new{Added=e.Value[0],Removed=e.Value[1]});gpuChurn.Clear();}
-        string[] costNames={"Snapshot","Capacity","Initialize","InitRanges","InitBuffers","InitPipeline","StockPublication","DeltaIndices","DeltaInputs","DeltaAppearance","FrameValidation","StockGeometry","RecordingMembership","OwnedBindings","PlaceNoSlots","PlaceNewFamily","PlaceNoSourceRows","PlaceCapacity","PlaceRanges","RangeRepartition","PublishTotal","PublishIdle","InitFills","AppendFamilies","QueueBody","QueueChanged","QueueApply","QueueChangedActors"};
+        string[] costNames={"Snapshot","Capacity","Initialize","InitRanges","InitBuffers","InitPipeline","StockPublication","DeltaIndices","DeltaInputs","DeltaAppearance","FrameValidation","StockGeometry","RecordingMembership","OwnedBindings","PlaceNoSlots","PlaceNewFamily","PlaceNoSourceRows","PlaceCapacity","PlaceRanges","RangeRepartition","PublishTotal","PublishIdle","InitFills","AppendFamilies","QueueBody","QueueChanged","QueueApply","QueueChangedActors","AppendFamiliesPlan","AppendFamiliesIdle"};
         flightPhaseLegs.Add(new{Leg=flightWindowLeg,totals.Frames,GpuChurn=churn,
             Publications=topology!=null&&legTopology!=null?(long)(topology[5]-legTopology[5]):-1,TopologyCounts=topology,
             PublicationCostsMs=costs!=null&&legCosts!=null?costNames.Take(Math.Min(costs.Length,legCosts.Length)/2).Select((n,i)=>(n,calls:costs[i*2]-legCosts[i*2],ms:(costs[i*2+1]-legCosts[i*2+1])/1e6)).Where(x=>x.calls!=0).ToDictionary(x=>x.n,x=>new{Calls=x.calls,Ms=Math.Round(x.ms,1)}):null,
@@ -350,7 +361,23 @@ public sealed partial class Plugin
     {
         if(!ClientPlugin.Diagnostics.RendererCpuProfiler.Enabled)return "";
         var snap=ClientPlugin.Diagnostics.RendererCpuProfiler.Capture();
-        return snap.Sequence+":"+string.Join(" ",snap.Rows.Where(r=>r.WallMs>=2).OrderByDescending(r=>r.WallMs).Take(12).Select(r=>r.Phase+"="+r.WallMs.ToString("F1",CultureInfo.InvariantCulture)));
+        return snap.Sequence+":"+string.Join(" ",snap.Rows.Where(r=>r.WallMs>=2).OrderByDescending(r=>r.WallMs).Take(12).Select(r=>r.Phase+"="+r.WallMs.ToString("F1",CultureInfo.InvariantCulture)))+LanePhases(snap.Sequence);
+    }
+    // The frames a slow frame waited on, as " || <age>@<sequence> Phase=wall/Mcycles ..." for this frame and the two before
+    // it (the build lane joined is sequence-1, the launch lane it joined is sequence-2): wall well above cycles at the
+    // box's clock is a thread not running (blocked or preempted). Separate and not inlined: pinned baselines predate it.
+    static string LanePhases(long sequence){try{return LanePhasesOf(sequence);}catch(Exception e)when(e is MissingMemberException||e is TypeLoadException){return "";}}
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static string LanePhasesOf(long sequence)
+    {
+        var text=new System.Text.StringBuilder();
+        for(int age=0;age<3;age++){
+            var snap=ClientPlugin.Diagnostics.RendererCpuProfiler.CaptureSequence(sequence-age);if(snap==null)continue;
+            text.Append(" || ").Append(age).Append('@').Append(snap.Sequence);
+            foreach(var r in snap.Rows.Where(r=>r.WallMs>=.5).OrderByDescending(r=>r.WallMs).Take(24))
+                text.Append(' ').Append(r.Phase).Append('=').Append(r.WallMs.ToString("F2",CultureInfo.InvariantCulture)).Append('/').Append(r.CyclesAvailable?(r.CpuCycles/1e6).ToString("F2",CultureInfo.InvariantCulture):"na");
+        }
+        return text.ToString();
     }
     // The managed NativeBackend wrappers are inlined into the cell code, so Harmony cannot see them.
     // Instead the native function-pointer delegates are replaced with timed pass-throughs. Each call
@@ -408,7 +435,7 @@ public sealed partial class Plugin
         var row=new FlightRow{T=(now-flightStartTicks)*1000.0/Stopwatch.Frequency,Interval=lastPresent==0?0:(now-lastPresent)*1000.0/Stopwatch.Frequency,Phase=flightPhase,
             Ticks=new long[(int)Acc.Count],Calls=new long[(int)Acc.Count],Gc0=GC.CollectionCount(0),Gc1=GC.CollectionCount(1),Gc2=GC.CollectionCount(2),GcPauseMs=GC.GetTotalPauseDuration().TotalMilliseconds};
         lastPresent=now;row.GameUpdateMaxMs=Interlocked.Exchange(ref gameUpdateMax,0)*1000.0/Stopwatch.Frequency;
-        if(row.Interval>=40)row.SlowPhases=SlowPhases();
+        row.Booms=Interlocked.Exchange(ref boomsSincePresent,0);if(row.Interval>=(ExplosionsEnabled?7:40))row.SlowPhases=SlowPhases();
         flightWindow.AddCompleted();
         for(int i=0;i<(int)Acc.Count;i++){row.Ticks[i]=Interlocked.Exchange(ref accTicks[i],0);row.Calls[i]=Interlocked.Exchange(ref accCalls[i],0);}
         if(voxelsFieldFlight?.GetValue(__instance) is VulkanVoxels voxels){row.MeshUpdates=voxels.MeshUpdates;row.LodChanges=voxels.LodChanges;row.Groups=voxels.Materials.ResidentGroups;row.ResidentBytes=voxels.Materials.ResidentBytes;}
@@ -419,6 +446,8 @@ public sealed partial class Plugin
     sealed class FlightLeg
     {
         public string Name;public double Duration;public bool Record=true;public bool Ticked;
+        // Called every update after the camera moves (explosion legs detonate from here).
+        public Action<double,FlightLeg> Tick;
         public Func<double,(Vector3D Position,Vector3D Forward,Vector3D Up)> At;
     }
     List<FlightLeg> flightLegs;int flightLeg;int flightLegTicks;double flightLegAt;readonly List<object> flightEvidence=new();
@@ -428,6 +457,7 @@ public sealed partial class Plugin
 
     List<FlightLeg> PlanFlight(Vector3D spawn)
     {
+        if(ExplosionsEnabled)return PlanExplosions(spawn);
         var maps=MySession.Static.VoxelMaps.Instances.ToList();
         var planet=maps.OfType<MyPlanet>().OrderBy(p=>Vector3D.Distance(p.PositionComp.GetPosition(),spawn)).FirstOrDefault();
         var rock=maps.Where(v=>v is not MyPlanet&&v.RootVoxel==v).OrderBy(v=>Vector3D.Distance(v.PositionComp.WorldVolume.Center,spawn)).FirstOrDefault();
@@ -519,6 +549,8 @@ public sealed partial class Plugin
         var (position,forward,up)=leg.At(t);
         MySpectator.Static.Position=position;MySpectator.Static.SetTarget(position+forward,up);
         ShadingPan(leg);
+        leg.Tick?.Invoke(t,leg);
+        SampleConditions(leg.Name,now);
     }
 
     // Native timing reports (SE_VULKAN_GPU_PASS_TIMING / SE_VULKAN_RECORD_TIMING) cover the legs named in
@@ -537,7 +569,7 @@ public sealed partial class Plugin
         var csv=new StringBuilder();
         csv.Append("t_ms,phase,interval_ms");
         foreach(var name in Enum.GetNames(typeof(Acc)).Take((int)Acc.Count))csv.Append(',').Append(name.ToLowerInvariant()).Append("_ms,").Append(name.ToLowerInvariant()).Append("_n");
-        csv.AppendLine(",mesh_updates,lod_changes,groups,resident_mb,gc0,gc1,gc2,gc_pause_ms,recipes,gameupdate_max_ms,slow_phases");
+        csv.AppendLine(",mesh_updates,lod_changes,groups,resident_mb,gc0,gc1,gc2,gc_pause_ms,recipes,gameupdate_max_ms,booms,slow_phases");
         double ms(long ticks)=>ticks*1000.0/Stopwatch.Frequency;
         foreach(var r in rows)
         {
@@ -545,13 +577,15 @@ public sealed partial class Plugin
             for(int i=0;i<(int)Acc.Count;i++)csv.Append(',').Append(ms(r.Ticks[i]).ToString("F3",CultureInfo.InvariantCulture)).Append(',').Append(r.Calls[i]);
             csv.Append(',').Append(r.MeshUpdates).Append(',').Append(r.LodChanges).Append(',').Append(r.Groups).Append(',').Append((r.ResidentBytes/1048576.0).ToString("F1",CultureInfo.InvariantCulture))
                .Append(',').Append(r.Gc0).Append(',').Append(r.Gc1).Append(',').Append(r.Gc2).Append(',').Append(r.GcPauseMs.ToString("F3",CultureInfo.InvariantCulture)).Append(',').Append(r.Recipes)
-               .Append(',').Append(r.GameUpdateMaxMs.ToString("F3",CultureInfo.InvariantCulture)).Append(',').Append('"').Append(r.SlowPhases).Append('"').AppendLine();
+               .Append(',').Append(r.GameUpdateMaxMs.ToString("F3",CultureInfo.InvariantCulture)).Append(',').Append(r.Booms).Append(',').Append('"').Append(r.SlowPhases).Append('"').AppendLine();
         }
         File.WriteAllText(Path.Combine(reports,"flight-frames.csv"),csv.ToString());
         var buckets=new List<object>();string[] labels={"0","1-9","10-99","100-999","1000-4999","5000+"};
         for(int which=0;which<2;which++)for(int b=0;b<6;b++)buckets.Add(new{Call=which==0?"upload_voxel_mesh":"remove_world_mesh",IndexInUpdate=labels[b],Calls=bucketCalls[which,b],MeanUs=bucketCalls[which,b]==0?0:bucketTicks[which,b]*1e6/Stopwatch.Frequency/bucketCalls[which,b]});
         File.WriteAllText(Path.Combine(reports,"flight-phases.json"),JsonSerializer.Serialize(flightPhaseLegs,sweepJson));AllocationSampler.Leg=null;AllocationSampler.Write(reports);
         File.WriteAllText(Path.Combine(reports,"flight-native.json"),JsonSerializer.Serialize(buckets,sweepJson));
+        if(ExplosionsEnabled)WriteExplosions();
+        WriteConditions();WriteDrawDissection();
         if(expected=="Vulkan")File.WriteAllText(Path.Combine(reports,"vulkan-status.txt"),ClientPlugin.Diagnostics.VulkanDiagnostics.Report());
         File.WriteAllText(Path.Combine(reports,"result.json"),JsonSerializer.Serialize(new{SpectatorFlight=true,Frames=rows.Length,Backend=expected,Scope="Scripted spectator flight; per-present intervals with voxel work drained at each present. Renderer defaults kept."},sweepJson));
         finished=true;MySandboxGame.ExitThreadSafe();

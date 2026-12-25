@@ -4783,3 +4783,29 @@ general lighting/material milestone. The deferred list above remains open for
 later work, along with unrelated renderer-registry gaps such as voxel-debris
 drawing. General lighting/material acceptance is not a certification of every
 backend feature or every possible extension/driver configuration.
+
+## 2026-12-22: raisable point-light total
+
+The point-light total at Extreme is now a player setting (default 4096, up to
+32,768; `ResourceCaps.md`, user render limits). The frame's maxTileLights still
+follows stock quality and stays the per-tile stride, so tile buffers do not
+grow. The compute selection mask now covers 32,768 points (contract
+`StockDepthTiles-Ordered32768-3`), keeps ascending order, and stops each tile
+list at maxTileLights; the conservative list does the same. Lower qualities are
+unchanged. `WorldPassGpuTests` checks 8192 points at Extreme: GPU and
+conservative tiles give identical pixels, each equal to 4096 lights. Lights of
+intensity 1/8192 render nothing there, from stock's contribution cutoff, so the
+check uses unit intensity.
+
+## 2026-12-23: spotlight shadow maps go to the nearest lights
+
+With more shadow-casting spotlights in view than the limit, shadows blinked on
+and off. `SelectFrameLights` gave the maps to the first casters in query order,
+and that order changes as the view moves: incremental group culling swaps
+entries, and a group changes between cached, incremental and tree results.
+The old limit of 16 mostly hid it; the DX11 limit of 4 exposed it.
+`StockLightSelection.RankShadowCasters` now ranks casters as DX11's
+`MyShadows.SetVisibleLights` does: camera distance to the light's bounds, and on
+equal distance (0 inside the bounds) the light that had a map keeps it.
+`LightSelectionTests` checks the ranking against the installed comparer and that
+a shuffled query order leaves the shadowed set unchanged.

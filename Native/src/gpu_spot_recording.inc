@@ -5,6 +5,7 @@
 struct GpuSpotPlan {
     uint32_t light,view,overlay;VkCommandBuffer statics{},dynamics{};
     uint32_t static_draws{},dynamic_draws{};
+    SpotSplit split{};
 };
 std::vector<GpuSpotPlan> gpu_spot_plans;
 std::array<int32_t,64> gpu_spot_plan_of;gpu_spot_plan_of.fill(-1);
@@ -49,7 +50,7 @@ if(parallel_gpu_spots&&world.parallel_spots&&opaque_stock.ready&&opaque_referenc
         };
         auto record=[&](uint32_t k){critical_profile::Bind bind(critical.record_worker(8+k));critical_profile::Scope scope(critical_profile::SpotRecord,true);
             struct ResetCondition{~ResetCondition(){gpu_owner_condition=UINT32_MAX;}} reset;
-            for(size_t p=k;p<gpu_spot_plans.size();p+=workers){auto& plan=gpu_spot_plans[p];prepare_casters(plan.light,true);
+            for(size_t p=k;p<gpu_spot_plans.size();p+=workers){auto& plan=gpu_spot_plans[p];spot_split={};struct KeepSplit{GpuSpotPlan& plan;~KeepSplit(){plan.split=spot_split;}} keep{plan};prepare_casters(plan.light,true);
                 VkDescriptorSet shared_set=stock_set;
                 auto body=[&](bool dynamic){auto target=begin_secondary(k);
                     uint32_t view=dynamic?plan.overlay:plan.view;
@@ -74,5 +75,8 @@ if(parallel_gpu_spots&&world.parallel_spots&&opaque_stock.ready&&opaque_referenc
         if(failure)std::rethrow_exception(failure);world.spot_tasks=workers;
         cpu_lap("GPU spot execute");
     }
+    {SpotSplit total{};for(auto& plan:gpu_spot_plans){total.prepare_cycles+=plan.split.prepare_cycles;total.cpu_cycles+=plan.split.cpu_cycles;total.pass_cycles+=plan.split.pass_cycles;total.cpu_draws+=plan.split.cpu_draws;total.pass_draws+=plan.split.pass_draws;}
+        record_count("GPU spot prepare Mcycles",double(total.prepare_cycles)/1e6);record_count("GPU spot CPU caster Mcycles",double(total.cpu_cycles)/1e6);record_count("GPU spot pass Mcycles",double(total.pass_cycles)/1e6);
+        record_count("GPU spot CPU caster draws",double(total.cpu_draws));record_count("GPU spot pass draws",double(total.pass_draws));}
     record_count("GPU spot workers",double(workers));record_count("GPU spot plans",double(gpu_spot_plans.size()));
 }

@@ -17,6 +17,13 @@ public sealed class BackendConfiguration
     public bool InterpolateMotion { get; set; } = true;
     public bool ExclusiveFullscreen { get; set; }
     public AdvancedRenderingSettings AdvancedRendering { get; set; } = new AdvancedRenderingSettings();
+    // Vulkan render limits (RenderLimits); the defaults match DX11.
+    public int ParticleLimit { get; set; } = RenderLimits.DefaultParticles;
+    public int PointLightLimit { get; set; } = RenderLimits.DefaultPointLights;
+    public int ShadowedSpotLimit { get; set; } = RenderLimits.DefaultShadowedSpots;
+    // 1 once ShadowedSpotLimit has met the 4-spot default. Before it, 16 was both the default and the floor, so a stored 16
+    // was never a choice and moves to 4 on load; anything above 16 stays.
+    public int ShadowedSpotRevision { get; set; }
     public bool RecoveryRequired { get; set; }
     public long RetryGeneration { get; set; }
     public string LastFailure { get; set; } = "";
@@ -30,6 +37,7 @@ public sealed class BackendConfiguration
         RequestedBackend = RequestedBackend, EnableValidation = EnableValidation, ExclusiveFullscreen = ExclusiveFullscreen,
         RenderFrameRate = RenderFrameRate, InterpolateMotion = InterpolateMotion,
         AdvancedRendering = AdvancedRendering?.Copy() ?? new AdvancedRenderingSettings(),
+        ParticleLimit = ParticleLimit, PointLightLimit = PointLightLimit, ShadowedSpotLimit = ShadowedSpotLimit, ShadowedSpotRevision = ShadowedSpotRevision,
         RecoveryRequired = RecoveryRequired, RetryGeneration = RetryGeneration, LastFailure = LastFailure,
         UncleanExits = UncleanExits, RendererFaultSeen = RendererFaultSeen, RecoveryPromptPending = RecoveryPromptPending, FailureFingerprint = FailureFingerprint
     };
@@ -67,7 +75,7 @@ public sealed class BootstrapConfigStore
     public BackendConfiguration Load(out string warning)
     {
         warning = "";
-        if (!File.Exists(FilePath)) return new BackendConfiguration();
+        if (!File.Exists(FilePath)) return new BackendConfiguration { ShadowedSpotRevision = 1 };
         try
         {
             var readerSettings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = 1024 * 1024 };
@@ -77,6 +85,7 @@ public sealed class BootstrapConfigStore
                 var config = (BackendConfiguration)Serializer.Deserialize(reader) ?? new BackendConfiguration();
                 if (!Enum.IsDefined(typeof(RendererBackend), config.RequestedBackend)) throw new InvalidDataException("Unknown renderer.");
                 if (config.RetryGeneration < 0) config.RetryGeneration = 0;
+                if (config.ShadowedSpotRevision < 1) { if (config.ShadowedSpotLimit == 16) config.ShadowedSpotLimit = RenderLimits.DefaultShadowedSpots; config.ShadowedSpotRevision = 1; }
                 return config;
             }
         }

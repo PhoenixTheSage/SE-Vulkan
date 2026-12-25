@@ -188,6 +188,7 @@ namespace ClientPlugin.Rendering.Scene
         private struct SpotMemory { public Vector3D Position,Up; public Vector3 Direction; public float Range, Aperture; public bool Valid; }
         private readonly Dictionary<uint, SpotMemory> spotByOwner = new Dictionary<uint, SpotMemory>();
         private readonly ulong[] spotOwnerAt=new ulong[64];
+        private readonly List<VulkanLightComponent> shadowCasters=new List<VulkanLightComponent>();
 
         private sealed class MaterialOverride
         {
@@ -1302,9 +1303,20 @@ namespace ClientPlugin.Rendering.Scene
             frame.SpotActors.Clear();
             frame.Spots.Clear();
             frame.SpotStatic = frame.SpotDynamic = 0;
+            var limits=RenderLimitsState.Poll();frame.Limits=limits;
             var selected=SelectLights();
             Vector3D camera = Environment.CameraPosition;
-            var packets = new List<NativeLight>();var spotPackets=new List<NativeSpot>();int shadowed=0;
+            var packets=frame.LightScratch;var spotPackets=frame.SpotScratch;packets.Clear();spotPackets.Clear();
+            float shadowScale=Next.RenderSettings.User.ShadowQuality switch{
+                MyShadowsQuality.LOW=>Next.ShadowSettings.ReflectorShadowDistanceLow,
+                MyShadowsQuality.MEDIUM=>Next.ShadowSettings.ReflectorShadowDistanceMedium,
+                MyShadowsQuality.HIGH=>Next.ShadowSettings.ReflectorShadowDistanceHigh,
+                MyShadowsQuality.EXTREME=>Next.ShadowSettings.ReflectorShadowDistanceExtreme,
+                _=>0};
+            // The shadow maps go to the nearest casters, as on DX11, not to the first ones the query returned.
+            shadowCasters.Clear();
+            if(shadowScale>0)foreach(var light in selected.Spots)if(light.Data.CastShadows&&light.Data.SpotLightOn&&light.Data.SpotLight.Light.Range>0){light.ShadowDistance=light.Owner.CalculateCameraDistanceSquared();shadowCasters.Add(light);}
+            StockLightSelection.RankShadowCasters(shadowCasters,limits.ShadowedSpots);
             foreach (var light in selected.Spots)
             {
                 UpdateRenderLightData data = light.Data;
@@ -1314,30 +1326,24 @@ namespace ClientPlugin.Rendering.Scene
                     Vector3 color = data.SpotLight.Light.Color;
                     Vector3 direction = light.Owner.WorldMatrix.Forward;
                     if (direction.LengthSquared() > .00001f) direction.Normalize();
-                    var packet = new NativeLight { PositionRange = new[] { (float)position.X, (float)position.Y, (float)position.Z, data.SpotLight.Light.Range }, ColorIntensity = new[] { color.X, color.Y, color.Z, 1f }, DirectionCone = new[] { direction.X, direction.Y, direction.Z, data.SpotLight.ApertureCos }, Flags = 1 };
+                    var packet = frame.LightPacket(packets.Count);packet.Flags=1;Set4(packet.PositionRange,(float)position.X,(float)position.Y,(float)position.Z,data.SpotLight.Light.Range);Set4(packet.ColorIntensity,color.X,color.Y,color.Z,1f);Set4(packet.DirectionCone,direction.X,direction.Y,direction.Z,data.SpotLight.ApertureCos);
                     SetLightMaterial(ref packet, data.SpotLight.Light);
-                    float shadowScale=Next.RenderSettings.User.ShadowQuality switch{
-                        MyShadowsQuality.LOW=>Next.ShadowSettings.ReflectorShadowDistanceLow,
-                        MyShadowsQuality.MEDIUM=>Next.ShadowSettings.ReflectorShadowDistanceMedium,
-                        MyShadowsQuality.HIGH=>Next.ShadowSettings.ReflectorShadowDistanceHigh,
-                        MyShadowsQuality.EXTREME=>Next.ShadowSettings.ReflectorShadowDistanceExtreme,
-                        _=>0};
                     float shadowRange=shadowScale*data.SpotLight.Light.Range;
                     float far=Math.Max(shadowRange,1.5f);float angle=(float)(2*Math.Acos(MathHelper.Clamp(data.SpotLight.ApertureCos,.001f,.99999f)));
                     Vector3D up=light.Owner.WorldMatrix.Up;if(Math.Abs(Vector3D.Dot(up,direction))>.99)up=Math.Abs(direction.Y)>.99?Vector3D.Right:Vector3D.Up;
                     MatrixD projection=MatrixD.CreateLookAt(position,position+direction,up)*(MatrixD)Matrix.CreatePerspectiveFieldOfView(angle,1,.5f,far);
-                    bool casts=data.CastShadows && shadowRange>0 && shadowed<16;if(casts)shadowed++;
+                    bool casts=data.CastShadows && shadowRange>0 && light.LastSpotShadowIndex<limits.ShadowedSpots;
                     int lightIndex=packets.Count;
                     if(casts){frame.Spots.Add(new LiveSpot{Position=light.Position,Range=far,Cone=data.SpotLight.ApertureCos,Direction=direction,Index=lightIndex,WorldProjection=MatrixD.CreateTranslation(-camera)*projection});if(SpotChanged(light.Owner.ID,lightIndex,light.Position,direction,up,far,data.SpotLight.ApertureCos))frame.SpotStatic|=1UL<<(lightIndex);}
                     frame.SpotActors[(uint)packets.Count]=light.Owner.ID;
-                    spotPackets.Add(new NativeSpot{Light=(uint)packets.Count,Flags=casts?1u:0u,Cookie=TextureCache.GetTexture(data.ReflectorTexture,true),Projection=NativeBackend.MatrixValues(projection)});
+                    var spot=frame.SpotPacket(spotPackets.Count);spot.Light=(uint)packets.Count;spot.Flags=casts?1u:0u;spot.Cookie=TextureCache.GetTexture(data.ReflectorTexture,true);NativeBackend.MatrixValues(projection,spot.Projection);spotPackets.Add(spot);
                     packets.Add(packet);
                 }
                 if (spotPackets.Count >= 32) break;
             }
             // Independent stock budgets. Spots precede points so their identities
             // remain in the existing 64-slot shadow redraw/exclusion mask.
-            uint pointBudget=WorldConstants.PointLightCapacity(Next.RenderSettings.User.LightsQuality);int pointCount=0;
+            int pointBudget=limits.PointLightBudget(Next.RenderSettings.User.LightsQuality);int pointCount=0;
             foreach(var light in selected.Points){
                 var data=light.Data;Vector3D position=light.Position-camera;
                 if (data.PointLightOn && pointCount < pointBudget && data.PointLight.Range > 0)
@@ -1345,7 +1351,7 @@ namespace ClientPlugin.Rendering.Scene
                     Vector3 color = data.PointLight.Color;
                     Vector3D pointPosition = position + data.PointOffset * light.Owner.WorldMatrix.Forward;
                     // MyLight already multiplies the linear layout color by PointIntensity.
-                    var packet = new NativeLight { PositionRange = new[] { (float)pointPosition.X, (float)pointPosition.Y, (float)pointPosition.Z, data.PointLight.Range }, ColorIntensity = new[] { color.X, color.Y, color.Z, 1f }, DirectionCone = new float[4] };
+                    var packet = frame.LightPacket(packets.Count);Set4(packet.PositionRange,(float)pointPosition.X,(float)pointPosition.Y,(float)pointPosition.Z,data.PointLight.Range);Set4(packet.ColorIntensity,color.X,color.Y,color.Z,1f);Set4(packet.DirectionCone,0,0,0,0);
                     SetLightMaterial(ref packet, data.PointLight);
                     packets.Add(packet);pointCount++;
                 }
@@ -1353,8 +1359,9 @@ namespace ClientPlugin.Rendering.Scene
             }
             ulong activeShadowSlots=0;foreach(var spot in frame.Spots)activeShadowSlots|=1UL<<spot.Index;
             for(int i=0;i<spotOwnerAt.Length;i++)if((activeShadowSlots&(1UL<<i))==0)spotOwnerAt[i]=0;
-            frame.Lights=packets.ToArray();frame.SpotPackets=spotPackets.ToArray();
+            frame.Publish(packets,spotPackets);
         }
+        static void Set4(float[] target,float x,float y,float z,float w){target[0]=x;target[1]=y;target[2]=z;target[3]=w;}
 
         [StructLayout(LayoutKind.Explicit)]
         private struct FloatEncoding
@@ -1372,11 +1379,13 @@ namespace ClientPlugin.Rendering.Scene
             packet.Reserved2 = new FloatEncoding { Value = layout.GlossFactor }.Bits;
         }
 
-        private sealed partial class VulkanLightComponent : MyLightComponent
+        private sealed partial class VulkanLightComponent : MyLightComponent, StockLightSelection.IShadowCaster
         {
             private readonly VulkanScene scene;
             public VulkanLightComponent(VulkanScene scene) { this.scene = scene;FlareId=++scene.nextFlareId; }
             public readonly ulong FlareId;
+            public float ShadowDistance { get; set; } // set when the frame collects its casters
+            public int LastSpotShadowIndex { get; set; } = int.MaxValue;
             // Bumped by UpdateData, the only writer of Data and EffectiveData (the light snapshot copies on change).
             public uint DataRevision;
             public Vector3D Position => Owner.WorldMatrix.Translation;

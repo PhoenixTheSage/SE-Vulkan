@@ -166,6 +166,13 @@ public static class RendererCpuProfiler
             var row=RowFor(completedSequence);return Describe(row.Phases,1,row.Sequence,row.Owner,row.Overhead);
         }
     }
+    // One retained frame by sequence (its lanes so far), or null once it left the 16-frame ring. The explosion lane reads
+    // the build lane a slow frame waited on (sequence-1) and the launch lane behind it (sequence-2).
+    public static Snapshot CaptureSequence(long sequence)
+    {
+        if(!Enabled||sequence<=0)return null;
+        lock(gate){var row=rows[sequence%RetainedFrames];return row.Sequence!=sequence?null:Describe(row.Phases,1,row.Sequence,row.Owner,row.Overhead);}
+    }
     static Snapshot Describe(Counter[] values,long frames,long lastSequence,uint thread,long overhead)
     {
         var rows=new Row[values.Length];
@@ -252,8 +259,16 @@ public static class RendererCpuProfiler
             return new MessageSnapshot{Enabled=true,Frames=frames,SpikeFrames=messageSpikeFrames,SpikeThresholdMs=MessageSpikeMs,Rows=rows.ToArray()};
         }
         public Snapshot Capture(){lock(gate)return Describe(totals,frames,lastSequence,thread,overhead);}
-        public TailSnapshot CaptureTails(){lock(gate)return CaptureTailsLocked();}
-        TailSnapshot CaptureTailsLocked()
+        // Sorting every phase's samples takes tens of ms, and the render thread takes this gate for every frame it
+        // accepts: held for the sort, it stalled the frame after each benchmark window closed (25-39 ms on the explosion
+        // lane). Samples below sampleCount are written once until Reset bumps revision, so sort them unlocked and
+        // repeat under the gate only if a Reset came in between.
+        public TailSnapshot CaptureTails(){
+            int count;long dropCount,rev;lock(gate){count=sampleCount;dropCount=dropped;rev=revision;}
+            var snapshot=CaptureTailsFrom(count,dropCount);
+            lock(gate)return revision==rev?snapshot:CaptureTailsFrom(sampleCount,dropped);
+        }
+        TailSnapshot CaptureTailsFrom(int sampleCount,long dropped)
         {
             if(!Enabled||sampleCount==0)return new TailSnapshot{Enabled=Enabled,Frames=0,DroppedSamples=dropped,Rows=Array.Empty<TailRow>(),Slowest=Array.Empty<SlowFrame>()};
             var order=new int[sampleCount];for(int i=0;i<order.Length;i++)order[i]=i;

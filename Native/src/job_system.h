@@ -36,6 +36,10 @@ namespace sevk_jobs {
 // keeps the default; "above" and "highest" raise it. SE runs DX11's render
 // jobs on its Highest-priority VeryHigh worker array.
 inline int worker_os_priority(){const char* value=std::getenv("SE_VULKAN_JOB_PRIORITY");if(!value)return 0;std::string v(value);return v=="highest"?2:v=="above"?1:0;}
+// OS priority for the recording stage (SE_VULKAN_STAGE_PRIORITY): unset or "normal" keeps the default; "above" and
+// "highest" raise it. The render thread waits for each recording (EndUploads), and in combat the game's physics
+// workers compete for the cores (Docs/Performance-2026-12-22-ExplosionStall.md).
+inline int stage_os_priority(){const char* value=std::getenv("SE_VULKAN_STAGE_PRIORITY");if(!value)return 0;std::string v(value);return v=="highest"?2:v=="above"?1:0;}
 inline void raise_worker_priority(std::thread& thread,int priority){
 #ifdef _WIN32
     if(priority>0)SetThreadPriority(thread.native_handle(),priority);
@@ -221,6 +225,7 @@ public:
     Stage(){thread=std::thread([this]{worker();});shared().stage_started();}
     Stage(const Stage&)=delete;Stage& operator=(const Stage&)=delete;
     void place(const char* env,int fallback=-1){place_thread(thread,env,fallback);}
+    void raise(int priority){raise_worker_priority(thread,priority);}
     ~Stage(){{std::lock_guard lock(mutex);stopping=true;}ready.notify_all();if(thread.joinable())thread.join();shared().stage_stopped();}
     bool pending(){std::lock_guard lock(mutex);return busy;}
     void start(std::function<void()> fn){

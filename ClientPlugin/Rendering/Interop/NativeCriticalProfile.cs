@@ -22,6 +22,7 @@ namespace ClientPlugin.Rendering.Interop;
         return new{Enabled=Enabled!=0,Stride,BegunFrames=Begun-first.Begun,CompletedFrames=Completed-first.Completed,SelectedFrames=Selected-first.Selected,CounterReadMs=(CounterOverheadNs-first.CounterOverheadNs)/1e6/samples,Rows=rows,Scope="Sampled completed frames; inclusive scopes. Worker sums are not frame critical path. API buckets include loader/layers/driver work, not driver alone. Phase CPU milliseconds are withheld: Windows thread time aliases these short sampled scopes. Whole-frame CPU aggregation is provided by the managed profiler. Cycles are not converted to time. PresentAPI runs on its existing async worker; completed-present telemetry owns that timing."};
     }
 }
+[StructLayout(LayoutKind.Sequential,Pack=8)]public unsafe struct NativeSlowRecording {public ulong Id,EndNs;public fixed ulong WallNs[22];public fixed ulong Cycles[22];}
 [StructLayout(LayoutKind.Sequential,Pack=8)]public struct NativeRayProfileState {public uint Size,AbiVersion,Supported,RayQuery,MaxPrimitives,MaxInstances,ShaderReady,Refused;public ulong Builds,Dispatches;}
 public sealed partial class NativeBackend {
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]delegate int CriticalBeginFn(IntPtr ctx,uint stride);
@@ -30,6 +31,11 @@ public sealed partial class NativeBackend {
     CriticalBeginFn criticalBegin;CriticalGetFn criticalGet;CriticalRayFn criticalRay;
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]delegate int CriticalStageFn(IntPtr ctx,uint operation,uint stride,ref ulong ticket);
     CriticalStageFn criticalStage;
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]delegate int CriticalSlowFn(IntPtr ctx,[Out]NativeSlowRecording[] records,uint capacity,out uint written);
+    CriticalSlowFn criticalSlow;
+    /// <summary>Recordings over SE_VULKAN_SLOW_RECORD_US since the last call (diagnostic; needs SE_VULKAN_CRITICAL_PROFILE=1).</summary>
+    public NativeSlowRecording[] TakeSlowRecordings(){criticalSlow??=PassFunction<CriticalSlowFn>("sevk_critical_slow_recordings");var buffer=new NativeSlowRecording[4096];
+        Check(criticalSlow(context,buffer,(uint)buffer.Length,out uint written),context);Array.Resize(ref buffer,(int)written);return buffer;}
     void CriticalStage(uint operation,uint stride,ref ulong ticket){
         criticalStage??=PassFunction<CriticalStageFn>("sevk_critical_stage");
         Check(criticalStage(context,operation,stride,ref ticket),context);

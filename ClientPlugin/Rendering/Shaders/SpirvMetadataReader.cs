@@ -150,7 +150,11 @@ public static class SpirvMetadataReader
                 // DXC keeps its reflected logical name on the live counter.
                 if (descriptor.RegisterClass == 'c' && descriptor.CounterFor == null && descriptor.Name.StartsWith("counter.var.", StringComparison.Ordinal)) descriptor.CounterFor = descriptor.Name.Substring("counter.var.".Length);
                 if (descriptor.RegisterClass == 'c' && descriptor.CounterFor == null) throw new InvalidDataException("A reserved counter descriptor has no source UAV owner.");
-                if (metadata.Descriptors.Any(d => d.Set == descriptor.Set && d.Binding == descriptor.Binding))
+                // Two runtime arrays of sampled images may alias one binding: they are one descriptor array read as
+                // different component counts (the GPU opaque stock adapter's colour and mask views at binding 132).
+                var alias = metadata.Descriptors.FirstOrDefault(d => d.Set == descriptor.Set && d.Binding == descriptor.Binding);
+                if (alias != null && alias.DescriptorType == "SampledImage" && descriptor.DescriptorType == "SampledImage" && alias.RuntimeArray && descriptor.RuntimeArray) continue;
+                if (alias != null)
                     throw new InvalidDataException("Overlapping descriptor binding: set " + descriptor.Set + ", binding " + descriptor.Binding + " (" + metadata.Descriptors.First(d => d.Set == descriptor.Set && d.Binding == descriptor.Binding).Name + " / " + descriptor.Name + ").");
                 metadata.Descriptors.Add(descriptor);
             }

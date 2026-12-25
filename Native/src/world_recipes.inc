@@ -51,9 +51,19 @@ WorldRecipe make_world_recipe(const SevkWorldRecipe& source,bool in_scene=false)
     validate_world_recipe(r); // Validate before publishing a handle or consuming a reusable slot.
     return r;
 }
+// Resident voxel cells register one recipe per cell part. Voxel quality EXTREME ("Photo mode") at a planet kept
+// about 19,000 cells resident, which passed the old 65,536-slot cap with no leak involved. Handles carry index + 1 in
+// 32 bits and the table and its briefs grow on demand, so the cap only bounds a runaway.
+static constexpr size_t max_world_recipes=size_t(1)<<20;
+// Cell draws (resident voxel and OLD) one queued frame may emit, after the managed draws (themselves capped at 65,536 by
+// the queue ABI). Photo mode at a planet emitted about 145,000 voxel part draws a frame (39,724 visible cells), past the
+// old 65,536 guard. Nothing on the GPU is sized by this: per-draw object, command and resident buffers grow with the
+// frame, materials use cached per-material sets, and object offsets have their own 256 MiB / 24-bit checks. Each draw
+// names a live recipe, so the recipe cap bounds it too.
+static constexpr size_t max_frame_draws=max_world_recipes;
 uint64_t publish_world_recipe(WorldRecipe&& r){
     uint32_t index;
-    if(world.free_recipes.empty()){if(world.recipes.size()>=65536)throw std::runtime_error("world recipe table exceeds65536 live/retired slots");index=uint32_t(world.recipes.size());world.recipes.emplace_back();}
+    if(world.free_recipes.empty()){if(world.recipes.size()>=max_world_recipes)throw std::runtime_error("world recipe table exceeds "+std::to_string(max_world_recipes)+" live/retired slots ("+std::to_string(world.recipe_live)+" live)");index=uint32_t(world.recipes.size());world.recipes.emplace_back();}
     else {index=world.free_recipes.back();world.free_recipes.pop_back();}
     r.index=index;r.generation=++recipe_generation;if(!r.generation)r.generation=++recipe_generation;
     world.recipes[index]=std::move(r);update_recipe_dependencies(world.recipes[index]);brief_recipe(world.recipes[index]);++world.recipe_live;++world.recipe_registered;

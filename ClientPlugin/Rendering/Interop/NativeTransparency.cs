@@ -32,11 +32,17 @@ public sealed partial class NativeBackend
         if(oldDecalDistanceSquared.HasValue && (float.IsNaN(oldDecalDistanceSquared.Value)||oldDecalDistanceSquared.Value<0))throw new ArgumentException("Invalid old glass decal distance.");
         E.GlassPackets.Add((new WorldPacket{Pipeline=type,Mesh=mesh,Color=color,Normal=normal,Constants=objects,Instances=instances,Count=count,Flags=(triangleFaceCulling?1u:0u)|(oldDecalDistanceSquared.HasValue?2u:0u)},(byte[])material.Clone(),oldDecalDistanceSquared));
     }
+    // Per-frame transparency buffers, reused: QueueTransparency runs only inside QueueWorld (one thread at a time), and
+    // native copies what it is given. Arrays grow to the exact count, so every entry the marshaller converts was filled
+    // by some frame (none has a null ByValArray field); native reads only `count`.
+    uint[] glassDepthFlags=Array.Empty<uint>();readonly List<int> glassOld=new();Comparison<int> glassOldOrder;
+    NativeTransparentDraw[] glassDraws=Array.Empty<NativeTransparentDraw>();NativeBillboardDraw[] billboardDraws=Array.Empty<NativeBillboardDraw>();readonly List<GCHandle> glassPins=new();
     private uint[] GlassDecalDepthFlags()
     {
-        var flags=new uint[E.GlassPackets.Count];var old=new List<int>();
+        if(glassDepthFlags.Length<E.GlassPackets.Count)glassDepthFlags=new uint[Math.Max(E.GlassPackets.Count,glassDepthFlags.Length*2)];
+        var flags=glassDepthFlags;Array.Clear(flags,0,E.GlassPackets.Count);var old=glassOld;old.Clear();
         for(int i=0;i<E.GlassPackets.Count;i++)if(E.GlassPackets[i].OldDecalDistance is float distance && distance<10000)old.Add(i);
-        old.Sort((a,b)=>E.GlassPackets[a].OldDecalDistance.Value.CompareTo(E.GlassPackets[b].OldDecalDistance.Value));
+        old.Sort(glassOldOrder??=(a,b)=>E.GlassPackets[a].OldDecalDistance.Value.CompareTo(E.GlassPackets[b].OldDecalDistance.Value));
         int below=0;while(below<old.Count&&E.GlassPackets[old[below]].OldDecalDistance.Value<2.25f)below++;
         int far=old.Count-below;
         // Installed MyTransparentModelRenderer.RenderDepthOnly loops j=below;
@@ -49,14 +55,14 @@ public sealed partial class NativeBackend
     public List<NativeBillboardDraw> BillboardPackets=>E.BillboardPackets;
     private void QueueTransparency()
     {
-        var pins=new List<GCHandle>();IntPtr Pin(byte[] data){var p=GCHandle.Alloc(data,GCHandleType.Pinned);pins.Add(p);return p.AddrOfPinnedObject();}
+        var pins=glassPins;pins.Clear();IntPtr Pin(byte[] data){var p=GCHandle.Alloc(data,GCHandleType.Pinned);pins.Add(p);return p.AddrOfPinnedObject();}
         try{
-            NativeTransparentDraw[] draws;
+            NativeTransparentDraw[] draws;int drawCount=E.GlassPackets.Count;
             using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.TransparencyPack)){
-                var depthFlags=GlassDecalDepthFlags();draws=new NativeTransparentDraw[E.GlassPackets.Count];for(int i=0;i<draws.Length;++i){var p=E.GlassPackets[i];if(p.Geometry.Constants==null || p.Geometry.Instances!=null && p.Geometry.Instances.LongLength!=p.Geometry.Count*64L)throw new ArgumentException("Invalid copied glass geometry.");draws[i]=new NativeTransparentDraw{Geometry=new NativeWorldDraw{Size=(uint)Marshal.SizeOf(typeof(NativeTransparentDraw)),Pipeline=p.Geometry.Pipeline,Count=p.Geometry.Count,Mesh=p.Geometry.Mesh,Color=p.Geometry.Color,Normal=p.Geometry.Normal,Flags=p.Geometry.Flags|depthFlags[i],Constants=Pin(p.Geometry.Constants),ConstantBytes=(uint)p.Geometry.Constants.Length,Instances=p.Geometry.Instances==null?IntPtr.Zero:Pin(p.Geometry.Instances)},Material=p.Material};}
+                var depthFlags=GlassDecalDepthFlags();if(glassDraws.Length<drawCount)glassDraws=new NativeTransparentDraw[drawCount];draws=glassDraws;for(int i=0;i<drawCount;++i){var p=E.GlassPackets[i];if(p.Geometry.Constants==null || p.Geometry.Instances!=null && p.Geometry.Instances.LongLength!=p.Geometry.Count*64L)throw new ArgumentException("Invalid copied glass geometry.");draws[i]=new NativeTransparentDraw{Geometry=new NativeWorldDraw{Size=(uint)Marshal.SizeOf(typeof(NativeTransparentDraw)),Pipeline=p.Geometry.Pipeline,Count=p.Geometry.Count,Mesh=p.Geometry.Mesh,Color=p.Geometry.Color,Normal=p.Geometry.Normal,Flags=p.Geometry.Flags|depthFlags[i],Constants=Pin(p.Geometry.Constants),ConstantBytes=(uint)p.Geometry.Constants.Length,Instances=p.Geometry.Instances==null?IntPtr.Zero:Pin(p.Geometry.Instances)},Material=p.Material};}
             }
-            using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.NativeTransparencyQueue))Check(TransparencyApi.Queue(context,draws,(uint)draws.Length),context);
-            using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.NativeBillboardQueue))Check(TransparencyApi.Billboards(context,BillboardPackets.ToArray(),(uint)BillboardPackets.Count),context);
+            using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.NativeTransparencyQueue))Check(TransparencyApi.Queue(context,draws,(uint)drawCount),context);
+            using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.NativeBillboardQueue)){int count=BillboardPackets.Count;if(billboardDraws.Length<count)billboardDraws=new NativeBillboardDraw[count];BillboardPackets.CopyTo(billboardDraws);Check(TransparencyApi.Billboards(context,billboardDraws,(uint)count),context);}
         }finally{foreach(var p in pins)p.Free();}
     }
     private void ClearTransparencyPackets(){E.GlassPackets.Clear();BillboardPackets.Clear();if(WorldReady){Check(TransparencyApi.Queue(context,null,0),context);Check(TransparencyApi.Billboards(context,null,0),context);}}

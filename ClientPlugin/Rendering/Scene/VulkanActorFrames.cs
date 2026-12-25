@@ -22,6 +22,10 @@ public sealed partial class VulkanScene
         public BoundingBoxD Bounds;
         // The nearest root ancestor (occlusion group key), or null.
         public MyActor GroupRoot;
+        // GroupRoot's ID, read when the frame was refreshed. Build reads this, never GroupRoot.ID: a frame copied
+        // forward (CopyFrom) can outlive its root, and a destroyed MyActor throws from ID (its ID tracker is null).
+        // Rocket damage that destroyed a grid's root crashed Build in GpuRootCovers this way.
+        public uint GroupRootId;
         // This actor's pose relative to GroupRoot: the product of the game's relative transforms up the parent chain
         // (the game composes child worlds the same way), valid only when every link has a valid relative transform.
         public MatrixD RootRelative;public float RootScale;public bool RootValid;
@@ -33,7 +37,7 @@ public sealed partial class VulkanScene
         public void CopyFrom(ActorFrame source)
         {
             World=source.World;WorldIndex=source.WorldIndex;ForwardScale=source.ForwardScale;LocalAabb=source.LocalAabb;HasLocalAabb=source.HasLocalAabb;
-            HasParent=source.HasParent;Visible=source.Visible;Destroyed=source.Destroyed;Bounds=source.Bounds;GroupRoot=source.GroupRoot;
+            HasParent=source.HasParent;Visible=source.Visible;Destroyed=source.Destroyed;Bounds=source.Bounds;GroupRoot=source.GroupRoot;GroupRootId=source.GroupRootId;
             RootRelative=source.RootRelative;RootScale=source.RootScale;RootValid=source.RootValid;
         }
         // MyActor.CalculateCameraDistanceSquared for a parented actor.
@@ -78,7 +82,7 @@ public sealed partial class VulkanScene
             frame.HasParent=actor.Parent!=null;
         }
         frame.Visible=IsVisible(actor);
-        frame.GroupRoot=GroupRootOf(actor);
+        frame.GroupRoot=GroupRootOf(actor);frame.GroupRootId=frame.GroupRoot?.ID??0;
         frame.RootValid=!frame.Destroyed&&frame.GroupRoot!=null&&RootRelativeOf(actor,frame.GroupRoot,out frame.RootRelative,out frame.RootScale);
         frame.Bounds=data.Bounds;
     }
@@ -90,7 +94,7 @@ public sealed partial class VulkanScene
         }
         return true;
     }
-    static MyActor GroupRootOf(MyActor actor){if(actor.IsDestroyed)return null;for(IMyActor node=actor.Parent;node!=null;node=node.Parent)if(node is MyActor root&&root.IsRoot())return root;return null;}
+    static MyActor GroupRootOf(MyActor actor){if(actor.IsDestroyed)return null;for(IMyActor node=actor.Parent;node!=null;node=node.Parent)if(node is MyActor root&&root.IsRoot())return root.IsDestroyed?null:root;return null;}
     void LatchActorFrames(){launchParity=buildParity;buildParity=applyParity;applyParity=(applyParity+1)%ActorFrameSlots;}
     public static bool FramePacketVerifyEnabled=System.Environment.GetEnvironmentVariable("SE_VULKAN_FRAME_PACKET_VERIFY")=="1";
     public long FramePacketChecks{get;private set;}

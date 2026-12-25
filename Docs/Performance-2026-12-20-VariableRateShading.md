@@ -69,4 +69,5 @@ Pertam-Orbit planet-1500, `-ProductRenderingDefaults -Uncapped`, 1920x1080, four
 - **Pack voxel owners:** coarsened by pipeline id, with no opt-out. Filed on Anomaly as a `ShadingRate` manifest capability.
 - **Other passes:** only the voxel G-buffer uses the rate image. Lighting, HBAO, volumetrics and clouds are fullscreen passes that would need their own opt-in. Filed on Anomaly as a shared read of the rate image.
 - **No reprojection:** rates lag one frame.
+- **Upscalers (2026-12-23):** paused while DLSS, FSR or a registered upscaler renders below output size. A 2x2 tile doubles the texture derivatives, so it samples one mip coarser and cancels the upscaler's `log2(render/output)` bias; the sign-off above was at native resolution only. `Tests/VoxelGpuTests/MipDetailChecks.cs` measures the sampled mip.
 - **DX11:** has no shading-rate control; it stays full rate.

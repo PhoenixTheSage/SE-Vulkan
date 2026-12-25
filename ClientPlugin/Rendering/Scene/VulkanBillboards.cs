@@ -246,10 +246,10 @@ namespace ClientPlugin.Rendering.Scene
                     V(0,a,uv0);V(1,b,new Vector2(uv1.X,uv0.Y));V(2,c,uv1);V(3,d,new Vector2(uv0.X,uv1.Y));
                 }
                 var data=new byte[48];Vector4 color=billboard.Color;color.X*=billboard.ColorIntensity;color.Y*=billboard.ColorIntensity;color.Z*=billboard.ColorIntensity;
-                Buffer.BlockCopy(new[]{color.X,color.Y,color.Z,color.W},0,data,0,16);Buffer.BlockCopy(BitConverter.GetBytes(billboard.CustomViewProjection),0,data,16,4);
+                PutFloat(data,0,color.X);PutFloat(data,4,color.Y);PutFloat(data,8,color.Z);PutFloat(data,12,color.W);PutInt(data,16,billboard.CustomViewProjection);
                 Vector3 normal=(Vector3)Vector3D.Cross(b-a,d-a);if(normal.LengthSquared()>1e-10f)normal.Normalize();
                 if (triangle != null) normal = triangle.Normal0;
-                Buffer.BlockCopy(new[]{billboard.Reflectivity,material.AlphaSaturation,billboard.AlphaCutout,normal.X,normal.Y,normal.Z,billboard.SoftParticleDistanceScale*material.SoftParticleDistanceScale},0,data,20,28);
+                PutFloat(data,20,billboard.Reflectivity);PutFloat(data,24,material.AlphaSaturation);PutFloat(data,28,billboard.AlphaCutout);PutFloat(data,32,normal.X);PutFloat(data,36,normal.Y);PutFloat(data,40,normal.Z);PutFloat(data,44,billboard.SoftParticleDistanceScale*material.SoftParticleDistanceScale);
                 // 32: Keen's emissive producer signal (ColorIntensity > 1), which HdrRender lifts by LdrIntensity under HDR.
                 uint flags=(material.CanBeAffectedByOtherLights?1u:0u)|(material.SoftParticleDistanceScale>0?2u:0u)|(material.AlphaCutout?4u:0u)|(billboard.ColorIntensity>1f?32u:0u);
                 uint bucket=billboard.BlendType==MyBillboard.BlendTypeEnum.Standard?1u:billboard.BlendType==MyBillboard.BlendTypeEnum.AdditiveBottom?0u:billboard.BlendType==MyBillboard.BlendTypeEnum.AdditiveTop?2u:billboard.BlendType==MyBillboard.BlendTypeEnum.LDR?3u:4u;
@@ -259,6 +259,10 @@ namespace ClientPlugin.Rendering.Scene
             }
         }
 
+        // In-place little-endian writes: the packet's float[4]/float[7]/GetBytes temporaries were three of its five
+        // allocations, per billboard per frame (Docs/Performance-2026-12-22-ExplosionStall.md).
+        private static unsafe void PutFloat(byte[] data, int at, float value) { fixed (byte* p = &data[at]) *(float*)p = value; }
+        private static unsafe void PutInt(byte[] data, int at, int value) { fixed (byte* p = &data[at]) *(int*)p = value; }
         private static bool SamePackets(List<NativeBillboardDraw> a, List<NativeBillboardDraw> b)
         {
             if (a.Count != b.Count) return false;

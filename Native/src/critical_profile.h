@@ -6,6 +6,9 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
+#include <cstdlib>
+#include <algorithm>
 #include <stdexcept>
 #ifdef _WIN32
 #include <windows.h>
@@ -52,6 +55,9 @@ class State {
     std::unordered_map<uint64_t,Ticket> pending;
     Ticket recording;
     SevkCriticalProfile totals{sizeof(SevkCriticalProfile),SEVK_ABI_VERSION};
+    // Slow recordings (diagnostic): the explosion lane matches them to slow frames by time.
+    std::vector<SevkSlowRecording> slow;
+    uint64_t slow_threshold_ns=[]{const char* v=std::getenv("SE_VULKAN_SLOW_RECORD_US");return uint64_t(v?std::atoll(v):4000)*1000ull;}();
     void attach(const Ticket& t){attachment={this,t.id,t.sample.get()};lane=t.sample?&t.sample->scene:nullptr;}
 public:
     uint64_t begin(uint32_t stride){
@@ -100,11 +106,20 @@ public:
                     }
                 };
                 add(f->scene);add(f->record);for(auto& worker:f->workers)add(worker);
+                if(f->record.rows[RecordOwner].wall_ns>=slow_threshold_ns&&slow.size()<4096){
+                    SevkSlowRecording s{};s.id=recording.id;s.end_ns=clock();
+                    auto sum=[&](const Lane& l){for(uint32_t i=0;i<SEVK_CRITICAL_ROWS;i++){s.wall_ns[i]+=l.rows[i].wall_ns;s.cycles[i]+=l.rows[i].cycles;}};
+                    // The owner lane only: it is the critical path. Worker rows run in parallel with it, so summing
+                    // them counted parallel spot and cascade recording up to four times over.
+                    sum(f->record);slow.push_back(s);
+                }
             }
         }
         recording={};
     }
     SevkCriticalProfile snapshot()const{std::lock_guard lock(mutex);return totals;}
+    uint32_t take_slow(SevkSlowRecording* out,uint32_t capacity){std::lock_guard lock(mutex);uint32_t n=uint32_t(std::min<size_t>(capacity,slow.size()));
+        std::copy(slow.begin(),slow.begin()+n,out);slow.erase(slow.begin(),slow.begin()+n);return n;}
 };
 struct Finish {State& state;bool submitted{};~Finish(){state.finish(submitted);}};
 }

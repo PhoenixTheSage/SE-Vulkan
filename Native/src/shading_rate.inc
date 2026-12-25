@@ -4,7 +4,8 @@
 // pass turns this frame's HDR scene into a rate image (shading_rate_cs); the next frame's GBuffer pass attaches it. Only the
 // voxel GBuffer pipelines take the attachment rate (combiner REPLACE); every other pipeline keeps full rate (no rate state:
 // 1x1, KEEP), and every world pipeline carries the attachment-compatibility flag dynamic rendering requires. DX11 has no
-// shading-rate control.
+// shading-rate control. While an upscaler renders below output size (shading_rate.upscaled, set per frame by
+// update_mip_bias) no rate image is built or attached: 2x2 shading would undo the upscaler's texture detail.
 void init_shading_rate(){
     if(shading_rate.pipeline||!shading_rate.supported)return;
     const bool wave=wave_compute.wave&&wave_compute.fp16;auto path=std::filesystem::path(shader_directory)/(wave?"shading_rate_cs_wave.spv":"shading_rate_cs.spv");std::ifstream f(path,std::ios::binary|std::ios::ate);
@@ -36,7 +37,7 @@ void init_shading_rate(){
 }
 // The rate image for this frame's GBuffer pass, or null (off, not built yet, or built for another extent).
 const VkRenderingFragmentShadingRateAttachmentInfoKHR* shading_rate_attachment(){
-    if(!shading_rate.enabled||!shading_rate.ready||!shading_rate.image.view||shading_rate.width!=extent.width||shading_rate.height!=extent.height)return nullptr;
+    if(!shading_rate.enabled||shading_rate.upscaled||!shading_rate.ready||!shading_rate.image.view||shading_rate.width!=extent.width||shading_rate.height!=extent.height)return nullptr;
     shading_rate.info=VkRenderingFragmentShadingRateAttachmentInfoKHR{VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR};
     shading_rate.info.imageView=shading_rate.image.view;shading_rate.info.imageLayout=VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR;
     shading_rate.info.shadingRateAttachmentTexelSize={shading_rate.texel,shading_rate.texel};++shading_rate.stats.attached_frames;return &shading_rate.info;
@@ -44,6 +45,7 @@ const VkRenderingFragmentShadingRateAttachmentInfoKHR* shading_rate_attachment()
 // Builds the next frame's rate image from world.hdr (SHADER_READ_ONLY, opaque scene lit and composited).
 void build_shading_rate(VkCommandBuffer cmd){
     if(!shading_rate.enabled||!world.hdr.view||!extent.width||!extent.height)return;
+    if(shading_rate.upscaled){shading_rate.ready=false;return;} // rates from before the upscaler are stale afterwards
     // A missing or changed shader turns the feature off for the session instead of failing the frame.
     try{init_shading_rate();}catch(const std::exception& e){std::fprintf(stderr,"Variable-rate shading disabled: %s\n",e.what());cleanup_shading_rate();shading_rate.enabled=false;return;}
     // Completed tile counts from this slot's previous use (its fence has signalled).

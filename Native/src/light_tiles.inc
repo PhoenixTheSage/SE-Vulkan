@@ -52,6 +52,6 @@ void sample_light_tiles(uint32_t index){
     auto started=std::chrono::steady_clock::now();
     check(vmaInvalidateAllocation(allocator,slot.light_tile_readback.memory,0,uint64_t(slot.tile_count)*4),"invalidate completed light tile counts");
     uint64_t sum=0;const auto* counts=static_cast<const uint32_t*>(slot.light_tile_readback.mapped);
-    for(uint32_t i=0;i<slot.tile_count;++i){if(counts[i]>slot.tile_points)throw std::runtime_error("GPU tile list exceeds point budget");sum+=counts[i];}
-    light_tiles.stats.have_result=1;light_tiles.stats.completed_frame=slot.tile_frame;light_tiles.stats.assignments=sum;light_tiles.stats.full_assignments=uint64_t(slot.tile_count)*slot.tile_points;light_tiles.stats.readback_us=uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-started).count());
+    for(uint32_t i=0;i<slot.tile_count;++i){if(counts[i]>std::min(slot.tile_points,render_limits::tile_point_lights))throw std::runtime_error("GPU tile list exceeds point budget");sum+=counts[i];}
+    light_tiles.stats.have_result=1;light_tiles.stats.completed_frame=slot.tile_frame;light_tiles.stats.assignments=sum;light_tiles.stats.full_assignments=uint64_t(slot.tile_count)*std::min(slot.tile_points,render_limits::tile_point_lights);light_tiles.stats.readback_us=uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-started).count());
 }

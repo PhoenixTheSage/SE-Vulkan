@@ -108,7 +108,10 @@ SEVK_API int32_t SEVK_CALL sevk_resize(void* context, uint32_t width, uint32_t h
 SEVK_API int32_t SEVK_CALL sevk_resize_output(void* context, uint32_t width, uint32_t height, uint32_t logical_width, uint32_t logical_height, uint32_t vsync);
 /* Win32: monitor is an HMONITOR. enabled requests application-controlled exclusive
  * fullscreen for the next sevk_resize. The swapchain stays windowed until acquire
- * succeeds. acquired is 1 only while that exclusive mode is held. */
+ * succeeds. acquired is 1 only while that exclusive mode is held. A lost mode is
+ * released and the swapchain presents windowed; a loss that survives the release,
+ * or acquisition that keeps moving the surface extent, rebuilds without the
+ * exclusive chain until this is called again. */
 SEVK_API int32_t SEVK_CALL sevk_set_exclusive_fullscreen(void* context, uint32_t enabled, void* monitor);
 SEVK_API int32_t SEVK_CALL sevk_get_exclusive_fullscreen(void* context, uint32_t* acquired);
 SEVK_API int32_t SEVK_CALL sevk_upload_texture(void* context, uint64_t id, uint32_t width, uint32_t height, uint32_t format, uint32_t srgb, const void* data, uint64_t bytes);
@@ -116,11 +119,12 @@ SEVK_API int32_t SEVK_CALL sevk_upload_texture(void* context, uint64_t id, uint3
  * to at least one. Existing sevk_upload_texture remains a one-level upload. */
 SEVK_API int32_t SEVK_CALL sevk_upload_texture_mips(void* context, uint64_t id, uint32_t width, uint32_t height, uint32_t format, uint32_t srgb, const void* data, uint64_t bytes, uint32_t mip_count);
 SEVK_API int32_t SEVK_CALL sevk_upload_mesh(void* context, uint64_t id, const SevkVertex* vertices, uint32_t vertex_count, const uint32_t* indices, uint32_t index_count);
-/* Stock world lighting accepts up to 4096 points plus 64 spotlight identities.
-   Spotlight indices must remain below 64 for redraw/exclusion masks. The scene
-   owner applies stock's 32-spot and per-quality point budgets. Large batches
-   require initialized stock world pipelines; preview constants retain 64 entries.
-   The queued Frame's maxTileLights must cover the submitted point count. */
+/* Stock world lighting accepts up to the point-light limit (sevk_set_render_limits,
+   4096 by default) plus 64 spotlight identities. Spotlight indices must remain
+   below 64 for redraw/exclusion masks. The scene owner applies stock's 32-spot and
+   per-quality point budgets. Large batches require initialized stock world
+   pipelines; preview constants retain 64 entries. The queued Frame's maxTileLights
+   is the per-tile list length (at most 4096); each tile lists its first lights. */
 SEVK_API int32_t SEVK_CALL sevk_set_lights(void* context, const SevkLight* lights, uint32_t count);
 SEVK_API int32_t SEVK_CALL sevk_set_shadow_cascades(void* context, const float* matrices, uint32_t count, const float* splits);
 /* Owner publishes fitted matrices plus a per-frame execution mask. Retained images
@@ -483,6 +487,12 @@ SEVK_API int32_t SEVK_CALL sevk_set_shadow_exclusions(void* ctx,const SevkShadow
 typedef struct SevkSpot {uint32_t light,flags;uint64_t cookie;float projection[16];} SevkSpot;
 typedef struct SevkSpotStats {uint32_t size,abi_version;uint64_t frames,maps,draws,cookies;} SevkSpotStats;
 SEVK_API int32_t SEVK_CALL sevk_set_spots(void* ctx,uint32_t resolution,const SevkSpot* spots,uint32_t count);
+/* User render limits (Native/src/render_limits.h). Defaults match DX11: 409600 GPU
+   particles, 4096 point lights; 16 shadowed spotlights. Each may only be raised:
+   particles to 4096000 in steps of 256, point lights to 32768, shadowed spotlights
+   to 24. A particle capacity change drops live GPU particles once. Outside a frame. */
+SEVK_API int32_t SEVK_CALL sevk_set_render_limits(void* ctx,uint32_t particles,uint32_t point_lights,uint32_t shadowed_spots);
+SEVK_API int32_t SEVK_CALL sevk_get_render_limits(void* ctx,uint32_t* particles,uint32_t* point_lights,uint32_t* shadowed_spots);
 SEVK_API int32_t SEVK_CALL sevk_set_spot_redraw(void* ctx,uint64_t static_mask,uint64_t dynamic_mask);
 SEVK_API int32_t SEVK_CALL sevk_get_spot_stats(void* ctx,SevkSpotStats* stats);
 typedef struct SevkHighlightDraw {uint32_t draw,first_index,index_count,first_instance,instance_count,flags;float color[4],thickness;uint32_t reserved;} SevkHighlightDraw;

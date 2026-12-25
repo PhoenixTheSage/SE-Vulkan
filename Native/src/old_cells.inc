@@ -117,7 +117,7 @@ void emit_old_cells_into(WorldSubmission& out){
     cells.stats=SevkCellStats{sizeof(SevkCellStats),cells.scene.live()};if(!cells.scene.ready())return;
     if(tl_recording_thread)cpu_lap("cells finish");bool counted=!cells.scene.building();cells.scene.finish();if(tl_recording_thread)cpu_lap("cells records");if(!counted)cells_emit_uncounted+=uint32_t(cells.scene.emitted().size());
     const auto& draws=cells.scene.emitted();auto camera=cells.scene.current_frame().camera;
-    if(out.draws.size()+draws.size()>65536)throw std::runtime_error("OLD cell draws exceed the queued frame budget");if(tl_recording_thread)record_count("cells emitted draws",double(draws.size()));
+    if(out.draws.size()+draws.size()>max_frame_draws)throw std::runtime_error("OLD cell draws exceed the queued frame budget ("+std::to_string(out.draws.size())+" + "+std::to_string(draws.size())+" draws)");if(tl_recording_thread)record_count("cells emitted draws",double(draws.size()));
     std::unordered_map<const old_cells::Cell*,uint32_t> instance_at;uint64_t object_start=out.draw_objects.size(),instance_start=out.instances.data.size();
     // The draw records, validation and offsets stay serial and in order; the constant and instance bytes (most of the
     // 0.5 ms this cost the recording thread, C1) are written afterwards, on the pool for large frames.

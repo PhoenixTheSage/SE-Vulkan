@@ -127,7 +127,8 @@ void queue_world(const void* frame,uint32_t frame_bytes,const float* projection,
     if(!frame || frame_bytes!=1280 || !projection || !inverse || (!draws && count) || count>65536 || !world.lights[0] || !world.lights[1] || !world.lights[2])throw std::runtime_error("world packet/assets contract mismatch");
     uint32_t point_capacity;std::memcpy(&point_capacity,static_cast<const uint8_t*>(frame)+784,4);
     uint32_t point_count=0;for(uint32_t i=0;i<light_count;++i)if(!(lights[i].flags&1))++point_count;
-    if(point_capacity>4096||point_count>point_capacity)throw std::runtime_error("point-light list exceeds the frame quality capacity");
+    // maxTileLights is the per-tile list length (at most render_limits::tile_point_lights); the total is the user limit.
+    if(point_capacity>render_limits::tile_point_lights||point_count>point_light_limit)throw std::runtime_error("point-light list exceeds the point-light limit");
     world.current().draws.reserve(count);world.current().instances.clear();
     bool retained=object_ids!=nullptr;if(retained!=world.retained_objects){for(auto& slot:world.slots)slot.object_versions.clear();}
     world.retained_objects=retained;
@@ -232,15 +233,35 @@ void world_targets(){
     world.hdr=make_image(extent.width,extent.height,world.hdr_format,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|(ray.supported&&(hdr_properties.optimalTilingFeatures&VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)?VK_IMAGE_USAGE_STORAGE_BIT:0),VK_IMAGE_ASPECT_COLOR_BIT);
     world.shadows=make_image(extent.width,extent.height,VK_FORMAT_R8_UNORM,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT,VK_IMAGE_ASPECT_COLOR_BIT);world.width=extent.width;world.height=extent.height;
 }
+// Authenticated 1280-byte stock Frame: Screen.resolution (568), Light.tiles_num (764), Light.tiles_x (780).
+// Stage A resolves the world size once and builds these constants, AO/postprocess and guest state for it. An
+// upscaler mode change that lands between stage A and recording (ngx/fsr_apply_scale read the live request)
+// must not move the world to a size the queued constants do not describe: the stock tile pass would index the
+// tile buffer with the old grid and leave count words unwritten ("GPU tile list exceeds point budget").
+bool queued_world_extent(VkExtent2D& out)const{
+    const auto& frame=world.current().frame;float w,h;uint32_t tiles_x,tiles_num;
+    std::memcpy(&w,frame.data()+568,4);std::memcpy(&h,frame.data()+572,4);std::memcpy(&tiles_num,frame.data()+764,4);std::memcpy(&tiles_x,frame.data()+780,4);
+    if(!(w>=1&&h>=1&&w<=16384&&h<=16384))return false;
+    uint32_t width=uint32_t(w),height=uint32_t(h);if(float(width)!=w||float(height)!=h)return false;
+    if(tiles_x!=(width+15)/16||tiles_num!=tiles_x*((height+15)/16))return false;
+    out={width,height};return true;
+}
+// The world render size for a queued frame: the size its Frame was built for, else the logical output at render_fraction.
+// EndFrame's world extent and the guest frame (Anomaly, DLSS/FSR producers) both read this, so they cannot disagree.
+VkExtent2D world_render_extent(VkExtent2D output)const{
+    if(VkExtent2D queued{};queued_world_extent(queued))return queued;
+    uint32_t logical_w=sprite_w?sprite_w:output.width,logical_h=sprite_h?sprite_h:output.height;
+    return {std::max(1u,uint32_t(std::lround(logical_w*render_fraction))),std::max(1u,uint32_t(std::lround(logical_h*render_fraction)))};
+}
 uint32_t point_tile_capacity(){
     // Authenticated 1280-byte stock Frame: EnvironmentLight.MaxTileLigths.
     uint32_t capacity;std::memcpy(&capacity,world.current().frame.data()+784,4);
-    if(capacity>4096)throw std::runtime_error("invalid stock point-light tile capacity");return capacity;
+    if(capacity>render_limits::tile_point_lights)throw std::runtime_error("invalid stock point-light tile capacity");return capacity;
 }
 void world_light_data(WorldSlot& s){
     uint32_t total_points=0;for(uint32_t i=0;i<light_count;++i)if(!(lights[i].flags&1))++total_points;
     record_count("point lights",double(total_points));if(light_tiles.stats.have_result&&light_tiles.stats.tiles)record_count("point tile lights",double(light_tiles.stats.assignments)/light_tiles.stats.tiles);
-    uint32_t capacity=point_tile_capacity();if(total_points>capacity)throw std::runtime_error("point-light list exceeds the frame quality capacity");
+    uint32_t capacity=point_tile_capacity();if(total_points>point_light_limit)throw std::runtime_error("point-light list exceeds the point-light limit");
     world_buffer(s.point_lights,std::max(1u,total_points)*48,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     auto* data=static_cast<float*>(s.point_lights.mapped);std::memset(data,0,std::max(1u,total_points)*48);
     uint32_t points=0,spots=0;const float* view=reinterpret_cast<const float*>(world.current().frame.data());
@@ -256,7 +277,8 @@ void world_light_data(WorldSlot& s){
     // The conservative list depends only on tile/point counts and capacity.
     // This slot's persistent buffer keeps it; rewrite only when those change.
     if(!previous_tiles || previous_tiles!=s.tiles.handle || s.tile_list_tiles!=tiles || s.tile_list_points!=points || s.tile_list_capacity!=capacity){
-        for(uint32_t tile=0;tile<tiles;++tile){indices[tile]=points;for(uint32_t i=0;i<points;++i)indices[tiles+uint64_t(tile)*capacity+i]=i;}check(vmaFlushAllocation(allocator,s.tiles.memory,0,uint64_t(tiles)*(capacity+1)*4),"flush conservative stock tiled light lists");
+        // Past the per-tile capacity each tile lists the first lights, as the tile shader does.
+        uint32_t listed=std::min(points,capacity);for(uint32_t tile=0;tile<tiles;++tile){indices[tile]=listed;for(uint32_t i=0;i<listed;++i)indices[tiles+uint64_t(tile)*capacity+i]=i;}check(vmaFlushAllocation(allocator,s.tiles.memory,0,uint64_t(tiles)*(capacity+1)*4),"flush conservative stock tiled light lists");
         s.tile_list_tiles=tiles;s.tile_list_points=points;s.tile_list_capacity=capacity;}
     check(vmaFlushAllocation(allocator,s.spots.memory,0,VK_WHOLE_SIZE),"flush stock spot constants");
 }

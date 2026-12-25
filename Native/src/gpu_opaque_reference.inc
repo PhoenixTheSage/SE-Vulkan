@@ -7,7 +7,7 @@ static_assert(sizeof(SevkOpaqueReference)==80&&sizeof(SevkOpaqueSelection)==16&&
 void join_opaque_membership(bool rethrow=true){auto& s=opaque_reference;if(!s.membership_job)return;auto job=std::move(s.membership_job);if(rethrow)job->wait();else job->join();}
 void cleanup_opaque_reference(){
     join_opaque_membership(false);auto& s=opaque_reference;
-    for(auto& slot:s.slots)for(auto* b:{&slot.actors,&slot.views,&slot.selections,&slot.groups,&slot.references,&slot.args,&slot.draws,&slot.counts,&slot.stock_objects,&slot.stock_colour,&slot.stock_depth,&slot.stock_draws,&slot.scan,&slot.object_inputs,&slot.parts,&slot.runs})destroy_buffer(*b);
+    for(auto& slot:s.slots)for(auto* b:{&slot.actors,&slot.views,&slot.selections,&slot.groups,&slot.references,&slot.args,&slot.draws,&slot.counts,&slot.stock_objects,&slot.stock_colour,&slot.stock_depth,&slot.stock_draws,&slot.scan,&slot.object_inputs,&slot.parts,&slot.runs,&slot.totals})destroy_buffer(*b);
     for(auto* b:{&s.families,&s.parts,&s.sources,&s.vertices,&s.indices,&s.selectors,&s.spot_signatures,&s.role_parts})destroy_buffer(*b);
     if(s.compute_timing)vkDestroyQueryPool(device,s.compute_timing,nullptr);
     if(s.compute)vkDestroyPipeline(device,s.compute,nullptr);if(s.graphics)vkDestroyPipeline(device,s.graphics,nullptr);
@@ -44,7 +44,7 @@ void validate_opaque_reference_capacity(const std::vector<SevkOpaqueActor>& acto
     }
     std::vector<std::pair<uint32_t,uint32_t>> maxima(s.family_inputs.size());for(uint32_t f=0;f<s.family_inputs.size();f++){auto& family=s.family_inputs[f];for(uint32_t lod=0;lod<=family.threshold_count;lod++){uint32_t colour=0,depth=0;for(uint32_t p=family.first_part;p<family.first_part+family.part_count;p++)if(s.part_inputs[p].lod==lod){colour+=bool(s.part_inputs[p].flags&2);depth+=bool(s.part_inputs[p].flags&1);}maxima[f].first=std::max(maxima[f].first,colour);maxima[f].second=std::max(maxima[f].second,depth);}}
     uint64_t colour=0,depth=0,forward=0;for(auto& actor:actors){auto m=maxima[actor.family];colour+=m.first*2ull;depth+=m.second*((actor.flags&2)?2ull:1ull);forward+=m.first*((actor.flags&2)?2ull:1ull);}
-    if(std::max({colour,depth,forward})>s.reference_capacity||draws>s.draw_capacity)throw std::runtime_error("opaque worst-case output capacity exceeded");
+    if((!s.observed_references&&std::max({colour,depth,forward})>s.reference_capacity)||draws>s.draw_capacity)throw std::runtime_error("opaque worst-case output capacity exceeded");
     if(!s.ranges.empty()){std::vector<uint64_t> required(s.batch_count);for(auto& part:s.part_inputs){required[part.reserved]+=2;if(gpu_resident_deltas)required[part.reserved]+=2ull*old_counts[part.family];else for(auto& actor:actors)if((actor.flags&2)&&actor.family==part.family)required[part.reserved]+=2;}for(uint32_t b=0;b<s.batch_count;b++)if(required[b]>s.ranges[b].capacity)throw std::runtime_error("opaque commit exceeds immutable batch capacity");}
     s.reference_colour_bound=colour;s.reference_depth_bound=depth;s.reference_forward_bound=forward;
 
@@ -57,7 +57,7 @@ void flush_opaque_fills(){
     immediate([&](VkCommandBuffer cmd){for(auto [handle,bytes]:fills)vkCmdFillBuffer(cmd,handle,0,bytes,0);VkMemoryBarrier2 m{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};m.srcStageMask=VK_PIPELINE_STAGE_2_TRANSFER_BIT;m.srcAccessMask=VK_ACCESS_2_TRANSFER_WRITE_BIT;m.dstStageMask=VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;m.dstAccessMask=VK_ACCESS_2_SHADER_STORAGE_READ_BIT|VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT|VK_ACCESS_2_UNIFORM_READ_BIT|VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};d.memoryBarrierCount=1;d.pMemoryBarriers=&m;vkCmdPipelineBarrier2(cmd,&d);});
 }
 Buffer opaque_reference_buffer(uint64_t bytes,VkBufferUsageFlags usage,const void* data=nullptr,bool gpu_working=false){
-    if(bytes>gpu_opaque::storage_range)throw std::runtime_error("opaque buffer limit");
+    if(bytes>opaque_range)throw gpu_opaque::CapacityError("opaque buffer exceeds the device storage range ("+std::to_string(bytes)+" > "+std::to_string(opaque_range)+" bytes)");
     bool local=std::getenv("SE_VULKAN_GPU_OPAQUE_DEVICE_LOCAL")&&std::string(std::getenv("SE_VULKAN_GPU_OPAQUE_DEVICE_LOCAL"))=="1";auto b=make_buffer(std::max(bytes,uint64_t(4)),usage|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT,!(local&&gpu_working),true,local);
     try{if(b.mapped){if(data)std::memcpy(b.mapped,data,size_t(bytes));else std::memset(b.mapped,0,size_t(b.bytes));check(vmaFlushAllocation(allocator,b.memory,0,b.bytes),"flush opaque immutable input");}else{if(data)throw std::runtime_error("GPU working buffer initialization must be explicit");if(opaque_fills_batched){opaque_pending_fills.push_back({b.handle,b.bytes});return b;}immediate([&](VkCommandBuffer cmd){vkCmdFillBuffer(cmd,b.handle,0,b.bytes,0);VkMemoryBarrier2 m{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};m.srcStageMask=VK_PIPELINE_STAGE_2_TRANSFER_BIT;m.srcAccessMask=VK_ACCESS_2_TRANSFER_WRITE_BIT;m.dstStageMask=VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;m.dstAccessMask=VK_ACCESS_2_SHADER_STORAGE_READ_BIT|VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT|VK_ACCESS_2_UNIFORM_READ_BIT|VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};d.memoryBarrierCount=1;d.pMemoryBarriers=&m;vkCmdPipelineBarrier2(cmd,&d);});}}catch(...){destroy_buffer(b);throw;}return b;
 }
@@ -86,14 +86,43 @@ VkShaderModule opaque_reference_shader(const char* name){
     VkShaderModuleCreateInfo create{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};create.codeSize=words.size()*4;create.pCode=words.data();
     VkShaderModule result{};check(vkCreateShaderModule(device,&create,nullptr,&result),"create admitted opaque shader");return result;
 }
+// Writes a material texture array: every slot, or (only) just the listed slots, as contiguous runs.
+template<class ViewOf> void write_material_slots(VkDescriptorSet set,uint32_t binding,const std::vector<uint64_t>& ids,std::vector<uint32_t>* only,ViewOf view_of){
+    std::vector<uint32_t> listed;if(only){listed=*only;std::sort(listed.begin(),listed.end());listed.erase(std::unique(listed.begin(),listed.end()),listed.end());if(listed.empty())return;}
+    uint32_t count=only?uint32_t(listed.size()):uint32_t(ids.size());std::vector<VkDescriptorImageInfo> infos(count);std::vector<VkWriteDescriptorSet> writes;
+    for(uint32_t n=0;n<count;n++){uint32_t at=only?listed[n]:n;if(at>=ids.size())throw std::runtime_error("material slot outside its texture array");infos[n]={VK_NULL_HANDLE,view_of(ids[at]),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        if(!writes.empty()&&writes.back().dstArrayElement+writes.back().descriptorCount==at){writes.back().descriptorCount++;continue;}
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};w.dstSet=set;w.dstBinding=binding;w.dstArrayElement=at;w.descriptorCount=1;w.descriptorType=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;w.pImageInfo=&infos[n];writes.push_back(w);}
+    vkUpdateDescriptorSets(device,uint32_t(writes.size()),writes.data(),0,nullptr);
+}
+// Material slots changed in place (gpu_opaque_resident.inc): each frame slot's sets rewrite only those, at its next frame.
+void note_material_slots(const std::vector<uint64_t>& before,const std::vector<uint64_t>& after){
+    auto& r=opaque_reference;auto& stock=opaque_stock;
+    for(uint32_t frame=0;frame<2;frame++){
+        if(before.size()!=after.size()){r.materials_dirty[frame]=stock.materials_dirty[frame]=true;continue;}
+        for(uint32_t t=0;t<after.size();t++)if(before[t]!=after[t]){r.material_updates[frame].push_back(t);stock.material_updates[frame].push_back(t);}
+        // Past one entry per slot a full rewrite is no more work; this also bounds the lists while stock is not ready.
+        if(r.material_updates[frame].size()>after.size()){r.materials_dirty[frame]=true;r.material_updates[frame].clear();}
+        if(stock.material_updates[frame].size()>after.size()){stock.materials_dirty[frame]=true;stock.material_updates[frame].clear();}
+    }
+}
 void init_opaque_reference(const SevkOpaqueReferenceConfig& c,bool shared_geometry=false){
     GpuSceneCostScope cost(gpu_scene_costs,GpuSceneCosts::Initialize);
+    auto describe=[&](const char* what){return std::string(what)+": enabled="+std::to_string(opaque_caps.enabled)+", actors="+std::to_string(c.actor_count)+", families="+std::to_string(c.family_count)+", parts="+std::to_string(c.part_count)+", views="+std::to_string(c.view_count)+", sources="+std::to_string(c.source_count)+", references="+std::to_string(c.reference_capacity)+", draws="+std::to_string(c.draw_capacity)+", batches="+std::to_string(c.reserved)+", textures="+std::to_string(c.material_count);};
+    // A well-formed scene that is simply too large (a pasted 65k-block grid: 1,056,064 reference rows against
+    // 1,048,575) is a capacity refusal, not a contract violation: the caller falls back to the pass path.
+    // Counts are bounded by the buffers they size (each checked against opaque_range when made), not by fixed limits.
+    if(opaque_caps.enabled&&c.size==sizeof(c)&&(c.material_count>opaque_caps.texture_capacity||(!shared_geometry&&c.draw_capacity>opaque_caps.draw_capacity)||
+        c.source_count>opaque_range/64||c.reference_capacity>opaque_range/128-1||uint64_t(c.draw_capacity)*c.view_count>opaque_range/32||
+        uint64_t(c.actor_count)*c.view_count*sizeof(SevkOpaqueSelection)>opaque_range||uint64_t(c.part_count)*c.view_count*24>opaque_range||
+        (uint64_t(c.view_count)*c.reserved+1+c.view_count+c.reserved)*4>opaque_range))
+        throw gpu_opaque::CapacityError(describe("GPU scene capacity exceeded"));
     if(frame_open()||batching_uploads||!opaque_caps.enabled||c.size!=sizeof(c)||c.abi_version!=SEVK_ABI_VERSION||
-        !c.actor_count||c.actor_count>8192||!c.family_count||c.family_count>8192||!c.part_count||c.part_count>gpu_opaque::max_parts||!c.view_count||c.view_count>64||
+        !c.actor_count||!c.family_count||!c.part_count||!c.view_count||c.view_count>64||
         !c.actors||!c.families||!c.parts||(!shared_geometry&&(!c.vertex_count||!c.index_count||!c.vertices||!c.indices))||
-        (!shared_geometry&&c.draw_capacity>opaque_caps.draw_capacity)||!c.draw_capacity||!c.reference_capacity||(c.source_count&&!c.source_instances)||c.material_count>gpu_opaque::texture_capacity||(c.material_count&&!c.material_textures)||c.reserved>gpu_opaque::max_batches||c.material_reserved||
-        c.source_count>gpu_opaque::storage_range/64||c.vertex_count>gpu_opaque::storage_range/12||c.index_count>gpu_opaque::storage_range/4||c.reference_capacity>gpu_opaque::storage_range/128-1||
-        uint64_t(c.draw_capacity)*c.view_count>gpu_opaque::storage_range/32)throw std::runtime_error("invalid/admission-disabled opaque reference configuration: enabled="+std::to_string(opaque_caps.enabled)+", actors="+std::to_string(c.actor_count)+", families="+std::to_string(c.family_count)+", parts="+std::to_string(c.part_count)+", views="+std::to_string(c.view_count)+", sources="+std::to_string(c.source_count)+", references="+std::to_string(c.reference_capacity)+", draws="+std::to_string(c.draw_capacity)+", batches="+std::to_string(c.reserved)+", textures="+std::to_string(c.material_count));
+        (!shared_geometry&&c.draw_capacity>opaque_caps.draw_capacity)||!c.draw_capacity||!c.reference_capacity||(c.source_count&&!c.source_instances)||c.material_count>opaque_caps.texture_capacity||(c.material_count&&!c.material_textures)||c.material_reserved||
+        c.source_count>opaque_range/64||c.vertex_count>opaque_range/12||c.index_count>opaque_range/4||c.reference_capacity>opaque_range/128-1||
+        uint64_t(c.draw_capacity)*c.view_count>opaque_range/32)throw std::runtime_error(describe("invalid/admission-disabled opaque reference configuration"));
     if(opaque_reference.next_ready||opaque_reference.queued[0].ready||opaque_reference.queued[1].ready){std::fprintf(stderr,"GPU-scene publication drops frames: next %d queued %d/%d latched %llu applied %llu\n",int(opaque_reference.next_ready),int(opaque_reference.queued[0].ready),int(opaque_reference.queued[1].ready),(unsigned long long)gpu_frames_latched,(unsigned long long)gpu_frames_applied);std::fflush(stderr);}
     join_opaque_membership();wait(next_completion);auto previous=std::move(opaque_reference);opaque_reference={};auto& s=opaque_reference;
     try{
@@ -102,15 +131,15 @@ void init_opaque_reference(const SevkOpaqueReferenceConfig& c,bool shared_geomet
         s.role_streams=std::getenv("SE_VULKAN_GPU_OPAQUE_ROLE_STREAMS")&&std::string(std::getenv("SE_VULKAN_GPU_OPAQUE_ROLE_STREAMS"))=="1";
         s.actors.assign(c.actors,c.actors+c.actor_count);s.part_inputs.assign(c.parts,c.parts+c.part_count);s.batch_count=std::max(1u,c.reserved);s.family_inputs.assign(c.families,c.families+c.family_count);
         if(c.source_count)s.source_inputs.assign(c.source_instances,c.source_instances+c.source_count*64ull);++opaque_source_epoch;++opaque_family_epoch;
-        s.materials_checked=UINT64_MAX;s.material_ids.resize(gpu_opaque::texture_capacity);for(uint32_t t=0;t<c.material_count;t++)s.material_ids[t]=c.material_textures[t];
-        s.part_count=c.part_count;s.view_count=s.view_capacity=c.view_count;s.reference_capacity=c.reference_capacity;s.draw_capacity=c.draw_capacity;s.source_count=c.source_count;
+        s.materials_checked=UINT64_MAX;s.material_ids.resize(gpu_opaque::texture_slots(c.material_count,opaque_caps.texture_capacity));for(uint32_t t=0;t<c.material_count;t++)s.material_ids[t]=c.material_textures[t];
+        s.part_count=c.part_count;s.view_count=s.view_capacity=c.view_count;s.reference_capacity=c.reference_capacity;s.observed_references=gpu_observed_references;s.reference_worst=gpu_observed_references?gpu_reference_worst:c.reference_capacity;s.draw_capacity=c.draw_capacity;s.source_count=c.source_count;
         // A publication with spare slots also leaves room for families appended in place (gpu_scene_append_families).
         s.family_capacity=c.family_count;s.part_capacity=c.part_count;s.batch_capacity=s.batch_count;
-        if(gpu_range_headroom&&gpu_append_families&&gpu_owned_inputs&&shared_geometry){s.family_capacity=std::min(8192u,c.family_count+std::max(16u,c.family_count/2));
-            s.part_capacity=std::min(gpu_opaque::max_parts,c.part_count+std::max(512u,c.part_count/2));s.batch_capacity=std::min(gpu_opaque::max_batches,s.batch_count+std::max(128u,s.batch_count/2));}
+        if(gpu_range_headroom&&gpu_append_families&&gpu_owned_inputs&&shared_geometry){s.family_capacity=c.family_count+std::max(16u,c.family_count/2);
+            s.part_capacity=c.part_count+std::max(512u,c.part_count/2);s.batch_capacity=s.batch_count+std::max(128u,s.batch_count/2);}
         for(uint32_t f=0;f<c.family_count;f++){auto& family=c.families[f];if(!family.generation||family.threshold_count>16||uint64_t(family.first_part)+family.part_count>c.part_count)throw std::runtime_error("invalid opaque immutable family");
             float last=-1;for(uint32_t l=0;l<family.threshold_count;l++){float value=family.thresholds[l];if(!std::isfinite(value)||value<0||value<last)throw std::runtime_error("invalid opaque LOD thresholds");last=value;}
-            std::vector<bool> ready(family.threshold_count+1);for(uint32_t p=family.first_part;p<family.first_part+family.part_count;p++){auto& part=c.parts[p];if(part.family!=f||part.lod>family.threshold_count||!part.generation||part.reserved>=s.batch_count||part.vertex_offset||part.padding||part.draw_first||part.draw_capacity||!part.index_count||part.index_count%3||part.first_index%3||(!shared_geometry&&uint64_t(part.first_index)+part.index_count>c.index_count)||!(part.flags&3)||(part.flags&~63u)||((part.flags&12)==12)||((part.flags&12)&&!part.coverage_count)||part.coverage_count>32||(!shared_geometry&&part.material>=gpu_opaque::texture_capacity))throw std::runtime_error("invalid opaque immutable part");ready[part.lod]=true;}
+            std::vector<bool> ready(family.threshold_count+1);for(uint32_t p=family.first_part;p<family.first_part+family.part_count;p++){auto& part=c.parts[p];if(part.family!=f||part.lod>family.threshold_count||!part.generation||part.reserved>=s.batch_count||part.vertex_offset||part.padding||part.draw_first||part.draw_capacity||!part.index_count||part.index_count%3||part.first_index%3||(!shared_geometry&&uint64_t(part.first_index)+part.index_count>c.index_count)||!(part.flags&3)||(part.flags&~63u)||((part.flags&12)==12)||((part.flags&12)&&!part.coverage_count)||part.coverage_count>32||(!shared_geometry&&part.material>=s.material_ids.size()))throw std::runtime_error("invalid opaque immutable part");ready[part.lod]=true;}
             if(std::any_of(ready.begin(),ready.end(),[](bool r){return !r;}))throw std::runtime_error("opaque ownership requires all authored LODs");
         }
         for(auto& a:s.actors)validate_opaque_reference_actor(a);validate_opaque_reference_capacity(s.actors);
@@ -150,7 +179,7 @@ void init_opaque_reference(const SevkOpaqueReferenceConfig& c,bool shared_geomet
         s.sources=opaque_reference_buffer(c.source_count*64ull,storage,c.source_instances);
         if(!shared_geometry){s.vertices=opaque_reference_buffer(c.vertex_count*12ull,VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,c.vertices);s.indices=opaque_reference_buffer(c.index_count*4ull,VK_BUFFER_USAGE_INDEX_BUFFER_BIT,c.indices);}
         s.selectors=opaque_reference_buffer(c.actor_count*sizeof(SevkOpaqueSelector),storage);s.spot_signatures=opaque_reference_buffer(c.actor_count*64ull*48,storage,nullptr,true); // GPU-only (written and read by the cull): VRAM, not the BAR heap, which WDDM demotes when Resizable BAR is off
-        s.object_inputs.reset(c.actor_count);
+        s.object_inputs.range=opaque_range;s.object_inputs.reset(c.actor_count);
         for(auto& slot:s.slots){slot.versions.resize(c.actor_count);slot.appearance_versions.resize(c.actor_count);
             if(gpu_owned_inputs)slot.parts=opaque_reference_buffer_room(s.part_capacity*uint64_t(sizeof(SevkOpaquePart)),c.part_count*uint64_t(sizeof(SevkOpaquePart)),storage,s.gpu_part_inputs.data());
             slot.actors=opaque_reference_buffer(c.actor_count*sizeof(SevkOpaqueActor),storage);slot.object_inputs=opaque_reference_buffer(s.object_inputs.bytes.size(),storage);
@@ -161,7 +190,7 @@ void init_opaque_reference(const SevkOpaqueReferenceConfig& c,bool shared_geomet
             // Plan 4 run merge: args and stock draws hold one more view-sized region (the run region), counts hold one run
             // count per batch after the error flags, and runs is the host-written run table (stage 10). Only stock
             // topologies get it, and only within the storage range admission proved for the views alone.
-            s.run_region=shared_geometry&&uint64_t(c.draw_capacity)*(c.view_count+1ull)*32<=gpu_opaque::storage_range;const uint64_t region_views=c.view_count+(s.run_region?1ull:0ull);
+            s.run_region=shared_geometry&&uint64_t(c.draw_capacity)*(c.view_count+1ull)*32<=opaque_range;const uint64_t region_views=c.view_count+(s.run_region?1ull:0ull);
             slot.args=opaque_reference_buffer(c.draw_capacity*region_views*sizeof(SevkOpaqueIndirect),storage|VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,nullptr,true);
             slot.draws=opaque_reference_buffer(c.draw_capacity*c.view_count*sizeof(SevkOpaqueDrawRecord),storage,nullptr,true);
             slot.counts=opaque_reference_buffer((c.view_count*s.batch_capacity+1+c.view_count+s.batch_capacity)*4ull,storage|(opaque_conditional?VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT:0)|VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT,nullptr,true);
@@ -170,20 +199,22 @@ void init_opaque_reference(const SevkOpaqueReferenceConfig& c,bool shared_geomet
             slot.stock_depth=opaque_reference_buffer(c.reference_capacity*48ull,storage,nullptr,true);
             slot.stock_draws=opaque_reference_buffer(c.draw_capacity*region_views*32ull,storage,nullptr,true);
             slot.runs=opaque_reference_buffer(s.run_region?(2+s.batch_capacity*6ull)*4:8,storage);
-            uint32_t blocks=(s.part_capacity*c.view_count*2+63)/64;slot.scan=opaque_reference_buffer((blocks+(blocks+63)/64)*4ull,storage,nullptr,true);
+            uint32_t blocks=(s.part_capacity*c.view_count*2+63)/64;slot.scan=opaque_reference_buffer((blocks+(blocks+63)/64+1)*4ull,storage,nullptr,true);
+            // Host mirror of the frame's reference total and overflow word (stage 5), read when the slot comes back.
+            slot.totals=make_buffer(16,VK_BUFFER_USAGE_TRANSFER_DST_BIT,true,true);std::memset(slot.totals.mapped,0,16);
         }
         flush_opaque_fills();
         }
         {GpuSceneCostScope pipeline_cost(gpu_scene_costs,GpuSceneCosts::InitPipeline);
         std::array<VkDescriptorSetLayoutBinding,23> bindings{};for(uint32_t b=0;b<12;b++)bindings[b]={b,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT|VK_SHADER_STAGE_VERTEX_BIT,nullptr};
         for(uint32_t b=14;b<23;b++)bindings[b]={b,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
-        bindings[12]={12,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,gpu_opaque::texture_capacity,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr};bindings[13]={13,VK_DESCRIPTOR_TYPE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr};
+        bindings[12]={12,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,uint32_t(s.material_ids.size()),VK_SHADER_STAGE_FRAGMENT_BIT,nullptr};bindings[13]={13,VK_DESCRIPTOR_TYPE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr};
         VkDescriptorSetLayoutCreateInfo descriptor{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};descriptor.bindingCount=uint32_t(bindings.size());descriptor.pBindings=bindings.data();
         check(vkCreateDescriptorSetLayout(device,&descriptor,nullptr,&s.descriptor_layout),"create opaque descriptor layout");
         VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT|VK_SHADER_STAGE_VERTEX_BIT,0,sizeof(OpaqueReferenceControl)};
         VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};layout.setLayoutCount=1;layout.pSetLayouts=&s.descriptor_layout;layout.pushConstantRangeCount=1;layout.pPushConstantRanges=&push;
         check(vkCreatePipelineLayout(device,&layout,nullptr,&s.layout),"create opaque pipeline layout");
-        VkDescriptorPoolSize sizes[]{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,46},{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,gpu_opaque::texture_capacity*2},{VK_DESCRIPTOR_TYPE_SAMPLER,2}};VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pool.maxSets=2;pool.poolSizeCount=3;pool.pPoolSizes=sizes;
+        VkDescriptorPoolSize sizes[]{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,46},{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,uint32_t(s.material_ids.size())*2},{VK_DESCRIPTOR_TYPE_SAMPLER,2}};VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pool.maxSets=2;pool.poolSizeCount=3;pool.pPoolSizes=sizes;
         check(vkCreateDescriptorPool(device,&pool,nullptr,&s.pool),"create opaque fenced descriptor pool");
         for(auto& slot:s.slots){VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};alloc.descriptorPool=s.pool;alloc.descriptorSetCount=1;alloc.pSetLayouts=&s.descriptor_layout;
             check(vkAllocateDescriptorSets(device,&alloc,&slot.set),"allocate opaque slot descriptor");
@@ -196,12 +227,9 @@ void init_opaque_reference(const SevkOpaqueReferenceConfig& c,bool shared_geomet
             std::array<Buffer*,5> added{&slot.stock_objects,&slot.stock_colour,&slot.stock_depth,&slot.object_inputs,&slot.stock_draws};std::array<VkDescriptorBufferInfo,5> added_infos{};std::array<VkWriteDescriptorSet,5> added_writes{};
             for(uint32_t b=0;b<5;b++){added_infos[b]={added[b]->handle,0,added[b]->bytes};auto& w=added_writes[b];w.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;w.dstSet=slot.set;w.dstBinding=b+14;w.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;w.descriptorCount=1;w.pBufferInfo=&added_infos[b];}vkUpdateDescriptorSets(device,5,added_writes.data(),0,nullptr);
             VkDescriptorBufferInfo scan_info{slot.scan.handle,0,slot.scan.bytes};VkWriteDescriptorSet scan_write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};scan_write.dstSet=slot.set;scan_write.dstBinding=19;scan_write.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;scan_write.descriptorCount=1;scan_write.pBufferInfo=&scan_info;vkUpdateDescriptorSets(device,1,&scan_write,0,nullptr);VkDescriptorBufferInfo signatures{s.spot_signatures.handle,0,s.spot_signatures.bytes};VkWriteDescriptorSet sw{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};sw.dstSet=slot.set;sw.dstBinding=20;sw.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;sw.descriptorCount=1;sw.pBufferInfo=&signatures;vkUpdateDescriptorSets(device,1,&sw,0,nullptr);
-            std::vector<VkDescriptorImageInfo> images(gpu_opaque::texture_capacity);
-            for(uint32_t t=0;t<images.size();t++){uint64_t id=t<c.material_count?c.material_textures[t]:0;auto found=textures.find(id);if(found==textures.end())throw std::runtime_error("opaque immutable material texture unavailable");images[t]={VK_NULL_HANDLE,found->second.image.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};}
-            VkDescriptorImageInfo sampling{sampler,VK_NULL_HANDLE,VK_IMAGE_LAYOUT_UNDEFINED};VkWriteDescriptorSet texture_writes[2]{};
-            for(auto& w:texture_writes){w.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;w.dstSet=slot.set;}
-            texture_writes[0].dstBinding=12;texture_writes[0].descriptorType=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;texture_writes[0].descriptorCount=gpu_opaque::texture_capacity;texture_writes[0].pImageInfo=images.data();
-            texture_writes[1].dstBinding=13;texture_writes[1].descriptorType=VK_DESCRIPTOR_TYPE_SAMPLER;texture_writes[1].descriptorCount=1;texture_writes[1].pImageInfo=&sampling;vkUpdateDescriptorSets(device,2,texture_writes,0,nullptr);
+            write_material_slots(slot.set,12,s.material_ids,nullptr,[&](uint64_t id){auto found=textures.find(id);if(found==textures.end())throw std::runtime_error("opaque immutable material texture unavailable");return found->second.image.view;});
+            VkDescriptorImageInfo sampling{sampler,VK_NULL_HANDLE,VK_IMAGE_LAYOUT_UNDEFINED};VkWriteDescriptorSet sampler_write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};sampler_write.dstSet=slot.set;
+            sampler_write.dstBinding=13;sampler_write.descriptorType=VK_DESCRIPTOR_TYPE_SAMPLER;sampler_write.descriptorCount=1;sampler_write.pImageInfo=&sampling;vkUpdateDescriptorSets(device,1,&sampler_write,0,nullptr);
         }
         s.modules[0]=opaque_reference_shader(wave_compute.wave?"gpu_opaque_reference_cs_wave":"gpu_opaque_reference_cs");
         VkComputePipelineCreateInfo compute{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};compute.layout=s.layout;compute.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,nullptr,wave_compute.wave?VkPipelineShaderStageCreateFlags(VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT):0u,VK_SHADER_STAGE_COMPUTE_BIT,s.modules[0],"main",nullptr};
@@ -262,9 +290,13 @@ void queue_opaque_reference_frame(const SevkOpaqueFrame& frame,const SevkOpaqueV
     for(uint32_t v=0;v<count;v++){if((views[v].flags&~255u)||views[v].id>=64||views[v].light>=64||((views[v].flags&128)&&(!(views[v].flags&24)||!opaque_conditional))||views[v].minimum_lod<0)throw std::runtime_error("opaque view flags/LOD");for(double p:views[v].planes)if(!std::isfinite(p))throw std::runtime_error("opaque plane nonfinite");for(float p:views[v].projection)if(!std::isfinite(p))throw std::runtime_error("opaque projection nonfinite");
         if(!std::isfinite(views[v].minimum_size_squared)||views[v].minimum_size_squared<0||!std::isfinite(views[v].maximum_distance)||views[v].maximum_distance<0)throw std::runtime_error("opaque pruning nonfinite");}
     uint64_t needed=0;for(uint32_t v=0;v<count;v++)if(views[v].flags&1)needed+=(views[v].flags&2)?s.reference_depth_bound:(views[v].flags&32)?s.reference_forward_bound:s.reference_colour_bound;
-    if(needed>s.reference_capacity)throw std::runtime_error("current resident views exceed reference capacity");
+    if(!s.observed_references&&needed>s.reference_capacity)throw std::runtime_error("current resident views exceed reference capacity");
     s.next_frame=frame;s.next_view_count=count;s.next_views.assign(views,views+count);s.next_ready=true;
 }
+bool opaque_reference_wants_growth(){auto& s=opaque_reference;if(!s.initialized||!s.observed_references||s.reference_capacity>=s.reference_worst)return false;
+    uint64_t last=opaque_reference_last.load();bool overflow=opaque_reference_overflowed.exchange(false);
+    if(!overflow&&last*4<=uint64_t(s.reference_capacity)*3)return false;
+    opaque_reference_grow_to=std::max<uint64_t>(std::max(last,opaque_reference_peak.load())*2,uint64_t(s.reference_capacity)*3/2);return true;}
 void opaque_reference_dependency(VkCommandBuffer cmd,VkPipelineStageFlags2 source,VkAccessFlags2 src,VkPipelineStageFlags2 destination,VkAccessFlags2 dst){
     VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};barrier.srcStageMask=source;barrier.srcAccessMask=src;barrier.dstStageMask=destination;barrier.dstAccessMask=dst;
     VkDependencyInfo info{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};info.memoryBarrierCount=1;info.pMemoryBarriers=&barrier;vkCmdPipelineBarrier2(cmd,&info);
@@ -334,9 +366,11 @@ void prepare_opaque_reference(VkCommandBuffer cmd,uint32_t run_count=0){
     auto& s=opaque_reference;if(!s.initialized||!s.frame_ready)return;auto& slot=s.slots[slot_index];
     static const bool fused_retained=env_flag("SE_VULKAN_GPU_OPAQUE_FUSED_RETAINED",true);
     // begin_frame has waited THIS slot and latched its actor rows (latch_opaque_reference_slot).
-    if(s.materials_dirty[slot_index]){
-        std::vector<VkDescriptorImageInfo> images(s.material_ids.size());for(uint32_t t=0;t<images.size();t++){auto found=textures.find(s.material_ids[t]);if(found==textures.end())throw std::runtime_error("opaque material disappeared after frame publication");images[t]={VK_NULL_HANDLE,found->second.image.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};}
-        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};write.dstSet=slot.set;write.dstBinding=12;write.descriptorType=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;write.descriptorCount=uint32_t(images.size());write.pImageInfo=images.data();vkUpdateDescriptorSets(device,1,&write,0,nullptr);s.materials_dirty[slot_index]=false;
+    if(slot.totals_pending){check(vmaInvalidateAllocation(allocator,slot.totals.memory,0,16),"read resident reference total");uint32_t totals[2];std::memcpy(totals,slot.totals.mapped,8);slot.totals_pending=false;
+        note_opaque_reference_total(totals[0],(totals[1]&1)!=0);}
+    if(s.materials_dirty[slot_index]||!s.material_updates[slot_index].empty()){
+        write_material_slots(slot.set,12,s.material_ids,s.materials_dirty[slot_index]?nullptr:&s.material_updates[slot_index],[&](uint64_t id){auto found=textures.find(id);if(found==textures.end())throw std::runtime_error("opaque material disappeared after frame publication");return found->second.image.view;});
+        s.materials_dirty[slot_index]=false;s.material_updates[slot_index].clear();
     }
     for(auto& view:s.views)if(view.flags&128){uint64_t bit=uint64_t(1)<<view.light;if(!spots.frozen_ready[view.light]||spots.frozen_sizes[view.light]!=spots.resolution||(((view.flags&16)?(spots.static_dirty|pass_static_dirty()):spots.dynamic_dirty)&bit))view.flags|=64;}std::memcpy(slot.views.mapped,s.views.data(),s.views.size()*sizeof(SevkOpaqueView));check(vmaFlushAllocation(allocator,slot.views.memory,0,slot.views.bytes),"flush opaque current views");
     if(s.compute_timing&&s.compute_timing_valid[slot_index]){uint64_t values[22]{};auto result=vkGetQueryPoolResults(device,s.compute_timing,slot_index*11,11,sizeof(values),values,16,VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);if(result!=VK_NOT_READY){check(result,"read completed resident compute timings");bool ready=true;for(uint32_t i=0;i<11;i++)ready&=values[i*2+1]!=0;if(ready){uint64_t mask=timestamp_bits==64?~0ull:(uint64_t(1)<<timestamp_bits)-1;for(uint32_t i=0;i<10;i++)if(!fused_retained||(i!=2&&i!=3))opaque_compute_times[i+1]+=uint64_t(double((values[(i+1)*2]-values[i*2])&mask)*timestamp_period);++opaque_compute_times[0];s.compute_timing_valid[slot_index]=false;}}}
@@ -375,6 +409,12 @@ void prepare_opaque_reference(VkCommandBuffer cmd,uint32_t run_count=0){
     // visible to run compaction. Keep the pipeline/set bound, then publish all
     // compute outputs to graphics together. The CPU run table was flushed before
     // the host->compute dependency above. Other callers request no stock runs.
+    {uint32_t mirror_groups=s.part_count*s.view_count*2,mirror_blocks=(mirror_groups+63)/64,mirror_supers=(mirror_blocks+63)/64;
+        opaque_reference_dependency(cmd,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,VK_PIPELINE_STAGE_2_TRANSFER_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
+        VkBufferCopy total{uint64_t(mirror_blocks+mirror_supers)*4,0,4},flag{uint64_t(s.view_count)*s.batch_count*4,4,4};
+        vkCmdCopyBuffer(cmd,slot.scan.handle,slot.totals.handle,1,&total);vkCmdCopyBuffer(cmd,slot.counts.handle,slot.totals.handle,1,&flag);
+        opaque_reference_dependency(cmd,VK_PIPELINE_STAGE_2_TRANSFER_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_2_HOST_BIT|VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_HOST_READ_BIT|VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+        slot.totals_pending=true;}
     if(run_count){control.stage=10;vkCmdPushConstants(cmd,s.layout,VK_SHADER_STAGE_COMPUTE_BIT|VK_SHADER_STAGE_VERTEX_BIT,0,sizeof(control),&control);vkCmdDispatch(cmd,(run_count+63)/64,1,1);++dispatches;}
     record_count("opaque compute dispatches",double(dispatches));record_count("opaque fused retained",fused_retained?1.0:0.0);
     opaque_reference_dependency(cmd,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,

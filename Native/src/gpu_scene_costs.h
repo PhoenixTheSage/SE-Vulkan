@@ -21,7 +21,9 @@ struct GpuSceneCosts {
         // queue_gpu_scene_frame's whole body, to set against the export's managed wall time (lock, gates, deferred calls).
         QueueBody,
         // Its parts: the changed-actor list, the per-actor staging and apply, and a count (no time) of changed actors.
-        QueueChanged,QueueApply,QueueChangedActors,Count};
+        QueueChanged,QueueApply,QueueChangedActors,
+        // gpu_scene_append_families' parts: planning (before the commit) and its wait for an idle scene.
+        AppendFamiliesPlan,AppendFamiliesIdle,Count};
     bool enabled=[](){auto value=std::getenv("SE_VULKAN_CPU_DETAIL");return value&&std::strcmp(value,"1")==0;}();
     std::array<uint64_t,Count*2> values{};
 };

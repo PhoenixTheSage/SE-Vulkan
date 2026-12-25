@@ -1,4 +1,32 @@
-﻿## Anomaly owned-product comparison (2026-11-05)
+﻿## Explosion lane (2026-12-22)
+
+Diagnoses the stall on rocket hits against grids and asteroids. Pass
+`SE_VULKAN_RUN_OVERRIDES='SPECTATOR_FLIGHT=1;FLIGHT_EXPLOSIONS=1'` with
+`-CpuDetail -ProductRenderingDefaults -Uncapped`, once per backend (Pertam-Orbit has both
+grids and asteroids). The flight path is replaced by still holds on the
+largest unprotected grid within 5 km and on the nearest asteroid: `-settle`,
+a quiet `-hold` control, `-boom` (a volley of stock-rocket explosions every
+1.5 s, 4 per volley, aimed by physics rays from the camera with a fixed seed)
+and `-after`. `SE_VULKAN_FLIGHT_EXPLOSION_VOLLEY` and
+`SE_VULKAN_FLIGHT_EXPLOSION_SECONDS` change the load. `flight-frames.csv` gains
+a `booms` column; `explosions.json` records every volley and the grid's block
+count, so a run whose explosions did no damage is visible. Summarize with
+`python -I Tests/ScenePerformanceHarness/Summarize-Explosions.py <run> [<run>]`.
+The physical outcome (what breaks, debris) differs between processes, so
+compare the boom legs against their own hold legs and across backends, not
+frame by frame.
+
+`-Uncapped` is required for frame-rate comparison. The default cap follows the
+monitor maximum, which an unattended box reports as 60 Hz. `-Uncapped` lifts
+the render waiter and sets the Vulkan plugin's cap preference to Uncapped. The
+summary marks runs launched without it, or whose control legs sit on whole
+vblanks, as not comparable. Flight runs also write `present-conditions.json`
+(display held awake, local input idle time) and `slow-draws.json`. The second
+dissects every renderer Draw over 40 ms: render-thread cycles, JIT, GC and lock
+contention, so a blocked thread reads differently from a working one. It also
+lists when each leg window closed: the first close blocks one Vulkan Draw.
+
+## Anomaly owned-product comparison (2026-11-05)
 
 `Run-AnomalyDemand.ps1` runs three interleaved Vulkan-only / Anomaly-only /
 idle-plugin-stack rounds. Supply the ordinary `World`, `UserData`, `Bin64` and

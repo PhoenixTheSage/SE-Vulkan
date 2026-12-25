@@ -42,6 +42,7 @@ public class Plugin : IPlugin
     public void Dispose()
     {
         AdvancedRenderingPage.Dispose();
+        GraphicsPage.Dispose();
         ConfigStorage.Flush();
         Instance = null;
     }
@@ -50,6 +51,7 @@ public class Plugin : IPlugin
     {
         PluginStatusPage.TryInstall("Vulkan", Config.Current.ShowStatus, PopulateStatusPage);
         AdvancedRenderingPage.Update();
+        GraphicsPage.Update();
         VulkanDiagnostics.Refresh();
         RecoveryPrompt.TryShow();
     }
@@ -60,6 +62,13 @@ public class Plugin : IPlugin
         PluginStatusPage.AddButton(page, "Smooth Frames", Config.Current.ShowSmoothFrames, "Configure Vulkan frame rate and motion interpolation.");
         PluginStatusPage.AddButton(page, "Advanced", Config.Current.ShowAdvanced, "Configure Vulkan rendering and scheduling.");
         PluginStatusPage.AddButton(page, "Write report to log", Config.Current.WriteReport, "Write the status snapshot to the game log.");
+    }
+
+    // Rebuilds the open config dialog from Config, after a reset button changed several values.
+    internal static void RefreshSettingsDialog()
+    {
+        var dialog = Instance?.settingsGenerator?.Dialog;
+        if (dialog != null && dialog.State == MyGuiScreenState.OPENED) dialog.RecreateControls(false);
     }
 
     // ReSharper disable once UnusedMember.Global

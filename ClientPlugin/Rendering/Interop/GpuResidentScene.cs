@@ -136,6 +136,13 @@ public sealed partial class NativeBackend {
     GpuQueriesFn gpuQueries;GpuVisibilityFn gpuVisibility;NativeFunctions.ContextFn gpuClear;
     public NativePassQuery[] GetGpuQueries(NativeGpuOpaqueView[] views)=>GetGpuQueries(views,views.Length);
     public unsafe NativePassQuery[] GetGpuQueries(NativeGpuOpaqueView[] views,int viewCount){if((uint)viewCount>(uint)views.Length)throw new ArgumentOutOfRangeException(nameof(viewCount));gpuQueries??=PassFunction<GpuQueriesFn>("sevk_gpu_scene_queries");fixed(NativeGpuOpaqueView* v=views){Check(gpuQueries(context,(IntPtr)v,(uint)viewCount,IntPtr.Zero,0,out uint total),context);var output=gpuQueryArray;if(output.Length!=total)gpuQueryArray=output=new NativePassQuery[total];fixed(NativePassQuery* q=output)Check(gpuQueries(context,(IntPtr)v,(uint)viewCount,(IntPtr)q,total,out total),context);return output;}}
+    // Grow-only: the query count changes most frames in combat, and an exact-length array was reallocated each time.
+    // The caller reads `count` entries before the next frame's call.
+    public unsafe NativePassQuery[] GetGpuQueries(NativeGpuOpaqueView[] views,int viewCount,out int count){if((uint)viewCount>(uint)views.Length)throw new ArgumentOutOfRangeException(nameof(viewCount));gpuQueries??=PassFunction<GpuQueriesFn>("sevk_gpu_scene_queries");
+        fixed(NativeGpuOpaqueView* v=views){Check(gpuQueries(context,(IntPtr)v,(uint)viewCount,IntPtr.Zero,0,out uint total),context);var output=gpuQueryGrown;if(output.Length<total)gpuQueryGrown=output=new NativePassQuery[Math.Max(total,(uint)output.Length*2)];
+            fixed(NativePassQuery* q=output)Check(gpuQueries(context,(IntPtr)v,(uint)viewCount,(IntPtr)q,total,out total),context);count=(int)total;return output;}}
+    NativePassQuery[] gpuQueryGrown=Array.Empty<NativePassQuery>();
+    public unsafe void PublishGpuVisibility(NativePassQueryResult[] results,int count){if((uint)count>(uint)results.Length)throw new ArgumentOutOfRangeException(nameof(count));gpuVisibility??=PassFunction<GpuVisibilityFn>("sevk_gpu_scene_visibility");fixed(NativePassQueryResult* r=results)Check(gpuVisibility(context,(IntPtr)r,(uint)count),context);}
     // Reused while the query count holds (the caller reads it before the next frame's call); it was a new array per frame.
     NativePassQuery[] gpuQueryArray=Array.Empty<NativePassQuery>();
     public unsafe void PublishGpuVisibility(NativePassQueryResult[] results){gpuVisibility??=PassFunction<GpuVisibilityFn>("sevk_gpu_scene_visibility");fixed(NativePassQueryResult* r=results)Check(gpuVisibility(context,(IntPtr)r,(uint)results.Length),context);}
@@ -147,14 +154,17 @@ public sealed partial class NativeBackend {
     public ulong[] GetGpuCpuCosts(){
         if(gpuCpuCostsMissing)return null;
         if(gpuCpuCosts==null){try{gpuCpuCosts=PassFunction<GpuTopologyFn>("sevk_gpu_scene_cpu_costs");}catch(EntryPointNotFoundException){gpuCpuCostsMissing=true;return null;}}
-        // Newest native libraries take the most slots: 56 adds the queue body and its parts, 50 the family append, 46 the
+        // Newest native libraries take the most slots: 60 splits the family append (plan, idle wait), 56 adds the queue body and its parts, 50 the family append, 46 the
         // publication total, idle wait and fill timers, 40 the rest. Each refusal falls back to the next smaller count.
-        int[] counts={56,50,46,40};if(gpuCpuCostsCount==0)gpuCpuCostsCount=counts[0];
+        int[] counts={60,56,50,46,40};if(gpuCpuCostsCount==0)gpuCpuCostsCount=counts[0];
         var values=new ulong[gpuCpuCostsCount];int result=gpuCpuCosts(context,values,(uint)values.Length);
         for(int i=System.Array.IndexOf(counts,gpuCpuCostsCount)+1;result!=0&&i>0&&i<counts.Length;i++){gpuCpuCostsCount=counts[i];values=new ulong[counts[i]];result=gpuCpuCosts(context,values,(uint)counts[i]);}
         Check(result,context);return values;
     }
     public ulong[] GetGpuComputeTimes(){gpuComputeTimes??=PassFunction<GpuTopologyFn>("sevk_gpu_scene_compute_times");var values=new ulong[11];Check(gpuComputeTimes(context,values,11),context);return values;}
+    GpuTopologyFn gpuReferenceSizing;
+    /// <summary>Visible-based reference sizing: capacity, worst case, observed (1/0), peak and latest GPU totals, growths, floor.</summary>
+    public ulong[] GetGpuReferenceSizing(){gpuReferenceSizing??=PassFunction<GpuTopologyFn>("sevk_gpu_scene_reference_sizing");var values=new ulong[7];Check(gpuReferenceSizing(context,values,7),context);return values;}
     public ulong[] GetGpuTopologyCounts(){gpuTopology??=PassFunction<GpuTopologyFn>("sevk_gpu_scene_topology_counts");var counts=new ulong[7];Check(gpuTopology(context,counts,7),context);return counts;}
     public void ClearGpuScene(){gpuClear??=PassFunction<NativeFunctions.ContextFn>("sevk_gpu_scene_clear");Check(gpuClear(context),context);}
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]delegate int GpuSelectorFn(IntPtr ctx,ulong actor,out NativeGpuOpaqueSelector selector);

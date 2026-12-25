@@ -20,6 +20,21 @@ public sealed partial class VulkanScene {
     readonly Dictionary<(VulkanModel,bool),HashSet<string>> gpuRelevantMaterials=new();
     readonly HashSet<uint> gpuPreviousExclusions=new();
     bool gpuActive,gpuTopologyDirty,gpuPublished;ulong gpuIdentitySource;uint gpuEpoch,gpuViewCapacity;
+    // A scene past the native GPU-scene capacity (GpuSceneCapacityException, e.g. a pasted 65k-block grid with its
+    // spotlights: 1,056,064 reference rows against 1,048,575) hands every actor back to the pass path instead of
+    // failing the frame. GPU ownership stays off until the scene shrinks to three quarters of the actors it had when
+    // refused, so a scene at the edge does not republish (and refuse) every frame.
+    int gpuCapacityHoldActors;
+    public static int GpuCapacityFallbacks {get;private set;}
+    bool GpuCapacityHeld(){
+        if(gpuCapacityHoldActors==0)return false;if((long)buildActors.Count*4>=(long)gpuCapacityHoldActors*3)return true;
+        VRage.Utils.MyLog.Default?.WriteLine($"SE-Vulkan: GPU scene ownership resumes ({buildActors.Count} actors, refused at {gpuCapacityHoldActors})");gpuCapacityHoldActors=0;return false;
+    }
+    void RefuseGpuScene(GpuSceneCapacityException error){
+        GpuCapacityFallbacks++;gpuCapacityHoldActors=Math.Max(1,buildActors.Count);
+        VRage.Utils.MyLog.Default?.WriteLine($"SE-Vulkan: GPU scene over capacity, drawing {buildActors.Count} actors through the pass path until the scene shrinks: {error.Message}");
+        ClearGpuOwnership();
+    }
     // In-place membership (native gpu_scene_place_members): adding or removing an actor of an already published
     // family reuses a spare slot, so only the first publication, view growth or a native fallback republishes.
     // SE_VULKAN_GPU_OPAQUE_IN_PLACE=0 restores a full republication on every membership change.
@@ -112,12 +127,13 @@ public sealed partial class VulkanScene {
     static readonly bool GpuRootPosesEnabled=System.Environment.GetEnvironmentVariable("SE_VULKAN_GPU_ROOT_POSES")!="0";
     static readonly bool GpuRootPosesVerify=System.Environment.GetEnvironmentVariable("SE_VULKAN_GPU_ROOT_POSES_VERIFY")=="1";
     bool GpuRootPosesActive=>GpuRootPosesEnabled&&GpuOwnedInputsEnabled;
-    sealed class GpuRootTrack {public VRage.Render.Scene.MyActor Root;public int Children;public int SentIndex=-1;}
+    // Keyed by the root's snapshot ID (ActorFrame.GroupRootId): the root MyActor may be destroyed before its children.
+    sealed class GpuRootTrack {public uint RootId;public int Children;public int SentIndex=-1;}
     readonly Dictionary<uint,GpuRootTrack> gpuRoots=new();NativeGpuRootPose[] gpuRootPoseArray=new NativeGpuRootPose[16];
     public long GpuRootSkips{get;private set;}public long GpuRootPoseSends{get;private set;}public long GpuRootVerifyChecks{get;private set;}public double GpuRootVerifyMaxError{get;private set;}
     unsafe void BindGpuRoot(ActorData data,ActorFrame frame,ref NativeGpuSceneActor input){
         if(!GpuRootPosesActive||!frame.RootValid||!frame.HasLocalAabb||frame.GroupRoot==null){UnbindGpuRoot(data);return;}
-        uint id=frame.GroupRoot.ID;if(!data.GpuRootBound||data.GpuRootId!=id){UnbindGpuRoot(data);if(!gpuRoots.TryGetValue(id,out var track))gpuRoots.Add(id,track=new GpuRootTrack{Root=frame.GroupRoot});track.Children++;data.GpuRootBound=true;data.GpuRootId=id;}
+        uint id=frame.GroupRootId;if(!data.GpuRootBound||data.GpuRootId!=id){UnbindGpuRoot(data);if(!gpuRoots.TryGetValue(id,out var track))gpuRoots.Add(id,track=new GpuRootTrack{RootId=id});track.Children++;data.GpuRootBound=true;data.GpuRootId=id;}
         var r=frame.RootRelative;input.RootOwner=id;input.RootFlags=1;input.RootScale=frame.RootScale;
         double[] rows={r.M11,r.M12,r.M13,r.M21,r.M22,r.M23,r.M31,r.M32,r.M33,r.M41,r.M42,r.M43};for(int i=0;i<12;i++)input.RootRelative[i]=rows[i];
         var box=frame.LocalAabb;input.RootLocalMin[0]=box.Min.X;input.RootLocalMin[1]=box.Min.Y;input.RootLocalMin[2]=box.Min.Z;input.RootLocalMax[0]=box.Max.X;input.RootLocalMax[1]=box.Max.Y;input.RootLocalMax[2]=box.Max.Z;
@@ -145,13 +161,13 @@ public sealed partial class VulkanScene {
     void CheckGpuCarry(ActorData data,bool skipped){if(!gpuCarryChecks.Remove(data))return;GpuRootCarryChecks++;if(GpuRootCarryChecks%100000==0)VRage.Utils.MyLog.Default?.WriteLine($"SE-Vulkan: root carry verify {GpuRootCarryChecks} checks, {GpuRootCarryMisses} misses");if(skipped)return;GpuRootCarryMisses++;
         if(GpuRootCarryMisses<=20)VRage.Utils.MyLog.Default?.WriteLine($"SE-Vulkan: root-carried actor {data.Id} needed a GPU commit (binding {data.GpuBindingDirty}, appearance {data.GpuAppearanceDirty})");}
     bool GpuRootCovers(ActorData data,ActorFrame frame,bool old,uint type,ulong family,ulong source,uint count)=>
-        data.GpuRootBound&&frame.RootValid&&frame.HasLocalAabb&&frame.GroupRoot!=null&&frame.GroupRoot.ID==data.GpuRootId&&frame.RootRelative==data.GpuRootRelative&&frame.RootScale==data.GpuRootScale&&frame.LocalAabb==data.GpuRootLocal
+        data.GpuRootBound&&frame.RootValid&&frame.HasLocalAabb&&frame.GroupRoot!=null&&frame.GroupRootId==data.GpuRootId&&frame.RootRelative==data.GpuRootRelative&&frame.RootScale==data.GpuRootScale&&frame.LocalAabb==data.GpuRootLocal
         &&data.GpuOld==old&&data.GpuType==type&&data.GpuFamily==family&&data.GpuSource==source&&data.GpuPoseCount==count&&data.GpuPoseFlags==(GpuPoseFlags(data,frame,old,type)|(old&&frame.HasParent?4u:0u))&&data.GpuPoseGroup==(data.OcclusionGroup?.QueryId??0);
     unsafe void SendGpuRootPoses(){
         int n=0;
         foreach(var track in gpuRoots.Values){
-            if(!buildActors.TryGetValue(track.Root.ID,out var rootData))continue;var frame=BuildFrameOf(rootData);if(frame.Destroyed||frame.WorldIndex==track.SentIndex)continue;
-            track.SentIndex=frame.WorldIndex;var m=frame.World;var pose=new NativeGpuRootPose{Owner=track.Root.ID,Scale=frame.ForwardScale};
+            if(!buildActors.TryGetValue(track.RootId,out var rootData))continue;var frame=BuildFrameOf(rootData);if(frame.Destroyed||frame.WorldIndex==track.SentIndex)continue;
+            track.SentIndex=frame.WorldIndex;var m=frame.World;var pose=new NativeGpuRootPose{Owner=track.RootId,Scale=frame.ForwardScale};
             double[] rows={m.M11,m.M12,m.M13,m.M21,m.M22,m.M23,m.M31,m.M32,m.M33,m.M41,m.M42,m.M43};for(int i=0;i<12;i++)pose.World[i]=rows[i];
             if(n==gpuRootPoseArray.Length)Array.Resize(ref gpuRootPoseArray,n*2);gpuRootPoseArray[n++]=pose;
         }
@@ -160,7 +176,7 @@ public sealed partial class VulkanScene {
     // SE_VULKAN_GPU_ROOT_POSES_VERIFY=1: the largest translation difference between a skipped actor's composed pose and
     // its own world matrix.
     void VerifyGpuRootPose(ActorData data,ActorFrame frame){
-        if(!buildActors.TryGetValue(frame.GroupRoot.ID,out var rootData))return;var composed=frame.RootRelative*BuildFrameOf(rootData).World;
+        if(!buildActors.TryGetValue(frame.GroupRootId,out var rootData))return;var composed=frame.RootRelative*BuildFrameOf(rootData).World;
         double error=Math.Max(Math.Abs(composed.M41-frame.World.M41),Math.Max(Math.Abs(composed.M42-frame.World.M42),Math.Abs(composed.M43-frame.World.M43)));
         for(int r=0;r<3;r++)for(int c=0;c<3;c++)error=Math.Max(error,Math.Abs(composed[r,c]-frame.World[r,c]));
         GpuRootVerifyChecks++;if(error>GpuRootVerifyMaxError)GpuRootVerifyMaxError=error;
@@ -175,7 +191,7 @@ public sealed partial class VulkanScene {
     public static bool GpuFallbackHoldEnabled=System.Environment.GetEnvironmentVariable("SE_VULKAN_GPU_FALLBACK_HOLD")!="0";
     static bool DitheredCubeInstance(byte[] bytes){for(int i=15;i<bytes.Length;i+=64)if(bytes[i]!=0)return true;return false;}
     void CommitGpuActors(){
-        bool enabled=GpuOpaqueOwnershipEnabled&&backend.GpuSceneEnabled&&backend.GpuSceneReady;if(enabled!=gpuActive){gpuActive=enabled;if(enabled){RefreshGroupBounds();gpuDirty.UnionWith(buildActors.Values);}else ClearGpuOwnership();}if(!enabled)return;
+        bool enabled=GpuOpaqueOwnershipEnabled&&backend.GpuSceneEnabled&&backend.GpuSceneReady&&!GpuCapacityHeld();if(enabled!=gpuActive){gpuActive=enabled;if(enabled){RefreshGroupBounds();gpuDirty.UnionWith(buildActors.Values);}else ClearGpuOwnership();}if(!enabled)return;
         if(gpuSparseActive!=GpuSparseAppearanceEnabled){gpuSparseActive=GpuSparseAppearanceEnabled;foreach(var actor in buildActors.Values){actor.GpuBindingDirty=true;actor.GpuAppearanceDirty=true;gpuDirty.Add(actor);}}
         if(!backend.SharedModelGeometryEnabled||ShadowSystem==null||!ShadowSystem.StockSchedulingEnabled||!ShadowSystem.StockFittingEnabled||!GroupOcclusionEnabled)throw new InvalidOperationException("GPU opaque scene requires stock shared geometry, shadow policies and root occlusion");
         foreach(uint id in gpuPreviousExclusions)if(!buildLights.Excluded.Contains(id)&&buildActors.TryGetValue(id,out var d))gpuDirty.Add(d);foreach(uint id in buildLights.Excluded)if(!gpuPreviousExclusions.Contains(id)&&buildActors.TryGetValue(id,out var d))gpuDirty.Add(d);gpuPreviousExclusions.Clear();gpuPreviousExclusions.UnionWith(buildLights.Excluded);
@@ -210,17 +226,19 @@ public sealed partial class VulkanScene {
         // Reserve every cascade/probe role and both roles for current lights.
         // Light growth republishes capacity; it never disables a selected view.
         uint capacity=(uint)Math.Min(64,15+buildLights.Spots.Count*2);
-        if((gpuTopologyDirty&&(!gpuPublished||!GpuInPlaceMembership))||packedCount>gpuViewCapacity){using var topologyProfile=ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.GpuTopologyPublication);backend.PublishGpuScene(capacity,0,0);gpuViewCapacity=capacity;gpuPublished=true;}gpuTopologyDirty=false;
+        if((gpuTopologyDirty&&(!gpuPublished||!GpuInPlaceMembership))||packedCount>gpuViewCapacity){using var topologyProfile=ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.GpuTopologyPublication);try{backend.PublishGpuScene(capacity,0,0);}catch(GpuSceneCapacityException error){RefuseGpuScene(error);return;}gpuViewCapacity=capacity;gpuPublished=true;}gpuTopologyDirty=false;
         var global=actorLodSettings.Global;var input=new NativeGpuOpaqueFrame{Coefficient=frame.Coefficient,Delta=frame.Delta,Flags=((frame.GlobalFlags&1)!=0?2u:0u)|((frame.GlobalFlags&2)!=0?1u:0u),Selection=(uint)frame.Selection,Epoch=++gpuEpoch,SmoothCameraDistance=frame.SmoothDistance,Hysteresis=global.HisteresisRatio,DeadZone=global.TransitionDeadZoneConst,DeadZoneMult=global.TransitionDeadZoneDistanceMult,MaximumSeconds=global.MaxTransitionInSeconds,MinimumSeconds=global.MinTransitionInSeconds,DistanceAdd=global.ObjectDistanceAdd,DistanceMult=global.ObjectDistanceMult};for(int n=0;n<3;n++)input.Camera[n]=frame.Camera[n];
         backend.SetSpotRedraw(buildLights.SpotStatic,buildLights.SpotDynamic);
         using(ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.NativePassPrepare))
-        using(ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.GpuResidentQueue))backend.QueueGpuSceneFrame(ref input,packed,packedCount);
-        NativePassQueryResult[] results;
+        using(ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.GpuResidentQueue))
+            // Membership growth republishes inside the queue call (native queue_gpu_scene_frame), so it can refuse too.
+            try{backend.QueueGpuSceneFrame(ref input,packed,packedCount);}catch(GpuSceneCapacityException error){RefuseGpuScene(error);return;}
+        NativePassQueryResult[] results;int queryCount;
         using(ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.GpuRootQueries)){
-            var queries=backend.GetGpuQueries(packed,packedCount);results=gpuQueryResults;if(results.Length!=queries.Length)gpuQueryResults=results=new NativePassQueryResult[queries.Length];
-            for(int i=0;i<queries.Length;i++){var q=queries[i];ulong hidden=0;if(buildActors.TryGetValue(q.Representative,out var actor)){if((q.Views&1)!=0&&QueryGroupVisibility(q.Representative))hidden|=1;uint cascades=(uint)(q.Views>>1)&255;hidden|=(ulong)(cascades&~FilterShadowGroupCascades(actor,cascades))<<1;}results[i]=new(){Group=q.Group,HiddenViews=hidden};}
+            var queries=backend.GetGpuQueries(packed,packedCount,out queryCount);results=gpuQueryResults;if(results.Length<queryCount)gpuQueryResults=results=new NativePassQueryResult[Math.Max(queryCount,results.Length*2)];
+            for(int i=0;i<queryCount;i++){var q=queries[i];ulong hidden=0;if(buildActors.TryGetValue(q.Representative,out var actor)){if((q.Views&1)!=0&&QueryGroupVisibility(q.Representative))hidden|=1;uint cascades=(uint)(q.Views>>1)&255;hidden|=(ulong)(cascades&~FilterShadowGroupCascades(actor,cascades))<<1;}results[i]=new(){Group=q.Group,HiddenViews=hidden};}
         }
-        using(ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.GpuVisibilityPublication))backend.PublishGpuVisibility(results);
+        using(ClientPlugin.Diagnostics.RendererCpuProfiler.Measure(ClientPlugin.Diagnostics.RendererCpuProfiler.Phase.GpuVisibilityPublication))backend.PublishGpuVisibility(results,queryCount);
     }
     void ClearGpuOwnership(){foreach(var data in buildActors.Values)RemoveGpuActor(data);if(gpuActive||gpuFamilies.Count!=0)backend.ClearGpuScene();gpuFamilies.Clear();gpuFamilyMaterials.Clear();gpuRelevantMaterials.Clear();gpuSources.Clear();gpuRoots.Clear();gpuIdentitySource=0;gpuDirty.Clear();gpuPreviousExclusions.Clear();gpuActive=false;gpuTopologyDirty=false;gpuPublished=false;gpuDeferred.Clear();gpuPlacedFamilies.Clear();gpuRegisterFrames=0;}
 }

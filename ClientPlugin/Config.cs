@@ -47,6 +47,35 @@ public sealed class Config : INotifyPropertyChanged
         get => values.InterpolateMotion;
         set { if (values.InterpolateMotion == value) return; values.InterpolateMotion = value; Changed(); }
     }
+    // Render limits: DX11's values by default, raised here or on the Vulkan/Graphics Rich HUD page.
+    // Applied to the running renderer at the next frame (RenderLimitsApplier).
+    [Slider(RenderLimits.DefaultParticles, RenderLimits.MaxParticles, RenderLimits.ParticleStep, SliderAttribute.SliderType.Integer, "GPU particle limit",
+        "Most GPU particles alive at once. DX11 and the default: 409,600. Each particle costs about 100 bytes of video memory. Changing it clears the particles alive now.")]
+    public int ParticleLimit
+    {
+        get => RenderLimits.Particles(values.ParticleLimit);
+        set { value = RenderLimits.Particles(value); if (values.ParticleLimit == value) return; values.ParticleLimit = value; Changed(); }
+    }
+    [Slider(RenderLimits.DefaultPointLights, RenderLimits.MaxPointLights, RenderLimits.PointLightStep, SliderAttribute.SliderType.Integer, "Point light limit",
+        "Most point lights drawn at Extreme light quality; lower qualities keep DX11's 256 / 512 / 2048. DX11 and the default: 4096. Each screen tile still lists its nearest 4096.")]
+    public int PointLightLimit
+    {
+        get => RenderLimits.PointLights(values.PointLightLimit);
+        set { value = RenderLimits.PointLights(value); if (values.PointLightLimit == value) return; values.PointLightLimit = value; Changed(); }
+    }
+    [Slider(RenderLimits.DefaultShadowedSpots, RenderLimits.MaxShadowedSpots, 1, SliderAttribute.SliderType.Integer, "Shadowed spotlight limit",
+        "Most spotlights that cast shadows, nearest first. Default: 4, as DX11. Each costs CPU and GPU time every frame and two shadow maps.")]
+    public int ShadowedSpotLimit
+    {
+        get => RenderLimits.ShadowedSpots(values.ShadowedSpotLimit);
+        set { value = RenderLimits.ShadowedSpots(value); if (values.ShadowedSpotLimit == value) return; values.ShadowedSpotLimit = value; Changed(); }
+    }
+    [Button("Reset render limits", "Set the particle, point light and shadowed spotlight limits back to their defaults.")]
+    public void ResetRenderLimitsAndRefresh() { ResetRenderLimits(); Plugin.RefreshSettingsDialog(); }
+    internal void ResetRenderLimits()
+    {
+        ParticleLimit = RenderLimits.DefaultParticles; PointLightLimit = RenderLimits.DefaultPointLights; ShadowedSpotLimit = RenderLimits.DefaultShadowedSpots;
+    }
     [Button("Smooth Frames", "Set the Vulkan frame cap and interpolate motion between simulation ticks.")]
     public void ShowSmoothFrames() => SmoothFramesScreen.Show();
     [Button("Advanced", "Configure Vulkan rendering and scheduling. Changes apply at the next game restart.")]

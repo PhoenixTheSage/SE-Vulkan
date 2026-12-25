@@ -12,6 +12,8 @@ public static partial class WorldConstants
     static readonly System.Collections.Concurrent.ConcurrentDictionary<(string Prefix,string Name),string> MemberPaths=new();
     static string MemberPath(string prefix,string name)=>MemberPaths.GetOrAdd((prefix,name),static key=>key.Prefix+key.Name);
     [ThreadStatic] static float[] matrixScratch;
+    // DX11's per-quality point-light limit. It is the per-tile list length (maxTileLights) at every
+    // quality; the total drawn at Extreme may be raised (RenderLimitValues.PointLightBudget).
     public static uint PointLightCapacity(MyRenderQualityEnum quality)=>quality switch {
         MyRenderQualityEnum.LOW=>256,MyRenderQualityEnum.NORMAL=>512,
         MyRenderQualityEnum.HIGH=>2048,MyRenderQualityEnum.EXTREME=>4096,

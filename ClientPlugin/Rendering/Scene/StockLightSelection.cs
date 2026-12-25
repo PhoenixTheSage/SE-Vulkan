@@ -23,17 +23,43 @@ internal static class StockLightSelection
         public Row(T item,Func<T,float> distance){Item=item;Distance=MathHelper.RoundOn2(distance(item));}
     }
     static List<T> Items<T>(List<Row<T>> rows)=>rows.ConvertAll(row=>row.Item);
+    // Within budget the candidates are returned as they are (no per-frame copy): callers only read the result, before
+    // the next query clears the candidate list.
     public static List<T> Spots<T>(List<T> candidates,Func<T,float> distance)
     {
-        if(candidates.Count<=32)return new List<T>(candidates);
+        if(candidates.Count<=32)return candidates;
         var rows=candidates.ConvertAll(item=>new Row<T>(item,distance));
         rows.Sort((a,b)=>a.Distance.CompareTo(b.Distance));
         rows.RemoveRange(32,rows.Count-32);return Items(rows);
     }
+    public interface IShadowCaster
+    {
+        // MyLightComponent.ViewerDistanceSquared: camera to the light's bounds, 0 inside them.
+        float ShadowDistance {get;}
+        // This light's place in the last ranking, int.MaxValue when it got no shadow map.
+        int LastSpotShadowIndex {get;set;}
+    }
+    // MyShadows.SetVisibleLights and PrepareSpotlights: the nearest lights get the shadow maps, and on equal distance the
+    // light that had one keeps it. The query order must not decide: it changes as the view moves (incremental group
+    // culling swaps entries, groups change between cached, incremental and tree results), so shadows would jump between
+    // lights. Insertion sort: at most 32 lights, stable, no allocation. Ranks the lights in place.
+    public static void RankShadowCasters<T>(List<T> casters,int limit) where T:class,IShadowCaster
+    {
+        for(int i=1;i<casters.Count;i++){
+            var item=casters[i];float distance=item.ShadowDistance;int last=item.LastSpotShadowIndex,at=i;
+            for(;at>0;at--){
+                var other=casters[at-1];int order=other.ShadowDistance.CompareTo(distance);
+                if(order<0||order==0&&other.LastSpotShadowIndex<=last)break;
+                casters[at]=other;
+            }
+            casters[at]=item;
+        }
+        for(int i=0;i<casters.Count;i++)casters[i].LastSpotShadowIndex=i<limit?i:int.MaxValue;
+    }
     public static List<T> Points<T>(List<T> candidates,List<Group> groups,int capacity,Func<T,float> distance)
     {
         if(capacity<=0)throw new ArgumentOutOfRangeException(nameof(capacity));
-        if(candidates.Count<=capacity)return new List<T>(candidates);
+        if(candidates.Count<=capacity)return candidates;
         var rows=candidates.ConvertAll(item=>new Row<T>(item,distance));
         int roots=Math.Min(candidates.Count,Math.Min(capacity,groups.Count>0?groups[0].Start:candidates.Count));
         var selected=rows.GetRange(0,roots);
