@@ -129,6 +129,10 @@
     [ValidateSet('individual','batch')][string]$NsightGpuWorkload='individual',
     # Keep the source profile's local DevFolder plugins (and their Storage settings) instead of only Vulkan.
     [switch]$UserPlugins,
+    # With SE-FG in the profile: alternating frame generation off/on legs in one process, camera turning (framegen-ab.json).
+    [switch]$CompareFrameGen,
+    # Earlier run root: start from a copy of its shader and pipeline cache (skips the cold compile).
+    [string]$ShaderCacheFrom,
     # Use the renderer's optimized product defaults instead of legacy harness feature overrides.
     [switch]$ProductRenderingDefaults,
     [switch]$PassThru
@@ -236,7 +240,12 @@ if(Test-Path -LiteralPath $sourcesPath){
     $sources=[xml](Get-Content -LiteralPath $sourcesPath -Raw)
     foreach($name in 'LocalPluginSources','RemotePluginSources'){if($UserPlugins -and $name -eq 'LocalPluginSources'){continue};$node=$sources.DocumentElement.SelectSingleNode($name);if($node){$node.RemoveAll()}}
     # The Vulkan repository's own source entry shares the plugin id and would replace the benchmark build.
-    if($UserPlugins){$node=$sources.DocumentElement.SelectSingleNode('LocalPluginSources');if($node){foreach($plugin in @($node.ChildNodes)){$folder=$plugin.SelectSingleNode('Folder');if($folder -and [IO.Path]::GetFullPath($folder.InnerText).TrimEnd('') -eq [IO.Path]::GetFullPath($repository).TrimEnd('')){[void]$node.RemoveChild($plugin)}}}}
+    if($UserPlugins){
+        # From a git worktree the user's entry names the main checkout, not this folder.
+        $ownFolders=@($repository,(Split-Path -Parent (& git -C $repository rev-parse --path-format=absolute --git-common-dir)))|ForEach-Object{[IO.Path]::GetFullPath($_).TrimEnd('\')}
+        $node=$sources.DocumentElement.SelectSingleNode('LocalPluginSources')
+        if($node){foreach($plugin in @($node.ChildNodes)){$folder=$plugin.SelectSingleNode('Folder');if($folder -and $ownFolders -contains [IO.Path]::GetFullPath($folder.InnerText).TrimEnd('\')){[void]$node.RemoveChild($plugin)}}}
+    }
     $sources.Save($sourcesPath)
 }
 Copy-Item -LiteralPath (Join-Path $sourcePulsar 'Interim/config.xml') -Destination $edition
@@ -312,6 +321,7 @@ foreach($file in 'Sandbox.sbc','Sandbox_config.sbc'){
     if(Test-Path -LiteralPath $path){$checkpoint=[xml](Get-Content -LiteralPath $path -Raw);$autosave=$checkpoint.SelectSingleNode('//Settings/AutoSaveInMinutes');if($autosave){$autosave.InnerText='0';$checkpoint.Save($path)}}
 }
 Copy-Item -LiteralPath (Join-Path $sourceData 'SpaceEngineers.cfg') -Destination $data
+if($ShaderCacheFrom){Copy-Item -LiteralPath (Join-Path $ShaderCacheFrom 'GameData/Storage/Vulkan') -Destination (Join-Path $data 'Storage') -Recurse}
 if($IdleEffects){
     foreach($name in 'SpaceEngineersDLSS','SpaceEngineersFRS','SpaceEngineersFrameGen','Clouds','Shadows','Aurora','FinalFrontier','SERT','HdrRender','HdrOutput'){
         $path=Join-Path $data ('Storage/'+$name+'.cfg')
@@ -403,6 +413,7 @@ $changes.SE_VULKAN_COMPARE_ASYNC_PRESENT=if($CompareAsyncPresent){'1'}else{'0'}
 $changes.SE_VULKAN_MATCH_FRAME=if($MatchFrame){if(!$SelectionAudit){throw 'MatchFrame requires paused SelectionAudit'};(Resolve-Path -LiteralPath $MatchFrame).Path}else{''}
 $changes.SE_VULKAN_BENCHMARK_FRAME=if($BenchmarkFrame){if($SelectionAudit -or $MatchFrame){throw 'BenchmarkFrame cannot be combined with paused SelectionAudit/MatchFrame'};(Resolve-Path -LiteralPath $BenchmarkFrame).Path}else{''}
 $changes.SE_VULKAN_PRESENT_SAMPLES='1'
+$changes.SE_VULKAN_FRAMEGEN_AB=if($CompareFrameGen){'1'}else{'0'}
 $changes.SE_VULKAN_HARNESS_UNCAPPED=if($Uncapped){'1'}else{'0'}
 $changes.SE_VULKAN_BULK_MODELS=if($BulkModels){'1'}else{'0'}
 $changes.SE_VULKAN_COMPARE_BULK_MODELS=if($CompareBulkModels){'1'}else{'0'}

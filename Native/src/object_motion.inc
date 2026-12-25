@@ -78,7 +78,7 @@ float motion_distance_fade(const WorldSlot& slot,uint32_t pipeline){
 // SE_VULKAN_MOTION_ON_DEMAND=0 replays every frame.
 bool motion_on_demand=true;
 bool object_motion_wanted(){
-    bool native_consumer=!motion_on_demand||ngx_active()||fsr_active()||(display_flags&(2|4))||gbuffer_velocity_probe!=0;
+    bool native_consumer=!motion_on_demand||ngx_active()||fsr_active()||(display_flags&4)||fg_generating.load(std::memory_order_relaxed)||gbuffer_velocity_probe!=0;
     if(native_consumer)return true;
     // No demand declaration (including an older Anomaly) keeps the original admission.
     if(!guest.demand_valid || guest.demand_frame!=uint32_t(stats.submitted_frames))

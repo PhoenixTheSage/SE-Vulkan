@@ -3,14 +3,17 @@ struct DisplayState {
     VkPipelineLayout pipeline_layout{}, warp_pipeline_layout{};
     VkPipeline upscale{}, interpolate{};
     Image color[2]{}, interpolant{}, zero{}, depth_copy[2]{};
-    Buffer constants[2]{};
-    VkSemaphore acquire{};
+    Buffer constants[3]{}; // [0] upscale, [1..2] warp per frame slot
+    VkSemaphore acquire[2]{}; // per frame slot: the generated frame's swapchain image
     uint32_t width{}, height{}, index{}, depth_w{}, depth_h{}, depth_index{};
     uint8_t visited[3]{}, depth_visited[2]{};
     bool ready{}, interpolant_ready{}, zero_ready{}, depth_ready{}, upscale_ready{};
     VkImageView compose{}, upscale_view{};
     VkImage upscale_handle{};
     uint32_t upscale_w{}, upscale_h{};
+    // Warp planned by prepare_display. It runs after the AfterUpscale guests, so both frames carry their work.
+    struct Warp { bool active{}, color_history{}; uint32_t write{}, in_w{}, in_h{}, out_w{}, out_h{}; VkImageView motion{}; } warp;
+    uint32_t generated_index = UINT32_MAX; // acquired swapchain image of this frame's generated frame
 };
 DisplayState display_state;
 
@@ -29,11 +32,11 @@ void cleanup_display() noexcept {
     if (display_state.warp_layout) vkDestroyDescriptorSetLayout(device, display_state.warp_layout, nullptr);
     if (display_state.pipeline_layout) vkDestroyPipelineLayout(device, display_state.pipeline_layout, nullptr);
     if (display_state.layout) vkDestroyDescriptorSetLayout(device, display_state.layout, nullptr);
-    if (display_state.acquire) vkDestroySemaphore(device, display_state.acquire, nullptr);
+    for (auto semaphore : display_state.acquire) if (semaphore) vkDestroySemaphore(device, semaphore, nullptr);
     for (auto& image : display_state.color) destroy_image(image);
     for (auto& image : display_state.depth_copy) destroy_image(image);
     destroy_image(display_state.interpolant); destroy_image(display_state.zero);
-    destroy_buffer(display_state.constants[0]); destroy_buffer(display_state.constants[1]);
+    for (auto& constants : display_state.constants) destroy_buffer(constants);
     display_state = {};
 }
 
@@ -100,7 +103,7 @@ void init_display() {
     display_state.warp_pipeline_layout = world_pipeline_layout(display_state.warp_layout);
     display_state.interpolate = display_load("display_interpolate_cs.spv", display_state.warp_pipeline_layout, true);
     display_state.constants[0] = make_buffer(32, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
-    display_state.constants[1] = make_buffer(32, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
+    for (int i = 1; i < 3; ++i) display_state.constants[i] = make_buffer(32, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
     guest_ensure_samplers();
 }
 
@@ -146,8 +149,11 @@ struct FgLive {
     SevkFrameGenStatus status{};
     uint32_t generate_count{}, skip_count{}, game_presents{}, display_presents{}, used_velocity{};
     float game_fps{}, display_fps{}, scale_x{1.f}, scale_y{1.f};
-    std::chrono::steady_clock::time_point window{}, last_game{}, refresh_probe{};
-    bool have_game{}, refresh_capped{}, was_capped{}, last_failed{}, probed{};
+    std::chrono::steady_clock::time_point window{}, last_game{}, refresh_probe{}, cap_changed{};
+    double interval{}; // smoothed seconds between real frames
+    double to_real_ms{}, to_generated_ms{}; // smoothed time on screen of the generated and of the real frame
+    double split{}, slack_ms{}, queue_ms{}, acquire_ms{}, gpu_ms{}, generated_call_ms{}, real_call_ms{}; // smoothed waits: recording for a present and an image, worker for the GPU and in vkQueuePresentKHR
+    bool have_game{}, refresh_capped{}, last_failed{}, probed{};
     int refresh_hz{};
     char path[64]{};
     char error[192]{};
@@ -169,17 +175,23 @@ static void fg_roll_fps(FgLive& live, std::chrono::steady_clock::time_point now)
     live.window = now;
 }
 
-static void fg_probe_refresh(FgLive& live) {
+static void fg_probe_refresh(FgLive& live, void* window) {
     auto now = std::chrono::steady_clock::now();
     if (live.probed && now - live.refresh_probe < std::chrono::seconds(2)) return;
     live.refresh_probe = now;
     live.probed = true;
     int hz = 0;
 #ifdef _WIN32
+    // The monitor the window is on, not the primary one.
+    MONITORINFOEXW monitor{};
+    monitor.cbSize = sizeof(monitor);
+    const wchar_t* name = window && GetMonitorInfoW(MonitorFromWindow(static_cast<HWND>(window), MONITOR_DEFAULTTONEAREST), reinterpret_cast<MONITORINFO*>(&monitor)) ? monitor.szDevice : nullptr;
     DEVMODEW mode{};
     mode.dmSize = sizeof(mode);
-    if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency >= 30 && mode.dmDisplayFrequency <= 500)
+    if (EnumDisplaySettingsW(name, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency >= 30 && mode.dmDisplayFrequency <= 1000)
         hz = int(mode.dmDisplayFrequency);
+#else
+    (void)window;
 #endif
     if (hz >= 30) live.refresh_hz = hz;
 }
@@ -199,29 +211,24 @@ void fg_assign(const char* path, const char* error, float scale_x, float scale_y
 }
 
 void fg_count_skip() { auto& live = fg_live(); std::lock_guard<std::mutex> lock(live.mu); ++live.skip_count; }
-void fg_count_generate() { auto& live = fg_live(); std::lock_guard<std::mutex> lock(live.mu); ++live.generate_count; live.last_failed = false; }
 
+// The game already fills the display, so a second frame per refresh is never seen whole. Judged on the smoothed
+// real-frame interval: the time since the last frame, read while the next one records, is only part of an interval
+// and called 120 fps "capped" on a 240 Hz display. A decision holds for a second, so the cost of generating cannot
+// flip it back and forth.
 bool fg_refresh_blocked() {
     auto& live = fg_live();
     std::lock_guard<std::mutex> lock(live.mu);
-    fg_probe_refresh(live);
-    bool capped = false;
-    if (live.refresh_hz >= 30 && live.have_game) {
-        double period = 1.0 / live.refresh_hz;
-        double ratio = std::chrono::duration<double>(std::chrono::steady_clock::now() - live.last_game).count() / period;
-        capped = live.refresh_capped ? ratio < 1.25 : ratio < 1.12;
+    fg_probe_refresh(live, native_window);
+    if (live.refresh_hz < 30 || live.interval <= 0.0) return live.refresh_capped = false;
+    double ratio = live.interval * live.refresh_hz;
+    bool capped = ratio < (live.refresh_capped ? 1.25 : 1.12);
+    auto now = std::chrono::steady_clock::now();
+    if (capped != live.refresh_capped && now - live.cap_changed >= std::chrono::seconds(1)) {
+        live.refresh_capped = capped;
+        live.cap_changed = now;
     }
-    live.was_capped = live.refresh_capped;
-    live.refresh_capped = capped;
-    return capped;
-}
-
-bool fg_consume_uncap() {
-    auto& live = fg_live();
-    std::lock_guard<std::mutex> lock(live.mu);
-    if (!live.was_capped || live.refresh_capped) return false;
-    live.was_capped = false;
-    return true;
+    return live.refresh_capped;
 }
 
 void fg_note_game() {
@@ -229,6 +236,10 @@ void fg_note_game() {
     auto& live = fg_live();
     std::lock_guard<std::mutex> lock(live.mu);
     auto now = std::chrono::steady_clock::now();
+    if (live.have_game) {
+        double seconds = std::chrono::duration<double>(now - live.last_game).count();
+        if (seconds < 0.25) live.interval = live.interval > 0.0 ? live.interval * 0.95 + seconds * 0.05 : seconds;
+    }
     live.last_game = now;
     live.have_game = true;
     ++live.game_presents;
@@ -239,11 +250,31 @@ void fg_note_game() {
 void fg_presented() {
     auto& live = fg_live();
     std::lock_guard<std::mutex> lock(live.mu);
-    std::snprintf(live.path, sizeof(live.path), "interpolated-after-present");
-    live.error[0] = 0;
+    ++live.generate_count;
     live.last_failed = false;
     ++live.display_presents;
     fg_roll_fps(live, std::chrono::steady_clock::now());
+}
+
+// How long each half of the pair stayed up. Even halves are the point of generating; the status page shows them.
+void fg_note_split(bool split) {
+    auto& live = fg_live();
+    std::lock_guard<std::mutex> lock(live.mu);
+    live.split = live.split * 0.95 + (split ? 0.05 : 0.0);
+}
+
+void fg_note_wait(double FgLive::* wait, uint64_t begin_ns) {
+    double ms = double(present_clock() - begin_ns) / 1e6;
+    auto& live = fg_live();
+    std::lock_guard<std::mutex> lock(live.mu);
+    live.*wait = live.*wait * 0.95 + ms * 0.05;
+}
+
+void fg_note_pacing(double to_real_ms, double to_generated_ms) {
+    auto& live = fg_live();
+    std::lock_guard<std::mutex> lock(live.mu);
+    live.to_real_ms = live.to_real_ms > 0.0 ? live.to_real_ms * 0.95 + to_real_ms * 0.05 : to_real_ms;
+    if (to_generated_ms > 0.0) live.to_generated_ms = live.to_generated_ms > 0.0 ? live.to_generated_ms * 0.95 + to_generated_ms * 0.05 : to_generated_ms;
 }
 
 void fg_present_failed(const char* path, const char* error) {
@@ -263,7 +294,7 @@ void fg_publish() {
     status.enabled = (display_flags & 2) ? 1u : 0u;
     status.loaded = display_state.interpolate ? 1u : 0u;
     status.ready = display_state.interpolate && display_state.ready && display_state.depth_ready ? 1u : 0u;
-    status.eligible = (!fg_denied && (!swapchain || swap_transfer)) ? 1u : 0u;
+    status.eligible = !fg_denied ? 1u : 0u;
     status.vsync = vsync ? 1u : 0u;
     status.refresh_hz = uint32_t(std::max(0, live.refresh_hz));
     status.width = display_state.width ? display_state.width : extent.width;
@@ -280,6 +311,11 @@ void fg_publish() {
     std::snprintf(status.error, sizeof(status.error), "%s", live.error);
     std::snprintf(status.device, sizeof(status.device), "%s", stats.device_name);
     std::snprintf(status.evidence, sizeof(status.evidence), "%s", live.evidence[0] ? live.evidence : "Motion vectors: no evaluate attempted");
+    if (live.to_real_ms > 0.0 && fg_generating.load(std::memory_order_relaxed)) {
+        size_t used = std::strlen(status.evidence);
+        std::snprintf(status.evidence + used, sizeof(status.evidence) - used, " pacing=%.1f+%.1fms split=%.0f%% wait=%.1f/%.1f/%.1f call=%.1f/%.1f", live.to_real_ms, live.to_generated_ms,
+            live.split * 100.0, live.slack_ms, live.queue_ms + live.acquire_ms, live.gpu_ms, live.generated_call_ms, live.real_call_ms);
+    }
     live.status = status;
 }
 
@@ -319,17 +355,19 @@ void display_warp(VkCommandBuffer cmd, int write, VkImageView current, VkImage c
     struct Constants { uint32_t width, height; float inv_width, inv_height, scale_x, scale_y; uint32_t inverted, reactive; };
     static_assert(sizeof(Constants) == 32, "framegen constants are 32 bytes");
     Constants values{out_w, out_h, 1.f / float(out_w), 1.f / float(out_h), scale_x, scale_y, 1u, has_reactive};
-    auto& constants = display_state.constants[1];
+    auto& constants = display_state.constants[1 + slot_index];
     std::memcpy(constants.mapped, &values, sizeof(values));
     check(vmaFlushAllocation(allocator, constants.memory, 0, 32), "flush framegen constants");
     auto& dest = display_state.interpolant;
+    // An upscaler or an AfterUpscale guest may have written it last.
     barrier(cmd, current_image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT,
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     bool first = !display_state.visited[2];
     display_state.visited[2] = 1;
     barrier(cmd, dest.handle, first ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_ASPECT_COLOR_BIT,
-        first ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        // The previous frame's present pass reads it in the fragment stage and may still be on the GPU.
+        first ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
         first ? 0 : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     auto set = world_set(world.slots[slot_index], display_state.warp_layout);
@@ -353,7 +391,9 @@ void display_warp(VkCommandBuffer cmd, int write, VkImageView current, VkImage c
     (void)write;
 }
 
-void present_generated_color(VkCommandBuffer cmd, uint32_t index) {
+// Records the generated frame's swapchain pass into the frame's own command buffer, after the real one. compose_world
+// already wrote the composition dimensions both passes read, and prepared this frame's HUD depth.
+void record_generated_color(VkCommandBuffer cmd, uint32_t index) {
     // Same grade as the real swapchain pass. Stock tonemap stores encoded sRGB
     // in UNORM; post.compose decodes it and the sRGB attachment encodes once.
     // A raw blit of those bytes onto an sRGB image encodes them a second time
@@ -389,25 +429,66 @@ void present_generated_color(VkCommandBuffer cmd, uint32_t index) {
     rendering.pDepthAttachment = &depth_attachment;
     vkCmdBeginRendering(cmd, &rendering);
     auto& wslot = world.slots[slot_index];
-    float dimensions[]{float(world.width ? world.width : extent.width), float(world.height ? world.height : extent.height),
-        float(extent.width), float(extent.height), hdr_active ? 1.f : 0.f, 0, 0, 0};
-    std::memcpy(wslot.dimensions.mapped, dimensions, 32);
-    check(vmaFlushAllocation(allocator, wslot.dimensions.memory, 0, 32), "flush generated frame dimensions");
     auto set = world_light_set(wslot);
     world_write_image(set, 152, display_state.interpolant.view);
     VkPipeline grade = post.output && post.compose ? post.compose : world.compose;
     if (grade) world_fullscreen(cmd, grade, set, world.light_pipeline_layout);
-    if(transparency.output_depth_ready)render_output_billboards(cmd,wslot);
+    if (transparency.output_depth_ready) render_output_billboards(cmd, wslot);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 0, 1, &slots[slot_index].descriptor, 0, nullptr);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 2, 1, &shadow_descriptor, 0, nullptr);
     emit_sprites(cmd, extent, frame_sprites.data(), static_cast<uint32_t>(frame_sprites.size()),
-        sprite_pipeline, additive_pipeline, sprite_premul_pipeline, sprite_premul_additive_pipeline, 0, 0, true);
+        sprite_pipeline, additive_pipeline, sprite_premul_pipeline, sprite_premul_additive_pipeline,
+        sprite_w ? float(sprite_w) : float(extent.width), sprite_h ? float(sprite_h) : float(extent.height), true);
     vkCmdEndRendering(cmd);
     barrier(cmd, image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_ASPECT_COLOR_BIT,
         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0);
 }
 
-void display_try_warp(VkCommandBuffer cmd, uint32_t write, VkImageView motion, uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h) {
+// Frame generation runs this frame. While it cannot help, nothing is copied, warped or kept for it, and the motion
+// target is not drawn on its behalf (fg_generating). Warm-up lets motion producers restart before a warp trusts them.
+std::atomic<bool> fg_generating{false};
+uint32_t fg_warmup{};
+bool fg_admit() {
+    const char* path = nullptr; const char* why = "";
+    if (!(display_flags & 2)) { fg_generating = false; display_state.depth_ready = false; return false; }
+    if (vsync) { path = "vsync"; why = "Turn VSync off. With VSync on the extra frame waits a refresh and halves FPS."; }
+    else if (!swapchain || fg_denied || !swap_for_generated || (actual_present_mode != VK_PRESENT_MODE_IMMEDIATE_KHR && actual_present_mode != VK_PRESENT_MODE_MAILBOX_KHR)) {
+        path = "no-immediate"; why = "Neither immediate nor mailbox present is available, so the extra frame would queue."; }
+    else if (!paced_presents() || swap_spare_images < 3) { path = "no-pacing"; why = "The present worker or a spare swapchain image is unavailable, so the extra frame cannot be paced."; }
+    else if (fg_refresh_blocked()) path = "refresh-cap";
+    if (path) {
+        fg_generating = false; display_state.depth_ready = false;
+        fg_assign(path, why, 1.f, 1.f, false);
+        return false;
+    }
+    if (!fg_generating.exchange(true)) { fg_warmup = 4; display_state.depth_ready = false; }
+    return true;
+}
+
+// Acquires the generated frame's image without waiting: the frame is dropped when none is free.
+bool acquire_generated_image() {
+    auto& semaphore = display_state.acquire[slot_index];
+    if (!semaphore) {
+        VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        check(vkCreateSemaphore(device, &info, nullptr, &semaphore), "display acquire semaphore");
+    }
+    uint32_t index = 0;
+    std::lock_guard exclusive(queue_mutex);
+    VkResult acquired = reflex.host_call([&]{return vkAcquireNextImageKHR(device, swapchain, 0, semaphore, VK_NULL_HANDLE, &index);});
+    if (acquired == VK_ERROR_OUT_OF_DATE_KHR) surface_dirty = true;
+    if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) return false;
+    display_state.generated_index = index;
+    return true;
+}
+
+// Runs the planned warp once the real swapchain image is acquired and AfterUpscale guests have drawn.
+void display_run_warp(VkCommandBuffer cmd) {
+    auto plan = display_state.warp;
+    display_state.warp = {};
+    if (!plan.active) return;
+    if (!target_ready || frame_decoupled) { display_state.depth_ready = false; return; }
+    uint32_t write = plan.write, in_w = plan.in_w, in_h = plan.in_h, out_w = plan.out_w, out_h = plan.out_h;
+    VkImageView motion = plan.motion;
     bool motion_ok = world.motion.view && world.motion_w == in_w && world.motion_h == in_h;
     float scale_x = in_w ? float(out_w) / float(in_w) : 1.f;
     float scale_y = in_h ? float(out_h) / float(in_h) : 1.f;
@@ -423,31 +504,6 @@ void display_try_warp(VkCommandBuffer cmd, uint32_t write, VkImageView motion, u
         motion_ok = true;
         scale_x = float(out_w) / float(anomaly_w);
         scale_y = float(out_h) / float(anomaly_h);
-    }
-    if (vsync) {
-        display_state.depth_ready = false;
-        fg_assign("vsync", "Turn VSync off. Extra Present with VSync on waits a refresh and halves FPS.", scale_x, scale_y, motion_ok, source, reactive_name);
-        return;
-    }
-    if (fg_denied || actual_present_mode != VK_PRESENT_MODE_IMMEDIATE_KHR) {
-        display_state.depth_ready = false;
-        fg_assign("no-immediate", "Immediate present is unavailable, so the extra frame would queue.", scale_x, scale_y, motion_ok, source, reactive_name);
-        return;
-    }
-    if (!swap_transfer) {
-        display_state.depth_ready = false;
-        fg_assign("no-swapchain", "Swapchain cannot copy the interpolant.", scale_x, scale_y, motion_ok, source, reactive_name);
-        return;
-    }
-    if (fg_refresh_blocked()) {
-        display_state.depth_ready = false;
-        fg_assign("refresh-cap", "", scale_x, scale_y, motion_ok, source, reactive_name);
-        return;
-    }
-    if (fg_consume_uncap()) {
-        display_state.depth_ready = false;
-        fg_assign("refresh-uncap", "", scale_x, scale_y, motion_ok, source, reactive_name);
-        return;
     }
     if (!world.gbuffer[3].handle) {
         fg_assign("no-scene", "", scale_x, scale_y, false, source, reactive_name);
@@ -466,7 +522,9 @@ void display_try_warp(VkCommandBuffer cmd, uint32_t write, VkImageView motion, u
     uint32_t depth_write = display_state.depth_index & 1u;
     display_store_depth(cmd, display_state.depth_copy[depth_write], display_state.depth_visited[depth_write] != 0);
     display_state.depth_visited[depth_write] = 1;
-    bool history = display_state.ready && display_state.depth_ready && motion_ok && (!anomaly || guest.frame.history_valid != 0);
+    bool warming = fg_warmup != 0;
+    if (warming) --fg_warmup;
+    bool history = plan.color_history && display_state.depth_ready && motion_ok && !warming && (!anomaly || guest.frame.history_valid != 0);
     VkImageView current_depth = display_state.depth_copy[depth_write].view;
     VkImageView previous_depth = display_state.depth_copy[depth_write ^ 1u].view;
     display_state.depth_index ^= 1u;
@@ -475,8 +533,13 @@ void display_try_warp(VkCommandBuffer cmd, uint32_t write, VkImageView motion, u
         fg_count_skip();
         const char* why = anomaly && guest.frame.history_valid == 0
             ? "Anomaly velocity history is invalid."
-            : (motion_ok ? "" : "Object motion is not ready; presenting real frames only.");
+            : (motion_ok || warming ? "" : "Object motion is not ready; presenting real frames only.");
         fg_assign("seed", why, scale_x, scale_y, motion_ok, source, reactive_name);
+        return;
+    }
+    if (!acquire_generated_image()) {
+        fg_count_skip();
+        fg_assign("no-image", "No free swapchain image for the generated frame; presenting the real frame only.", scale_x, scale_y, motion_ok, source, reactive_name);
         return;
     }
     auto sample_catalog = [&](VkImage image) {
@@ -488,15 +551,15 @@ void display_try_warp(VkCommandBuffer cmd, uint32_t write, VkImageView motion, u
     if (reactive) sample_catalog(reactive_image);
     display_warp(cmd, int(write), display_state.color[write].view, display_state.color[write].handle, display_state.color[write ^ 1u].view, motion, current_depth, previous_depth, scale_x, scale_y, out_w, out_h, reactive ? reactive_view : display_state.zero.view, reactive ? 1u : 0u);
     display_state.interpolant_ready = true;
-    fg_count_generate();
     fg_assign("interpolated", "", scale_x, scale_y, true, source, reactive_name);
 }
 
 VkImageView prepare_display(VkCommandBuffer cmd) {
     display_state.interpolant_ready = false;
+    display_state.warp = {};
     display_state.compose = {};
     bool upscale = (display_flags & 4) != 0;
-    bool generated = (display_flags & 2) != 0;
+    bool generated = fg_admit();
     bool ngx_on = ngx_active();
     bool fsr_on = fsr_active();
     bool guest_output=std::any_of(guest.passes.begin(),guest.passes.end(),[](const auto& pass){
@@ -534,7 +597,9 @@ VkImageView prepare_display(VkCommandBuffer cmd) {
     VkImageView motion = motion_ok ? world.motion.view : display_state.zero.view;
     // DLSS or FSR already upscaled the AfterTonemap image (ngx_from_tonemap / fsr_from_tonemap).
     bool ngx = display_state.upscale_ready;
-    if (!ngx && !upscale && guest_output) {
+    // Frame generation alone also copies this way: the generated frame must be scaled exactly like the real one, and
+    // the temporal pass's 16 samples a pixel are not needed for a copy.
+    if (!ngx && !upscale) {
         // Ordinary AfterUpscale packs get the same bilinear output that the
         // stock compose samples. Do not enable a temporal/filtering algorithm.
         auto& target=display_state.color[write];
@@ -555,7 +620,7 @@ VkImageView prepare_display(VkCommandBuffer cmd) {
     else if (!ngx) display_dispatch(cmd, display_state.upscale, display_state.color[write], int(write), source_view, source,
         display_state.ready ? display_state.color[write ^ 1].view : display_state.zero.view, motion,
         upscale && display_state.ready ? 0.9f : 0.f, display_state.constants[0], in_w, in_h, out_w, out_h);
-    if (generated) display_try_warp(cmd, write, motion_ok ? motion : display_state.zero.view, in_w, in_h, out_w, out_h);
+    if (generated) display_state.warp = {true, display_state.ready, write, in_w, in_h, out_w, out_h, motion};
     display_state.index ^= 1;
     display_state.ready = true;
     display_state.compose = (upscale || ngx || guest_output) ? display_state.color[write].view : VkImageView{};
@@ -564,58 +629,176 @@ VkImageView prepare_display(VkCommandBuffer cmd) {
     return display_state.compose;
 }
 
-void present_generated_frame() {
-    if (!display_state.interpolant_ready) return;
-    if (!swapchain || actual_present_mode != VK_PRESENT_MODE_IMMEDIATE_KHR || !swap_transfer) {
-        display_state.interpolant_ready = false;
-        fg_present_failed("no-swapchain", "Extra present was not submitted.");
-        return;
+// Paced presentation. The generated frame shows the midpoint between the previous real frame and this one, so it goes
+// first and the real frame follows half an interval later. A worker holds the pair: the recording thread never waits
+// for the GPU or for the pacing, and at most one earlier pair may be outstanding when it acquires (wait_paced).
+// Frames without a generated partner use the same queue while the swapchain is built for generation, to keep order.
+struct GeneratedPresent { uint32_t index = UINT32_MAX; VkSemaphore semaphore{}; };
+struct PacedPresents {
+    std::thread thread; std::mutex mutex; std::condition_variable cv; std::deque<std::function<PresentResult()>> tasks; std::vector<PresentResult> results;
+    bool busy{}, stopping{}, held{}; uint32_t unsubmitted{}; uint64_t due_ns{}, release_value{}; std::atomic<bool> release{}; VkSemaphore head{}; uint64_t head_value{}; uint64_t last_queued_ns{}, last_real_ns{}; double interval_ns{};
+} paced;
+bool swap_for_generated{}; // the swapchain has the spare images and present mode generation needs
+bool paced_presents() const { return swap_for_generated && swapchain && async_present && !frame_decoupled; }
+
+// Waits until `target`, or until `stop` when given. sleep_until follows the system timer (up to 15.6 ms); a
+// high-resolution timer plus a short spin holds about 0.1 ms.
+static void paced_wait_until(uint64_t target, const std::atomic<bool>* stop = nullptr) {
+#ifdef _WIN32
+    struct Timer { HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS); ~Timer() { if (handle) CloseHandle(handle); } };
+    static thread_local Timer timer;
+    for (;;) {
+        uint64_t now = present_clock();
+        if (now >= target || (stop && stop->load(std::memory_order_acquire))) return;
+        // With `stop` the sleep is cut into short pieces, so a release is noticed within about half a millisecond.
+        uint64_t sleep = target - now > 700000 ? target - now - 500000 : 0;
+        if (stop) sleep = std::min<uint64_t>(sleep, 500000);
+        if (!timer.handle || !sleep) { YieldProcessor(); continue; }
+        LARGE_INTEGER due; due.QuadPart = -int64_t(sleep / 100);
+        if (SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer.handle, 50);
     }
-    join_present(false);
-    wait(slots[slot_index].completion);
-    if (!display_state.acquire) {
-        VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-        check(vkCreateSemaphore(device, &info, nullptr, &display_state.acquire), "display acquire semaphore");
+#else
+    for (uint64_t now; (now = present_clock()) < target && !(stop && stop->load(std::memory_order_acquire));)
+        std::this_thread::sleep_for(std::chrono::nanoseconds(stop ? std::min<uint64_t>(target - now, 200000) : target - now));
+#endif
+}
+
+void paced_worker() {
+    std::unique_lock lock(paced.mutex);
+    for (;;) {
+        paced.cv.wait(lock, [&]{ return paced.stopping || !paced.tasks.empty(); });
+        if (paced.tasks.empty()) return;
+        auto task = std::move(paced.tasks.front()); paced.tasks.pop_front(); paced.busy = true; lock.unlock();
+        PresentResult result{VK_ERROR_DEVICE_LOST, 0, 0};
+        try { result = task(); } catch (...) {}
+        lock.lock(); paced.busy = false; paced.results.push_back(result); paced.cv.notify_all();
     }
-    uint32_t index = 0;
-    VkResult acquired = reflex.host_call([&]{return vkAcquireNextImageKHR(device, swapchain, 0, display_state.acquire, VK_NULL_HANDLE, &index);});
-    if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) {
-        fg_present_failed("no-swapchain", "Extra present could not acquire a swap image.");
-        return;
+}
+
+// Applies finished presents on the calling thread after at most `outstanding` queued frames remain.
+void wait_paced(size_t outstanding, bool propagate = true) {
+    if (!paced.thread.joinable()) return;
+    std::vector<PresentResult> done;
+    { std::unique_lock lock(paced.mutex); paced.cv.wait(lock, [&]{ return paced.tasks.size() + (paced.busy ? 1u : 0u) <= outstanding; }); done.swap(paced.results); }
+    for (auto& result : done) accept_present(result, propagate);
+}
+
+// Share of the frame interval between a generated frame and its real one. SE_VULKAN_FG_HOLD is for tests: above 1 the
+// next frame always arrives while the real one is held, so every frame is submitted in halves at any frame rate.
+static double paced_hold_fraction() {
+    static const double value = []{ const char* text = std::getenv("SE_VULKAN_FG_HOLD"); double v = text ? std::atof(text) : 0.0; return v > 0.0 && v <= 4.0 ? v : 0.5; }();
+    return value;
+}
+
+// Other work for the frame queue waits until the worker has submitted the second half of the last frame.
+void wait_paced_submit() {
+    if (!paced.thread.joinable() || std::this_thread::get_id() == paced.thread.get_id()) return;
+    std::unique_lock lock(paced.mutex);
+    if (!paced.unsubmitted) return;
+    const uint64_t begin = present_clock();
+    paced.cv.wait(lock, [&]{ return !paced.unsubmitted; });
+    lock.unlock();
+    fg_note_wait(&FgLive::queue_ms, begin);
+}
+
+// Called before a frame's GPU work is queued. The driver blocks a present until all work queued after it has finished
+// too, so a real frame that is still held must reach vkQueuePresentKHR first. When it was held long enough it is
+// presented now. Otherwise the GPU is the limit: `submit_head` queues only the first half of the frame and the real
+// frame is presented when that half is done, which spaces the two flips without leaving the GPU idle.
+// Returns whether the first half was submitted; the caller then hands the second to enqueue_paced.
+template<class Fn> bool release_held(Fn&& submit_head, bool split) {
+    if (!paced.thread.joinable()) return false;
+    const uint64_t begin = present_clock();
+    bool head = false;
+    {
+        std::unique_lock lock(paced.mutex);
+        paced.cv.wait(lock, [&]{ return paced.held || (paced.tasks.empty() && !paced.busy); });
+        if (paced.held) {
+            uint64_t now = present_clock(), hold = uint64_t(paced.interval_ns * paced_hold_fraction());
+            head = split && paced.due_ns > now && paced.due_ns - now > hold * 3 / 10;
+            paced.release_value = head ? paced.head_value + 1 : 0;
+        }
     }
-    VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-    allocate.commandPool = upload_pool; allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; allocate.commandBufferCount = 1;
-    VkCommandBuffer cmd{}; check(vkAllocateCommandBuffers(device, &allocate, &cmd), "display present command");
-    auto output=reflex_output();output.ordinal=UINT64_MAX;
-    sevk_reflex::OutputScope reflex_generated_scope(this,output);
-    try {
-        sevk_reflex::MarkerRegion reflex_record(reflex,output,8,9);
-        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        check(vkBeginCommandBuffer(cmd, &begin), "begin display present");
-        present_generated_color(cmd, index);
-        check(vkEndCommandBuffer(cmd), "end display present");
-        VkCommandBufferSubmitInfo command{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}; command.commandBuffer = cmd;
-        VkSemaphoreSubmitInfo acquired_wait{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}; acquired_wait.semaphore = display_state.acquire; acquired_wait.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-        uint64_t completion = ++next_completion;
-        VkSemaphoreSubmitInfo signals[2]{};
-        signals[0].sType = signals[1].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-        signals[0].semaphore = timeline; signals[0].value = completion; signals[0].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        // Reacquiring this exact WSI image proves its previous present wait
-        // has consumed this semaphore, for both real and generated flips.
-        signals[1].semaphore = present_semaphores[index]; signals[1].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-        submit.commandBufferInfoCount = 1; submit.pCommandBufferInfos = &command;
-        submit.waitSemaphoreInfoCount = 1; submit.pWaitSemaphoreInfos = &acquired_wait;
-        submit.signalSemaphoreInfoCount = 2; submit.pSignalSemaphoreInfos = signals;
-        reflex_record.close();join_present(); check(reflex_submit(queue,submit,output), "submit generated frame");
-        VkPresentInfoKHR present_info{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-        present_info.waitSemaphoreCount = 1; present_info.pWaitSemaphores = &present_semaphores[index];
-        present_info.swapchainCount = 1; present_info.pSwapchains = &swapchain; present_info.pImageIndices = &index;
-        VkResult presented = reflex_present(queue,present_info,output);
-        wait(completion);
-        if (index < image_initialized.size()) image_initialized[index] = true;
-        if (presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR) fg_presented();
-        else fg_present_failed("no-swapchain", "Extra present was rejected.");
-    } catch (...) { vkFreeCommandBuffers(device, upload_pool, 1, &cmd); display_state.interpolant_ready = false; fg_present_failed("fail", "Extra present failed."); return; }
-    vkFreeCommandBuffers(device, upload_pool, 1, &cmd);
+    fg_note_wait(&FgLive::slack_ms, begin);
+    if (head) {
+        if (!paced.head) {
+            VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO}; type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+            VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}; info.pNext = &type;
+            check(vkCreateSemaphore(device, &info, nullptr, &paced.head), "frame half timeline");
+        }
+        submit_head(paced.head, ++paced.head_value);
+    }
+    fg_note_split(head);
+    paced.release.store(true, std::memory_order_release);
+    if (!head) wait_paced(0);
+    return head;
+}
+
+void enqueue_paced(uint64_t completion, uint32_t index, GeneratedPresent generated, sevk_reflex::Output output, std::function<VkResult()> submit = {}) {
+    if (!paced.thread.joinable()) {
+        paced.stopping = false; paced.last_queued_ns = paced.last_real_ns = 0; paced.interval_ns = 0;
+        paced.thread = std::thread([this]{
+#ifdef _WIN32
+            SetThreadDescription(GetCurrentThread(), L"Vulkan paced present");
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
+            paced_worker(); });
+    }
+    descriptor_batch::flush();
+    // Measured where frames are queued: the worker's own times contain the hold they would decide.
+    const uint64_t queued = present_clock();
+    if (paced.last_queued_ns && queued - paced.last_queued_ns < 250000000ull) {
+        double elapsed = double(queued - paced.last_queued_ns);
+        paced.interval_ns = paced.interval_ns > 0.0 ? paced.interval_ns * 0.9 + elapsed * 0.1 : elapsed;
+    }
+    paced.last_queued_ns = queued;
+    auto task = [this, hold = uint64_t(std::min(paced.interval_ns * paced_hold_fraction(), 25e6)), chain = swapchain, completion, index, semaphore = present_semaphores[index], generated, output, submit]() -> PresentResult {
+        uint64_t wait_begin = present_clock();
+        if (submit) {
+            VkResult submitted = submit();
+            { std::lock_guard lock(paced.mutex); --paced.unsubmitted; }
+            paced.cv.notify_all();
+            if (submitted != VK_SUCCESS) return PresentResult{submitted, wait_begin, wait_begin};
+        }
+        VkSemaphoreWaitInfo wait_info{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO}; wait_info.semaphoreCount = 1; wait_info.pSemaphores = &timeline; wait_info.pValues = &completion;
+        vkWaitSemaphores(device, &wait_info, UINT64_MAX);
+        fg_note_wait(&FgLive::gpu_ms, wait_begin);
+        auto present = [&](uint32_t image, VkSemaphore wait_semaphore, sevk_reflex::Output identity) {
+            VkPresentInfoKHR info{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+            info.waitSemaphoreCount = 1; info.pWaitSemaphores = &wait_semaphore; info.swapchainCount = 1; info.pSwapchains = &chain; info.pImageIndices = &image;
+            return reflex_present(queue, info, identity);
+        };
+        PresentResult result{VK_SUCCESS, 0, 0, wait_begin}; uint64_t shown = 0;
+        if (generated.index != UINT32_MAX) {
+            auto identity = output; identity.ordinal = UINT64_MAX;
+            shown = present_clock();
+            result.generated = present(generated.index, generated.semaphore, identity);
+            fg_note_wait(&FgLive::generated_call_ms, shown);
+            { std::lock_guard lock(paced.mutex); paced.due_ns = shown + hold; paced.release_value = 0; paced.release.store(false); paced.held = true; }
+            paced.cv.notify_all();
+            paced_wait_until(shown + hold, &paced.release);
+            uint64_t head = 0;
+            { std::lock_guard lock(paced.mutex); paced.held = false; if (paced.release.load()) head = paced.release_value; }
+            if (head) {
+                wait_info.pSemaphores = &paced.head; wait_info.pValues = &head;
+                vkWaitSemaphores(device, &wait_info, UINT64_MAX);
+            }
+        }
+        result.begin_ns = present_clock();
+        if (shown) fg_note_pacing(double(result.begin_ns - shown) / 1e6, paced.last_real_ns && shown - paced.last_real_ns < 250000000ull ? double(shown - paced.last_real_ns) / 1e6 : 0.0);
+        paced.last_real_ns = result.begin_ns;
+        result.result = present(index, semaphore, output);
+        result.end_ns = present_clock();
+        fg_note_wait(&FgLive::real_call_ms, result.begin_ns);
+        return result;
+    };
+    { std::lock_guard lock(paced.mutex); paced.tasks.push_back(std::move(task)); if (submit) ++paced.unsubmitted; }
+    paced.cv.notify_all();
+}
+
+void stop_paced() {
+    if (!paced.thread.joinable()) return;
+    { std::lock_guard lock(paced.mutex); paced.stopping = true; }
+    paced.release.store(true);
+    paced.cv.notify_all(); paced.thread.join(); paced.results.clear();
 }

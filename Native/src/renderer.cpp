@@ -216,7 +216,7 @@ struct GeometryPage {Buffer buffer{};VmaVirtualBlock block{};uint32_t unit{};};
 struct MaterialKey { std::array<uint64_t,4> ids{}; bool operator==(const MaterialKey&) const = default; };
 struct MaterialHash { size_t operator()(const MaterialKey& key) const noexcept { size_t h=0; for(uint64_t id:key.ids) h^=std::hash<uint64_t>{}(id)+0x9e3779b9+(h<<6)+(h>>2);return h; } };
 struct Slot { Buffer lines{};
-    VkCommandPool pool{}; VkCommandBuffer command{}; VkSemaphore acquired{};
+    VkCommandPool pool{}; VkCommandBuffer command{}, head{}; bool split{}; VkSemaphore acquired{}; // head: first half of a frame split for frame generation
     Buffer uniform{}; VkDescriptorSet descriptor{}; uint64_t completion{};
     std::vector<VkDescriptorSet> draw_descriptors;
     std::unordered_map<MaterialKey,VkDescriptorSet,MaterialHash> materials;
@@ -796,6 +796,7 @@ struct Renderer {uint32_t recipe_generation=1;
         auto state=reflex.state();
         uint64_t parent=state.bound&&state.epoch==output.epoch&&state.configured_mode!=UINT32_MAX?output.parent:0;
         if(parent&&env_flag("SE_VULKAN_REFLEX_TRACE",false))std::fprintf(stderr,"Reflex submit: kind=%s queue=%p parent=%llu ordinal=%llu epoch=%llu thread=%zu\n",kind,reinterpret_cast<void*>(target),(unsigned long long)parent,(unsigned long long)output.ordinal,(unsigned long long)output.epoch,std::hash<std::thread::id>{}(std::this_thread::get_id()));
+        if(target==queue)wait_paced_submit(); // timeline values must reach the queue in order
         std::unique_lock exclusive(queue_mutex,std::defer_lock);if(target==queue)exclusive.lock();
         return reflex_submissions.submit(target,info,parent,[&](const VkSubmitInfo2& tagged){return vkQueueSubmit2(target,1,&tagged,VK_NULL_HANDLE);});
     }
@@ -815,7 +816,7 @@ struct Renderer {uint32_t recipe_generation=1;
     VkFormat color_format{ VK_FORMAT_R8G8B8A8_SRGB }; VkExtent2D extent{}, output_extent{}, present_extent{}; uint32_t sprite_w{}, sprite_h{};
     std::vector<VkImage> swap_images; std::vector<VkImageView> swap_views;
     std::vector<VkSemaphore> present_semaphores; std::vector<bool> image_initialized;
-    struct PresentResult {VkResult result;uint64_t begin_ns,end_ns,wait_begin_ns{};};
+    struct PresentResult {VkResult result;uint64_t begin_ns,end_ns,wait_begin_ns{};VkResult generated=VK_RESULT_MAX_ENUM;};
     // Async present runs on its own stage thread; present_pending marks an unjoined result.
     sevk_jobs::Stage present_stage;PresentResult present_result{};bool present_pending{};
     // Decoupled present (SE_VULKAN_DECOUPLED_PRESENT=0 turns it off; C1). vkQueuePresentKHR holds its queue for about
@@ -1027,13 +1028,15 @@ struct Renderer {uint32_t recipe_generation=1;
     // by waiting for the previous present to finish.
     bool frame_image_pending{};
     bool ensure_frame_image(){if(!frame_image_pending)return target_ready;frame_image_pending=false;auto acquire_at=std::chrono::steady_clock::now();
-        cpu_lap("join present");if(!overlap_present())join_present();else{poll_present();++overlap_frames;record_count("present overlap frames",1.0);}cpu_lap("acquire");target_ready=acquire_frame_image(slots[slot_index],false)==0;cpu_lap("after acquire");
+        cpu_lap("join present");if(paced_presents()){const uint64_t begin=present_clock();wait_paced(1);fg_note_wait(&FgLive::queue_ms,begin);}else if(!overlap_present())join_present();else{poll_present();++overlap_frames;record_count("present overlap frames",1.0);}cpu_lap("acquire");target_ready=acquire_frame_image(slots[slot_index],false)==0;cpu_lap("after acquire");
         work.acquire_us=uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-acquire_at).count());return target_ready;}
     bool present_after_gpu=!std::getenv("SE_VULKAN_PRESENT_AFTER_GPU") || std::strcmp(std::getenv("SE_VULKAN_PRESENT_AFTER_GPU"),"0")!=0;
     SevkPresentFlowStats present_flow{sizeof(SevkPresentFlowStats),SEVK_ABI_VERSION};
     bool capture_present_samples=std::getenv("SE_VULKAN_PRESENT_SAMPLES") && std::strcmp(std::getenv("SE_VULKAN_PRESENT_SAMPLES"),"1")==0;std::deque<SevkPresentSample> present_samples;
     static uint64_t present_clock(){return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
     void accept_present(PresentResult value,bool propagate=true){
+        // The generated frame's own result; the real frame below reports loss and resize for both.
+        if(value.generated!=VK_RESULT_MAX_ENUM){if(value.generated==VK_SUCCESS||value.generated==VK_SUBOPTIMAL_KHR)fg_presented();else fg_present_failed("present-fail","The generated frame's present was rejected.");}
         if(capture_present_samples){present_samples.push_back({present_flow.completed_calls+1,value.end_ns,present_flow.last_completed_ns?value.end_ns-present_flow.last_completed_ns:0,value.end_ns-value.begin_ns});if(present_samples.size()>4096)present_samples.pop_front();}
         if(record_laps.enabled&&value.wait_begin_ns){record_count("present gpu wait us",double(value.begin_ns-value.wait_begin_ns)/1000.0);record_count("present call us",double(value.end_ns-value.begin_ns)/1000.0);}
         present_flow.last_call_us=uint32_t((value.end_ns-value.begin_ns)/1000);present_flow.total_call_ns+=value.end_ns-value.begin_ns;
@@ -1051,6 +1054,7 @@ struct Renderer {uint32_t recipe_generation=1;
         if(submit_fifo.thread.joinable()){open_present_gate();drain_submits();}
         if(decoupled.thread.joinable())drain_decoupled(true,propagate);
         else gate_flush=false;
+        wait_paced(0,propagate);
         if(propagate_submit&&async_submit_enabled)raise_submit_error();
         if(!present_pending)return;
         auto begin=present_clock();present_stage.wait();present_pending=false;auto result=present_result;present_flow.last_join_us=uint32_t((present_clock()-begin)/1000);accept_present(result,propagate);
@@ -1839,7 +1843,7 @@ struct Renderer {uint32_t recipe_generation=1;
             check(vkCreateCommandPool(device, &pool, nullptr, &slot.pool), "create frame pool");
             VkCommandBufferAllocateInfo command{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO }; command.commandPool = slot.pool;
             command.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; command.commandBufferCount = 1;
-            check(vkAllocateCommandBuffers(device, &command, &slot.command), "create frame command");
+            check(vkAllocateCommandBuffers(device, &command, &slot.command), "create frame command"); check(vkAllocateCommandBuffers(device, &command, &slot.head), "create frame head command");
             VkSemaphoreCreateInfo semaphore{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO }; check(vkCreateSemaphore(device, &semaphore, nullptr, &slot.acquired), "create acquisition semaphore");
             slot.uniform = make_buffer(sizeof(NativeFrame), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
             slot.descriptor = allocate_set(frame_layout);
@@ -2073,7 +2077,7 @@ struct Renderer {uint32_t recipe_generation=1;
             if ((display_flags & 1) && !hdr_active) hdr_denied = true;
             if (!(display_flags & 1)) hdr_denied = false;
             color_format = chosen->format;
-            VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
+            VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR; swap_for_generated = false;
             if (!vsync) {
                 count = 0; check(vkGetPhysicalDeviceSurfacePresentModesKHR(physical, surface, &count, nullptr), "query present modes");
                 std::vector<VkPresentModeKHR> modes(count); check(vkGetPhysicalDeviceSurfacePresentModesKHR(physical, surface, &count, modes.data()), "query present modes");
@@ -2083,10 +2087,11 @@ struct Renderer {uint32_t recipe_generation=1;
                 // The diagnostic override below does not arm the display service.
                 // Otherwise BeginFrame treats it as a released tearing request
                 // and recreates an identical swapchain on every frame.
-                if ((generated || tearing) && std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_IMMEDIATE_KHR) != modes.end()) mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+                swap_for_generated = generated;
+                if (tearing && std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_IMMEDIATE_KHR) != modes.end()) mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
                 else if (std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_MAILBOX_KHR) != modes.end()) mode = VK_PRESENT_MODE_MAILBOX_KHR;
                 else if (std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_IMMEDIATE_KHR) != modes.end()) mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-                if (generated && mode != VK_PRESENT_MODE_IMMEDIATE_KHR) fg_denied = true;
+                if (generated && mode != VK_PRESENT_MODE_IMMEDIATE_KHR && mode != VK_PRESENT_MODE_MAILBOX_KHR) fg_denied = true;
                 if (!generated) fg_denied = false;
                 tearing_denied = tearing && mode != VK_PRESENT_MODE_IMMEDIATE_KHR; tearing_armed = tearing && mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
             }
@@ -2095,6 +2100,8 @@ struct Renderer {uint32_t recipe_generation=1;
                 count=0;check(vkGetPhysicalDeviceSurfacePresentModesKHR(physical,surface,&count,nullptr),"query present modes");std::vector<VkPresentModeKHR> offered(count);check(vkGetPhysicalDeviceSurfacePresentModesKHR(physical,surface,&count,offered.data()),"query present modes");
                 if(std::find(offered.begin(),offered.end(),want)!=offered.end())mode=want;}
             uint32_t images = caps.minImageCount + (present_overlap&&async_present&&!decoupled_present_enabled?2:1);
+            // Generated frames: the previous pair, this frame's pair and the image on screen.
+            if(swap_for_generated)images=caps.minImageCount+3;
             // SE_VULKAN_SWAP_IMAGES=<n> asks for more images (diagnostic: does the present call block on a full flip queue? C1).
             if(const char* wanted=std::getenv("SE_VULKAN_SWAP_IMAGES")){long n=std::strtol(wanted,nullptr,10);if(n>long(images)&&n<=8)images=uint32_t(n);}
             if (caps.maxImageCount) images = std::min(images, caps.maxImageCount);
@@ -2435,9 +2442,11 @@ struct Renderer {uint32_t recipe_generation=1;
             if(hdr_denied&&offered)hdr_denied=false;else if(hdr_active&&!offered)lost_hdr=true;}
         bool want_hdr=(display_flags&1)&&!hdr_denied&&!hdr_active;
         bool drop_hdr=(!(display_flags&1)&&hdr_active)||lost_hdr;
-        bool want_immediate=(((display_flags&2)&&!fg_denied)||((display_flags&32)&&!tearing_denied))&&!vsync&&actual_present_mode!=VK_PRESENT_MODE_IMMEDIATE_KHR;
+        bool want_immediate=((display_flags&32)&&!tearing_denied)&&!vsync&&actual_present_mode!=VK_PRESENT_MODE_IMMEDIATE_KHR;
         // Releasing tearing returns to the ordinary no-vsync mode (MAILBOX when available).
         want_immediate|=tearing_armed&&!(display_flags&(2|32))&&!vsync;if(!(display_flags&32))tearing_denied=false;
+        // Frame generation needs its present mode and spare images; releasing it returns to the ordinary chain.
+        want_immediate|=swap_for_generated!=((display_flags&2)&&!vsync);
         // Recreate for HDR or immediate present without replacing the selected
         // resolution. Passing the window extent here made borderless render at
         // the desktop size while the game still laid the HUD out at the mode.
@@ -2470,7 +2479,7 @@ struct Renderer {uint32_t recipe_generation=1;
         if(frame_decoupled){drain_decoupled(false);uint64_t n=worker_tasks.exchange(0);if(n){const char* names[6]{"worker reuse wait us","worker acquire us","worker record submit us","worker copy wait us","worker present us","worker present cpu us"};for(int i=0;i<6;++i)record_count(names[i],double(worker_ns[i].exchange(0))/1000.0/double(n));}}
         if(!frame_decoupled && !deferred_acquire && acquire_frame_image(slot,true))return 1;
         work.acquire_us=slot_take();
-        check(vkResetCommandPool(device, slot.pool, 0), "reset frame commands"); work.reset_us=slot_take();lap(6);
+        check(vkResetCommandPool(device, slot.pool, 0), "reset frame commands"); slot.split=false; work.reset_us=slot_take();lap(6);
         NativeFrame constants{}; constants.frame = frame; constants.light_count = std::min(64u,light_count);
         // The preview shader has its own fixed ABI. Stock world lighting reads
         // the complete storage buffer built by world_light_data instead.
@@ -2489,7 +2498,16 @@ struct Renderer {uint32_t recipe_generation=1;
         if(!swapchain)return 0;
         // A present of the previous frame may still be in flight on its stage (present overlap): the swapchain's
         // acquire, exclusive-mode and present calls share queue_mutex.
-        auto acquire_locked=[&]{std::lock_guard exclusive(queue_mutex);return reflex.host_call([&]{return vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, slot.acquired, VK_NULL_HANDLE, &image_index);});};
+        // Paced presents free images from another thread and need queue_mutex for it, so this must not wait for an
+        // image while holding the mutex.
+        auto acquire_locked=[&]{
+            const bool paced_acquire=paced_presents();const uint64_t begin=present_clock();
+            for(;;){
+                VkResult acquired;{std::lock_guard exclusive(queue_mutex);acquired=reflex.host_call([&]{return vkAcquireNextImageKHR(device, swapchain, paced_acquire?0:UINT64_MAX, slot.acquired, VK_NULL_HANDLE, &image_index);});}
+                if(!paced_acquire)return acquired;
+                if(acquired!=VK_NOT_READY&&acquired!=VK_TIMEOUT){fg_note_wait(&FgLive::acquire_ms,begin);return acquired;}
+                std::this_thread::yield();paced_wait_until(present_clock()+50000);
+            }};
         {std::lock_guard exclusive(queue_mutex);try_acquire_exclusive(false);}
         VkResult result = acquire_locked();
         if (result == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) {
@@ -2690,6 +2708,13 @@ struct Renderer {uint32_t recipe_generation=1;
             stats.textures=textures.size(); collect();
         } catch (...) { if(batch_command)wait(next_completion);if(!reuse)destroy_texture(result); throw; }
     }
+    // Ends the first half of the frame's commands and continues in a second buffer. Only between passes: bound state does
+    // not carry over. The halves are submitted together unless a held real frame is presented between them.
+    VkCommandBuffer split_frame(){
+        auto& slot=slots[slot_index];check(vkEndCommandBuffer(slot.command),"end first half of frame command");std::swap(slot.command,slot.head);
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        check(vkBeginCommandBuffer(slot.command,&begin),"begin second half of frame command");slot.split=true;return slot.command;
+    }
     int end_frame() {
         critical_profile::Finish critical_finish{critical};
         critical_profile::Bind critical_owner(critical.record_owner());
@@ -2743,6 +2768,7 @@ struct Renderer {uint32_t recipe_generation=1;
         // before the swapchain scope used by composition and sprites begins.
         ensure_frame_image();
         if(world.current().queued)guest_replay(slot.command,6);
+        display_state.generated_index=UINT32_MAX;display_run_warp(slot.command);
         perf_take();frame_mark("swapchain pass");
         if(target_ready){
         begin_main_rendering(*static_cast<SevkFrameInfo*>(slot.uniform.mapped));
@@ -2753,6 +2779,7 @@ struct Renderer {uint32_t recipe_generation=1;
         if(world.current().queued && has_output_billboards()){prepare_output_billboard_depth(slot.command);begin_main_rendering(*static_cast<SevkFrameInfo*>(slot.uniform.mapped),true);render_output_billboards(slot.command,world.slots[slot_index]);}
         performance.compose_us=perf_take();frame_mark("sprites");emit_sprites(slot.command,output_extent,frame_sprites.data(),static_cast<uint32_t>(frame_sprites.size()),sprite_pipeline,additive_pipeline,sprite_premul_pipeline,sprite_premul_additive_pipeline,sprite_w?float(sprite_w):float(output_extent.width),sprite_h?float(sprite_h):float(output_extent.height),true);
         vkCmdEndRendering(slot.command);
+        if(display_state.generated_index!=UINT32_MAX){frame_mark("generated frame");auto generated_output=reflex_output;generated_output.ordinal=UINT64_MAX;sevk_reflex::MarkerRegion generated_record(reflex,generated_output,8,9);record_generated_color(slot.command,display_state.generated_index);}
         }
         performance.sprite_us=perf_take();
         if(capture_requested&&target_ready) {
@@ -2788,13 +2815,15 @@ struct Renderer {uint32_t recipe_generation=1;
         performance.finish_us=perf_take();
         VkCommandBufferSubmitInfo command{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO }; command.commandBuffer = slot.command;
         VkSemaphoreSubmitInfo acquired{ VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO }; acquired.semaphore = slot.acquired; acquired.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-        std::array<VkSemaphoreSubmitInfo, 2> signals{};
+        std::array<VkSemaphoreSubmitInfo, 3> signals{};
         for (auto& signal : signals) signal.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
         slot.completion = ++next_completion; gpu_pass_submitted(slot_index,slot.completion); signals[0].semaphore = timeline; signals[0].value = slot.completion; signals[0].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         // Separate submits are not ordered. The frame samples images whose layout
         // transition is in the upload batch, so it waits on that timeline value.
-        std::array<VkSemaphoreSubmitInfo,2> waits{}; uint32_t wait_count=0;
+        std::array<VkSemaphoreSubmitInfo,3> waits{}; uint32_t wait_count=0;
         if(swapchain&&target_ready&&!frame_decoupled)waits[wait_count++]=acquired;
+        const uint32_t generated_index=display_state.generated_index;display_state.generated_index=UINT32_MAX;
+        if(generated_index!=UINT32_MAX){waits[wait_count]=acquired;waits[wait_count++].semaphore=display_state.acquire[slot_index];}
         // The previous copy out of this slot's output image must finish before the frame overwrites it. A CPU wait,
         // not a GPU wait-before-signal: the driver's present on the second queue waits for the frame queue to progress,
         // so a frame blocked on a copy the worker has not submitted yet deadlocked (C1). The copy ran a frame ago.
@@ -2804,11 +2833,35 @@ struct Renderer {uint32_t recipe_generation=1;
         submit.signalSemaphoreInfoCount = 1; submit.pSignalSemaphoreInfos = signals.data();
         if(wait_count){submit.waitSemaphoreInfoCount=wait_count;submit.pWaitSemaphoreInfos=waits.data();}
         if (swapchain&&target_ready&&!frame_decoupled) { signals[1].semaphore = present_semaphores[image_index];
-            signals[1].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT; submit.signalSemaphoreInfoCount = 2; }
+            signals[1].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT; submit.signalSemaphoreInfoCount = 2;
+            if(generated_index!=UINT32_MAX){signals[2].semaphore=present_semaphores[generated_index];signals[2].stageMask=VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;submit.signalSemaphoreInfoCount=3;} }
         bool async_frame=async_submit_active();VkResult result=VK_SUCCESS;
         record_count("async frame submit active",async_frame?1.0:0.0);
         std::vector<VkSemaphoreSubmitInfo> async_waits(waits.begin(),waits.begin()+wait_count),async_signals(signals.begin(),signals.begin()+submit.signalSemaphoreInfoCount);
-        tail("tail copy wait us");if(async_frame){raise_submit_error();if(!target_ready)submit_frame_async(slot.command,std::move(async_waits),std::move(async_signals),{},true);}else{if(!frame_decoupled&&(!overlap_present()||present_overlap_mode<2))join_present();tail("tail present join us");result = reflex_submit(queue,submit,reflex_output);}tail("tail submit us");if(tl_pipelined){tl_us[2]+=tl_since(acquired_at);++tl_frames;}tl_submit[slot_index]=std::chrono::steady_clock::now();tl_post_at=tl_submit[slot_index];
+        bool head_submitted=false;std::function<VkResult()> second_half;
+        tail("tail copy wait us");if(async_frame){raise_submit_error();if(!target_ready)submit_frame_async(slot.command,std::move(async_waits),std::move(async_signals),{},true);}else{
+            if(!frame_decoupled&&!paced_presents()&&(!overlap_present()||present_overlap_mode<2))join_present();
+            std::array<VkCommandBufferSubmitInfo,2> halves{command,command};halves[0].commandBuffer=slot.head;
+            head_submitted=false;
+            if(paced_presents())head_submitted=release_held([&](VkSemaphore semaphore,uint64_t value){
+                // Only the upload wait belongs to this half; swapchain images are first used in the second.
+                VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};signal.semaphore=semaphore;signal.value=value;signal.stageMask=VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                VkSubmitInfo2 first{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};first.commandBufferInfoCount=1;first.pCommandBufferInfos=halves.data();first.signalSemaphoreInfoCount=1;first.pSignalSemaphoreInfos=&signal;
+                if(upload_wait){first.waitSemaphoreInfoCount=1;first.pWaitSemaphoreInfos=&waits[wait_count-1];}
+                check_gpu(reflex_submit(queue,first,reflex_output),"submit first half of rendered frame");
+            },slot.split);
+            if(slot.split&&!head_submitted){submit.commandBufferInfoCount=2;submit.pCommandBufferInfos=halves.data();}
+            tail("tail present join us");
+            // The second half follows the real frame's present, which waits for the first: the worker submits it.
+            if(!head_submitted)result = reflex_submit(queue,submit,reflex_output);
+            else second_half=[this,waits=async_waits,signals=async_signals,buffer=slot.command,reflex_output,completion=slot.completion]{
+                VkCommandBufferSubmitInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};info.commandBuffer=buffer;
+                VkSubmitInfo2 half{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};half.commandBufferInfoCount=1;half.pCommandBufferInfos=&info;
+                half.waitSemaphoreInfoCount=uint32_t(waits.size());half.pWaitSemaphoreInfos=waits.data();half.signalSemaphoreInfoCount=uint32_t(signals.size());half.pSignalSemaphoreInfos=signals.data();
+                VkResult submitted=reflex_submit(queue,half,reflex_output,"second half");
+                // Nothing else will signal this value, and the recording thread waits for it before the error reaches it.
+                if(submitted!=VK_SUCCESS){VkSemaphoreSignalInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};signal.semaphore=timeline;signal.value=completion;vkSignalSemaphore(device,&signal);}
+                return submitted;};}tail("tail submit us");if(tl_pipelined){tl_us[2]+=tl_since(acquired_at);++tl_frames;}tl_submit[slot_index]=std::chrono::steady_clock::now();tl_post_at=tl_submit[slot_index];
         performance.submit_us=perf_take();
         check_gpu(result, "submit rendered frame"); if(upload_wait)upload_fence=0; if(!async_frame)++accepted_direct_frames; ++stats.submitted_frames;critical_finish.submitted=true;
         if(capture_requested) {capture_completion=slot.completion;capture_valid=true;capture_requested=false;}
@@ -2850,6 +2903,7 @@ struct Renderer {uint32_t recipe_generation=1;
             if(async_frame)submit_frame_async(slot.command,std::move(async_waits),std::move(async_signals),std::move(present_task),true);else enqueue_decoupled(std::move(present_task));
         } else if (swapchain&&target_ready) {
             image_initialized[image_index] = true;
+            if(generated_index!=UINT32_MAX)image_initialized[generated_index]=true;
             // One immutable task owns the queue until joined before any other
             // queue operation. Per-image semaphore reuse still follows acquire.
             // Present after GPU completion (SE_VULKAN_PRESENT_AFTER_GPU=0 presents at once): vkQueuePresentKHR blocks
@@ -2862,10 +2916,11 @@ struct Renderer {uint32_t recipe_generation=1;
                 VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};present.waitSemaphoreCount=1;present.pWaitSemaphores=&semaphore;present.swapchainCount=1;present.pSwapchains=&chain;present.pImageIndices=&index;
                 uint64_t begin=present_clock();VkResult status=reflex_present(present_queue,present,reflex_output);return PresentResult{status,begin,present_clock(),wait_begin};
             };
-            if(async_present){if(present_pending)join_present();present_pending=true;present_stage.start([this,submit_present]{present_result=submit_present();});}else accept_present(submit_present());
+            if(paced_presents())enqueue_paced(slot.completion,image_index,generated_index!=UINT32_MAX?GeneratedPresent{generated_index,present_semaphores[generated_index]}:GeneratedPresent{},reflex_output,std::move(second_half));
+            else if(async_present){if(present_pending)join_present();present_pending=true;present_stage.start([this,submit_present]{present_result=submit_present();});}else accept_present(submit_present());
         } else if(!swapchain) offscreen_initialized = true;
         tail("tail present enqueue us");performance.present_us=perf_take();tl_post(0);
-        present_generated_frame();tl_post(1);
+        tl_post(1);
         fg_note_game();
         fg_publish();tl_post(2);
         tail("tail generated and fg us");slot_index = (slot_index + 1) % slots.size(); return suspended ? 1 : 0;
@@ -2977,7 +3032,7 @@ struct Renderer {uint32_t recipe_generation=1;
         try{join_present(false,false);}catch(...){}
         // Do not enqueue an open batch after terminal failure or after the workers stop.
         try{if(!submit_error.load())end_uploads();}catch(...){}
-        try{join_present(false,false);}catch(...){}stop_submits();stop_decoupled();
+        try{join_present(false,false);}catch(...){}stop_submits();stop_decoupled();stop_paced();
         if(submit_error.load()){batch_command={};batching_uploads=false;}
         if (device) {
             vkDeviceWaitIdle(device);
@@ -3040,6 +3095,7 @@ struct Renderer {uint32_t recipe_generation=1;
             if (shadow_layout) vkDestroyDescriptorSetLayout(device,shadow_layout,nullptr);
             if (upload_pool) vkDestroyCommandPool(device, upload_pool, nullptr);
             if(decoupled.pool)vkDestroyCommandPool(device,decoupled.pool,nullptr);decoupled.pool={};decoupled.commands.clear();decoupled.command_done.clear();if(decoupled.timeline)vkDestroySemaphore(device,decoupled.timeline,nullptr);decoupled.timeline={};
+            if (paced.head) vkDestroySemaphore(device, paced.head, nullptr);
             if (timeline) vkDestroySemaphore(device, timeline, nullptr);
             if (allocator) vmaDestroyAllocator(allocator);
             vkDestroyDevice(device, nullptr);
@@ -3715,7 +3771,7 @@ int32_t SEVK_CALL sevk_guest_frame_environment(void* ctx,const SevkGuestEnvironm
 }
 uint32_t SEVK_CALL sevk_guest_product_demand_version(void){return 1;}
 int32_t SEVK_CALL sevk_guest_required_products(void* ctx){
-    return call(ctx,[](Renderer& r){return int32_t((r.ngx_active()||r.fsr_active()||(r.display_flags&(2|4))?33u:0u) | (r.gbuffer_velocity_probe?1u:0u));});
+    return call(ctx,[](Renderer& r){return int32_t((r.ngx_active()||r.fsr_active()||(r.display_flags&4)||r.fg_generating.load()?33u:0u) | (r.gbuffer_velocity_probe?1u:0u));});
 }
 int32_t SEVK_CALL sevk_guest_product_demand_state(void* ctx,SevkGuestProductDemandState* state){
     if(!state || state->size!=sizeof(*state) || state->abi_version!=1)return -1;
