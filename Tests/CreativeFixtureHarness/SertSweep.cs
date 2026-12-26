@@ -36,6 +36,7 @@ public sealed partial class Plugin
     /// <summary>One update of the sweep; true once it is over.</summary>
     bool StepSertSweep(double seconds)
     {
+        if (sertSurfaces) return StepSertSurfaces(seconds);
         int motion = sweepStep / SweepShots; if (motion >= SweepNames.Length) {
             if (sweepControl < 0 && !StepSweepBody(seconds)) return false;
             if (sweepControl < 0) sweepControl = seconds;
@@ -178,6 +179,7 @@ public sealed partial class Plugin
         for (bool done = false; !done;)
             try { read(Id(Get("previousIdentity")), 0, 0, sweepIdentity); read(Id(Get("previousPosition")), 0, 0, sweepPosition); done = true; }
             catch (Exception e) when (e.Message.Contains("outside frame recording")) { if (watch.Elapsed.TotalMilliseconds > 6) { sweepBusy++; return; } System.Threading.Thread.Yield(); }
+        if (surfaceWanted) { try { ProbeSertSurfaces(Get, Id, read, sweepIdentity, sweepPosition); } finally { surfaceWanted = false; } }
         int drawn = 0, found = 0; for (int i = 0; i < sweepIdentity.Length / 8; i++) if (BitConverter.ToSingle(sweepPosition, i * 16 + 12) > 0) { drawn++; if (BitConverter.ToUInt32(sweepIdentity, i * 8) != 0) found++; }
         if (drawn != 0) (faulted ? sweepFaulted : sweepMatched).Add(100f * found / drawn);
     }

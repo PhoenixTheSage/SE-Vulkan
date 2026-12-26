@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using ClientPlugin.Rendering.Content;
 using VRage.Utils;
 using VRageMath;
+using VRageMath.PackedVector;
 using VRageRender;
 using VRageRender.Messages;
 
@@ -14,7 +16,7 @@ namespace ClientPlugin.Rendering.Scene;
 /// Vulkan producer for Anomaly's RayScene API v1 (Codex audit P3 step 3). It fills the scene half of the v1 frame
 /// with the same records Anomaly's DX11 capture builds from Render11:
 /// mesh {revision, float[16/vertex] position/normal/uv/bones/weights, int[] indices, part[], voxel};
-/// part {start, count, baseVertex, material, paths[4], technique[, scales]};
+/// part {start, count, baseVertex, material, paths[4], technique[, scales or null, own paint]};
 /// instance {actor id, mesh (-1 unknown), camera-relative row-major world, variant[], camera-relative bounds};
 /// variant {part, colour*emissivity[4], textures[4], bones, optics, texture paths[4]};
 /// light 16 floats {position, range, colour, falloff, direction, cone, kind, id bits, diffuse, gloss}.
@@ -64,19 +66,19 @@ public sealed partial class VulkanScene
     sealed class RayActor
     {
         public VulkanModel Model; public object[] Mesh, Variants, VariantMesh; public RayInstancedCache Instanced;
-        public uint Materials; public long Textures; public bool Glass; public int Bones;
+        public uint Materials; public Vector3 Paint; public Color Color; public long Textures; public bool Glass; public int Bones;
     }
     object[] RayRecords(ActorData actor, object[] mesh, RayActor entry)
     {
         entry.Mesh = mesh; long generation = TextureCache.Generation;
-        bool same = ReferenceEquals(entry.VariantMesh, mesh) && entry.Materials == actor.MaterialRevision;
+        bool same = ReferenceEquals(entry.VariantMesh, mesh) && entry.Materials == actor.MaterialRevision && entry.Paint == actor.Hsv && entry.Color == actor.Color;
         if (same && (!entry.Glass && entry.Textures == generation || (rayCapture + actor.Id) % RayCheckInterval != 0)) return entry.Variants;
         var variants = RayVariants(actor, mesh); entry.Textures = generation;
         if (same && SameRecords(variants, entry.Variants)) return entry.Variants;
-        entry.VariantMesh = mesh; entry.Materials = actor.MaterialRevision; entry.Glass = Array.Exists(variants, v => ((object[])v)[4] != null);
+        entry.VariantMesh = mesh; entry.Materials = actor.MaterialRevision; entry.Paint = actor.Hsv; entry.Color = actor.Color; entry.Glass = Array.Exists(variants, v => ((object[])v)[4] != null);
         return entry.Variants = variants;
     }
-    // Part, multiplier and paths follow from the mesh and the actor's materials; textures and glass optics can change on their own.
+    // Part, multiplier, paint and paths follow from the mesh, the actor's materials and its colours; textures and glass optics can change on their own.
     static bool SameRecords(object[] a, object[] b)
     {
         for (int p = 0; p < a.Length; p++)
@@ -134,7 +136,7 @@ public sealed partial class VulkanScene
 
     /// <summary>
     /// One mesh for an instanced actor: the model repeated under each live instance's local matrix, in the actor's
-    /// space. Parts stay contiguous (part-major), so the part list matches the model's and variants resolve the same.
+    /// space. A model part becomes one contiguous part per paint (part[7]) among the instances.
     /// Returns null (unknown coverage) when the actor has no instance source or the bake is over the vertex limit.
     /// </summary>
     object[] RayInstancedMesh(ActorData actor, VulkanModel model, RayActor entry, out BoundingBox localBounds)
@@ -155,24 +157,27 @@ public sealed partial class VulkanScene
         if (cached != null && ReferenceEquals(cached.Source, source) && cached.Revision == revision &&
             cached.Start == start && cached.Count == count && ReferenceEquals(cached.Model, model))
         { entry.Instanced = cached; localBounds = cached.Bounds; return cached.Mesh; }
-        var matrices = new List<Matrix>(count);
+        var live = new List<(ulong Paint, Vector3 Hsv, Matrix Local)>(count);
         for (int i = 0; i < count; i++)
         {
-            if (actor.StaticInstances != null) { matrices.Add(actor.StaticInstances[i]); continue; }
+            if (actor.StaticInstances != null) { live.Add((0, Vector3.Zero, actor.StaticInstances[i])); continue; }
             if (buffer.Cubes != null)
             {
                 var cube = buffer.Cubes[start + i];
                 // Nonzero W dithers the cube (projections, build/fade states): not a certified blocker.
                 if (cube.ColorMaskHSV.W != 0) continue;
-                matrices.Add(cube.LocalMatrix);
+                AddLive(new Vector3(cube.ColorMaskHSV), cube.LocalMatrix);
             }
             else
             {
                 var generic = buffer.Generic[start + i];
-                if (generic.ColorMaskHSV.ToVector4().W != 0) continue;
-                matrices.Add(generic.LocalMatrix);
+                var mask = generic.ColorMaskHSV.ToVector4(); if (mask.W != 0) continue;
+                AddLive(new Vector3(mask), generic.LocalMatrix);
             }
         }
+        void AddLive(Vector3 hsv, Matrix local) => live.Add((new HalfVector4(new Vector4(hsv, 0)).PackedValue, hsv, local));
+        var paints = live.GroupBy(i => i.Paint).ToArray();
+        var matrices = new List<Matrix>(live.Count); foreach (var paint in paints) foreach (var i in paint) matrices.Add(i.Local);
         int vertexCount = model.Vertices.Length / 8;
         long baked = (long)vertexCount * matrices.Count;
         object[] mesh = null;
@@ -195,17 +200,18 @@ public sealed partial class VulkanScene
                 }
             }
             long total = 0; foreach (var part in model.Parts) total += (long)part.Indices.Length * matrices.Count;
-            var indices = new int[checked((int)total)]; var parts = new object[model.Parts.Count][]; int at = 0;
-            for (int p = 0; p < model.Parts.Count; p++)
+            var indices = new int[checked((int)total)]; var parts = new object[model.Parts.Count * paints.Length][]; int at = 0;
+            for (int p = 0; p < parts.Length; p++)
             {
-                var part = model.Parts[p]; int first = at;
-                for (int m = 0; m < matrices.Count; m++)
+                var part = model.Parts[p / paints.Length]; var paint = paints[p % paints.Length]; int first = at;
+                int m = 0; for (int g = 0; g < p % paints.Length; g++) m += paints[g].Count();
+                for (int end = m + paint.Count(); m < end; m++)
                 {
                     int offset = m * vertexCount;
                     for (int i = 0; i < part.Indices.Length; i++) indices[at++] = (int)part.Indices[i] + offset;
                 }
                 parts[p] = new object[] { first, at - first, 0, part.MaterialName ?? "",
-                    new[] { part.ColorTexture, part.NormalTexture, part.ExtensionTexture, part.AlphaTexture }, part.Technique.ToString() };
+                    new[] { part.ColorTexture, part.NormalTexture, part.ExtensionTexture, part.AlphaTexture }, part.Technique.ToString(), null, paint.First().Hsv };
             }
             mesh = new object[] { Interlocked.Increment(ref rayMeshRevision), vertices, indices, parts, false };
         }
@@ -229,13 +235,13 @@ public sealed partial class VulkanScene
                 if (change.ExtensionsFileName != null) paths[2] = change.ExtensionsFileName;
                 if (change.AlphamaskFileName != null) paths[3] = change.AlphamaskFileName;
             }
-            var tint = material?.Color?.ToVector3() ?? Vector3.One;
+            var tint = (material?.Color ?? actor.Color).ToVector3(); var hsv = actor.Hsv + (part.Length > 7 ? (Vector3)part[7] : Vector3.Zero);
             var multiplier = new[] { tint.X, tint.Y, tint.Z, material?.Emissivity ?? 1f };
             var textures = new object[] { RayTexture(TextureCache.GetTexture(paths[0])), RayTexture(TextureCache.GetWorldNormal(paths[1])),
                 RayTexture(TextureCache.GetWorldExtensions(paths[2])), RayTexture(TextureCache.GetWorldAlpha(paths[3])) };
             // The main view leaves the part out (the local character's head in first person); it still casts its shadow, as on DX11.
             bool hidden = material != null && ((material.Flags.Add & RenderFlags.SkipInMainView) != 0 || (material.Flags.Remove & RenderFlags.Visible) != 0);
-            variants[p] = new object[] { part, multiplier, textures, Array.Empty<float>(), RayOptics(part), paths, hidden };
+            variants[p] = new object[] { part, multiplier, textures, Array.Empty<float>(), RayOptics(part), paths, hidden, new[] { hsv.X, hsv.Y, hsv.Z } };
         }
         return variants;
     }

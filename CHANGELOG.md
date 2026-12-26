@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Ray-tracing plugins receive each block's paint and color, so glowing strips and bounced light have the block's color.
+
 - Voxel textures keep output-resolution detail under DLSS and FSR. Variable-rate terrain shading (on by default) shades low-contrast tiles at 2x2, which samples one mip coarser and cancelled the upscaler's mip bias: at DLSS Performance, asteroids lost the whole correction and were shaded at a quarter of the output width and height. Coarse shading now pauses while an upscaler renders below output size and resumes at native resolution.
 
 - The upscaler mip bias also applies to upscalers that plugins register with `sevk_register_upscaler`; it covered only DLSS and FSR.

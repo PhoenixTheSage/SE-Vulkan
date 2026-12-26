@@ -346,6 +346,7 @@ immediate control and reports all faces/mips without assigning a parity verdict.
 - `-SeRtWith DLSS,HdrRender,...` loads the Release builds of those plugins too.
 - `-SeRtSettings <user data folder>` copies the plugin and graphics settings from there, except `Vulkan.cfg`.
 - `-SeRtSweep` moves and turns the camera from the first view. Shots show coverage and light, but a frame with a screenshot is built in one go, so they cannot show faults between overlapping stages. `sert-frames.txt` can: it compares the ray scene's camera with the drawn frame's for every frame, and reads from the GPU how many pixels found their surface. The last two seconds shift the ray scene by one frame on purpose; that count must drop.
+- `-SeRtSurfaces` (with `-SeRtSweep`) writes `sert-surfaces.txt`: which materials SE-RT leaves native and why, what every glowing material emits, and which blocks' glow reaches three points of the first view. It then photographs the strongest source, and what a nearby screen lights at three strengths, with the screen off, and without SE-RT.
 
 Captures wait for frames SE-RT really drew, because a station's scene can take half a minute to build.
 

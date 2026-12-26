@@ -75,7 +75,7 @@ partial class Program
         scene.Process(new MyRenderMessageCreateRenderEntity{ID=9020,Model=armor,DebugName="ray cell",WorldMatrix=MatrixD.CreateTranslation(camera+new Vector3D(0,0,-20)),Flags=RenderFlags.Visible|RenderFlags.CastShadows});
         scene.Process(new MyRenderMessageCreateRenderInstanceBuffer{ID=9021,Type=MyRenderInstanceBufferType.Cube});
         var cubes=new List<VRage.MyCubeInstanceData>();
-        for(int c=0;c<5;c++){var cube=new VRage.MyCubeInstanceData{LocalMatrix=Matrix.CreateTranslation(c*2.5f,0,0)};if(c==4)cube.ColorMaskHSV=new Vector4(0,0,0,1);cubes.Add(cube);}
+        for(int c=0;c<5;c++){var cube=new VRage.MyCubeInstanceData{LocalMatrix=Matrix.CreateTranslation(c*2.5f,0,0)};cube.ColorMaskHSV=c==4?new Vector4(0,0,0,1):new Vector4(c%2==0?.125f:.5f,.25f,-.25f,0);cubes.Add(cube);}
         scene.Process(new MyRenderMessageUpdateRenderCubeInstanceBuffer{ID=9021,InstanceData=cubes,Capacity=cubes.Count});
         scene.Process(new MyRenderMessageSetInstanceBuffer{ID=9020,InstanceBufferId=9021,InstanceCount=cubes.Count,LocalAabb=new BoundingBox(new Vector3(-2,-2,-2),new Vector3(12,2,2))});
         var cellCapture=Capture();var cellMeshes=(object[][])cellCapture[0];var cellRow=((object[][])cellCapture[1]).Single(i=>(uint)i[0]==9020);
@@ -83,6 +83,9 @@ partial class Program
         var cellMesh=cellMeshes[(int)cellRow[1]];var cellVerts=(float[])cellMesh[1];var cellIndices=(int[])cellMesh[2];
         int armorTriangles=parts.Sum(p=>(int)p[1])/3;
         Console.WriteLine("RAYSCENE cell triangles="+cellIndices.Length/3+" armor triangles="+armorTriangles);
+        var cellParts=((object[])cellRow[3]).Cast<object[]>().ToArray();var paints=cellParts.Select(p=>(float[])p[7]).ToArray();int next=0;
+        Check(cellParts.Length%2==0&&paints.All(p=>p.Length==3&&p[1]==.25f&&p[2]==-.25f)&&paints.Count(p=>p[0]==.125f)==cellParts.Length/2&&paints.Count(p=>p[0]==.5f)==cellParts.Length/2&&
+            cellParts.All(p=>{var part=(object[])p[0];bool follows=(int)part[0]==next;next+=(int)part[1];return follows;})&&next==cellIndices.Length,"a cell has one part per paint, together covering every triangle once");
         Check(cellIndices.Length/3==4*armorTriangles,"the cell mesh holds the four live cubes and leaves out the dithered one");
         float minX=float.MaxValue,maxX=float.MinValue;for(int v=0;v<cellVerts.Length;v+=16){minX=Math.Min(minX,cellVerts[v]);maxX=Math.Max(maxX,cellVerts[v]);}
         float armorMin=float.MaxValue,armorMax=float.MinValue;for(int v=0;v<verts.Length;v+=16){armorMin=Math.Min(armorMin,verts[v]);armorMax=Math.Max(armorMax,verts[v]);}
