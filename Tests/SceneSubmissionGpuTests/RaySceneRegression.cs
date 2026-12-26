@@ -91,7 +91,28 @@ partial class Program
         int cellAt=Array.FindIndex(cellSources,s=>(uint)s[0]==9020);
         Check(cellAt>=0&&Field<uint>(cellInstances.GetValue(cellAt)!,"Root")!=uint.MaxValue,"SE-RT builds a BLAS for the cell instead of an unknown coverage box");
         var cellAgain=Capture();Check(ReferenceEquals(((object[][])cellAgain[0])[(int)((object[][])cellAgain[1]).Single(i=>(uint)i[0]==9020)[1]],cellMesh),"an unchanged cell reuses its baked mesh");
-        foreach(uint id in new uint[]{9001,9002,9003,9020,9021})scene.Process(new MyRenderMessageRemoveRenderObject{ID=id});
+        // The real astronaut: unknown until its first pose, then its own mesh with this frame's bones; first person hides the head from the camera.
+        scene.Process(new MyRenderMessageCreateRenderCharacter{ID=9030,Model=Path.Combine(content,"Models/Characters/Astronaut/SE_astronaut.mwm"),DebugName="ray character",WorldMatrix=MatrixD.CreateTranslation(camera+new Vector3D(0,-1,-4)),Flags=RenderFlags.Visible|RenderFlags.CastShadows});
+        int boneCount=256;scene.Process(new MyRenderMessageSetCharacterSkeleton{CharacterID=9030,SkeletonBones=Enumerable.Range(0,boneCount).Select(_=>new MySkeletonBoneDescription{SkinTransform=Matrix.Identity,Parent=-1}).ToArray(),SkeletonIndices=null});
+        object[] Body(object[] c)=>((object[][])c[1]).Single(i=>(uint)i[0]==9030);
+        Check((int)Body(Capture())[1]==-1,"a character without a pose is an unknown occupant, not its bind pose");
+        void Pose(float x)=>scene.Process(new MyRenderMessageSetCharacterTransforms{CharacterID=9030,BoneAbsoluteTransforms=Enumerable.Repeat(Matrix.CreateTranslation(x,0,0),boneCount).ToArray()});
+        Pose(.25f);var posedCapture=Capture();var body=Body(posedCapture);var bodyParts=(object[])body[3];
+        Check((int)body[1]>=0&&bodyParts.All(p=>((float[])((object[])p)[3]).Length==boneCount*16&&((float[])((object[])p)[3])[12]==.25f&&ReferenceEquals(((object[])p)[3],((object[])bodyParts[0])[3])),"a posed character is captured with one palette for its whole skeleton");
+        Console.WriteLine("RAYSCENE character parts: "+string.Join(", ",bodyParts.Select(p=>{var part=(object[])((object[])p)[0];return part[3]+"/"+part[5]+(((object[])p)[4]!=null?"/optics":"");})));
+        // Which side of a triangle the game draws: the share whose cross(b-a,c-a) points along the authored normal.
+        double Along(object[] mesh){var v=(float[])mesh[1];var t=(int[])mesh[2];int along=0,all=0;Vector3 At(int i,int o)=>new Vector3(v[i*16+o],v[i*16+o+1],v[i*16+o+2]);
+            for(int i=0;i<t.Length;i+=3){var side=Vector3.Cross(At(t[i+1],0)-At(t[i],0),At(t[i+2],0)-At(t[i],0));if(side.LengthSquared()<1e-14f)continue;all++;if(Vector3.Dot(side,At(t[i],3)+At(t[i+1],3)+At(t[i+2],3))>0)along++;}return along/(double)all;}
+        double bodySide=Along(((object[][])posedCapture[0])[(int)body[1]]),armorSide=Along(armorMesh);Console.WriteLine($"RAYSCENE winding along normal: astronaut {bodySide:P1}, armor {armorSide:P1}");
+        Check(bodySide<.05&&armorSide<.05,"models are wound clockwise from outside: cross(b-a,c-a) points into the body, which SE-RT's camera rays rely on");
+        var bodyGeometry=Build(Frame(posedCapture,6));int bodyAt=Array.FindIndex(Field<object[][]>(bodyGeometry,"InstanceSources"),s=>(uint)s[0]==9030);
+        Check(Field<uint>(Field<Array>(bodyGeometry,"Instances").GetValue(bodyAt)!,"Root")!=uint.MaxValue&&Field<int[]>(bodyGeometry,"SkinRoots").Length>=1,"SE-RT builds the character as a mesh it skins every frame");
+        Pose(.5f);foreach(string hiddenPart in new[]{"Astronaut_head","Head","Spacesuit_hood"})scene.Process(new MyRenderMessageUpdateModelProperties{ID=9030,MaterialName=VRage.Utils.MyStringId.GetOrCompute(hiddenPart),FlagsChange=new RenderFlagsChange{Remove=RenderFlags.Visible}});
+        var hiddenCapture=Capture();var hiddenParts=(object[])Body(hiddenCapture)[3];
+        Check(hiddenParts.Length==bodyParts.Length&&hiddenParts.Count(p=>(bool)((object[])p)[6]) is int left&&left>0&&left<hiddenParts.Length&&bodyParts.All(p=>!(bool)((object[])p)[6])&&((float[])((object[])bodyParts[0])[3])[12]==.25f,"first person marks the head as hidden and leaves the last frame's pose alone");
+        Check(Signature(Frame(hiddenCapture,7))==Signature(Frame(posedCapture,6)),"moving and hiding the head need no new scene");Refresh(bodyGeometry,Frame(hiddenCapture,7));
+        Check(Field<System.Numerics.Matrix4x4[]>(bodyGeometry,"Poses").Any(m=>m.M41==.5f)&&!Field<System.Numerics.Matrix4x4[]>(bodyGeometry,"Poses").Any(m=>m.M41==.25f),"Refresh moves the bones in place");
+        foreach(uint id in new uint[]{9001,9002,9003,9020,9021,9030})scene.Process(new MyRenderMessageRemoveRenderObject{ID=id});
         return checks;
     }
 }

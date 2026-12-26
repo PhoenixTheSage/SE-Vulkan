@@ -64,7 +64,7 @@ public sealed partial class VulkanScene
     sealed class RayActor
     {
         public VulkanModel Model; public object[] Mesh, Variants, VariantMesh; public RayInstancedCache Instanced;
-        public uint Materials; public long Textures; public bool Glass;
+        public uint Materials; public long Textures; public bool Glass; public int Bones;
     }
     object[] RayRecords(ActorData actor, object[] mesh, RayActor entry)
     {
@@ -113,7 +113,7 @@ public sealed partial class VulkanScene
             if (model.BlendIndices != null && model.BlendWeights != null && i < model.BlendIndices.Length && i < model.BlendWeights.Length)
             {
                 var b = model.BlendIndices[i]; var w = model.BlendWeights[i]; int j = i * 16;
-                vertices[j + 8] = b.X; vertices[j + 9] = b.Y; vertices[j + 10] = b.Z; vertices[j + 11] = b.W;
+                vertices[j + 8] = Math.Max(0, b.X); vertices[j + 9] = Math.Max(0, b.Y); vertices[j + 10] = Math.Max(0, b.Z); vertices[j + 11] = Math.Max(0, b.W);
                 vertices[j + 12] = w.X; vertices[j + 13] = w.Y; vertices[j + 14] = w.Z; vertices[j + 15] = w.W;
             }
         }
@@ -233,9 +233,33 @@ public sealed partial class VulkanScene
             var multiplier = new[] { tint.X, tint.Y, tint.Z, material?.Emissivity ?? 1f };
             var textures = new object[] { RayTexture(TextureCache.GetTexture(paths[0])), RayTexture(TextureCache.GetWorldNormal(paths[1])),
                 RayTexture(TextureCache.GetWorldExtensions(paths[2])), RayTexture(TextureCache.GetWorldAlpha(paths[3])) };
-            variants[p] = new object[] { part, multiplier, textures, Array.Empty<float>(), RayOptics(part), paths };
+            // The main view leaves the part out (the local character's head in first person); it still casts its shadow, as on DX11.
+            bool hidden = material != null && ((material.Flags.Add & RenderFlags.SkipInMainView) != 0 || (material.Flags.Remove & RenderFlags.Visible) != 0);
+            variants[p] = new object[] { part, multiplier, textures, Array.Empty<float>(), RayOptics(part), paths, hidden };
         }
         return variants;
+    }
+
+    /// <summary>
+    /// The variants with this frame's pose: one palette for the whole skeleton, shared by every part, so it also fits the
+    /// character's other detail levels. New arrays each frame, because a tenant may still build from the last ones.
+    /// </summary>
+    static object[] RayPosed(object[] variants, Matrix[] pose, int bones)
+    {
+        var palette = new float[Math.Max(bones, pose.Length) * 16];
+        for (int b = 0; b * 16 < palette.Length; b++) Array.Copy(RayMatrix(b < pose.Length ? pose[b] : Matrix.Identity), 0, palette, b * 16, 16);
+        var posed = new object[variants.Length];
+        for (int p = 0; p < posed.Length; p++) { var row = (object[])((object[])variants[p]).Clone(); row[3] = palette; posed[p] = row; }
+        return posed;
+    }
+    static bool HasBones(VulkanModel model) => model.BlendIndices != null && model.BlendWeights != null && model.BlendWeights.Length != 0;
+    /// <summary>Palette entries the model's weighted vertices refer to.</summary>
+    static int BoneCount(VulkanModel model)
+    {
+        int most = -1;
+        for (int i = 0; i < model.BlendIndices.Length && i < model.BlendWeights.Length; i++)
+            for (int k = 0; k < 4; k++) if (model.BlendWeights[i][k] > 0) most = Math.Max(most, model.BlendIndices[i][k]);
+        return most + 1;
     }
 
     // DX11 RayMaterialOptics: thin-glass transmission for file-textured GLASS materials.
@@ -288,20 +312,23 @@ public sealed partial class VulkanScene
             if (!rayActors.TryGetValue(actor.Id, out var known)) known = new RayActor();
             rayActorsNext[actor.Id] = known;
             object[] mesh = null; var instancedBounds = BoundingBox.CreateInvalid();
-            if (usable && actor.SkinMatrices == null)
+            // A character without its first pose stays an unknown occupant: its bind pose would stand where nothing is drawn.
+            bool posed = !instanced && usable && actor.SkinMatrices != null && HasBones(model);
+            if (usable && (posed || instanced || actor.Skeleton == null || !HasBones(model)))
                 mesh = instanced ? RayInstancedMesh(actor, model, known, out instancedBounds) : ReferenceEquals(known.Model, model) && known.Mesh != null ? known.Mesh : RayMesh(model);
-            if (instanced || !ReferenceEquals(known.Model, model)) { known.Model = instanced ? null : model; known.Mesh = null; }
+            if (instanced || !ReferenceEquals(known.Model, model)) { known.Model = instanced ? null : model; known.Mesh = null; known.Bones = posed ? BoneCount(model) : 0; }
+            else if (posed && known.Bones == 0) known.Bones = BoneCount(model);
             if (!frameBounds)
                 bounds = ((BoundingBoxD)(instanced && instancedBounds.Min.X <= instancedBounds.Max.X ? instancedBounds : model.Bounds)).TransformFast(actorFrame.World);
             if (!bounds.Valid || bounds.DistanceSquared(center) > RayRange * RayRange) continue;
             // Every instance dithered (a projection) or none live: no geometry, and not an unknown occupant.
             if (instanced && mesh != null && ((int[])mesh[2]).Length == 0) continue;
-            // Skinned actors, unresolved geometry and over-limit instanced bakes stay unknown occupants, as on DX11.
+            // Unposed characters, unresolved geometry and over-limit instanced bakes stay unknown occupants, as on DX11.
             int meshIndex = -1; var variants = Array.Empty<object>();
             if (mesh != null && ((object[][])mesh[3]).Length != 0 && ((int[])mesh[2]).Length != 0)
             {
                 if (!meshIndices.TryGetValue(mesh, out meshIndex)) { meshIndex = meshes.Count; meshIndices[mesh] = meshIndex; meshes.Add(mesh); }
-                variants = RayRecords(actor, mesh, known);
+                variants = RayRecords(actor, mesh, known); if (posed) variants = RayPosed(variants, actor.SkinMatrices, known.Bones);
             }
             var world = actorFrame.World; world.Translation -= center;
             instances.Add(new object[] { actor.Id, meshIndex, RayMatrix((Matrix)world), variants, RayBounds(bounds, center) });
