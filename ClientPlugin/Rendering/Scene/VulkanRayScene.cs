@@ -51,7 +51,8 @@ public sealed partial class VulkanScene
         bool wanted = Volatile.Read(ref rayDemand) > 0 && Interlocked.Decrement(ref rayDemand) >= 0;
         voxels.CollectRayScene(FrameView.CameraPosition, RayRange, wanted, rayRock);
         // A tenant may take many seconds over its first scene: a few frames later it gets one with the rock in it.
-        return wanted && voxels.RaySceneReady ? CollectRayScene() : null;
+        if (!wanted || !voxels.RaySceneReady) return null;
+        var frame = CollectRayScene(); frame[7] = FarSunProduct(); return frame;
     }
     readonly ConditionalWeakTable<VulkanModel, object[]> rayMeshes = new();
     readonly ConditionalWeakTable<ActorData, RayInstancedCache> rayInstanced = new();
@@ -293,7 +294,7 @@ public sealed partial class VulkanScene
 
     /// <summary>
     /// Scene half of a RayScene v1 frame around the camera: {meshes, instances, lights, cookies, physicalOrigins,
-    /// center double[3], bloomEmissiveness}. Anomaly adds the frame metadata and renderer image ids.
+    /// center double[3], bloomEmissiveness, far sun or null}. Anomaly adds the frame metadata and renderer image ids.
     /// </summary>
     object[] CollectRayScene()
     {
@@ -371,6 +372,6 @@ public sealed partial class VulkanScene
             }
         }
         return new object[] { meshes.ToArray(), instances.ToArray(), lightValues.ToArray(), cookies.ToArray(), origins.ToArray(),
-            new[] { center.X, center.Y, center.Z }, bloomEmissiveness };
+            new[] { center.X, center.Y, center.Z }, bloomEmissiveness, null };
     }
 }

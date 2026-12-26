@@ -600,6 +600,7 @@ public sealed class MyVulkanRender : IMyRender
             FrameProfiler.Lap(FrameProfiler.Section.Voxels);
             }
             if(drawScene)scene.CollectGuestSceneDepth(voxels);
+            using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.RayScene))if(drawScene&&backend.WorldReady)scene.CollectFarSun(voxels,-(Vector3D)light.SunLightDirection);
             using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.RayScene))launch.RayFrame=drawScene?scene.BuildRayScene(voxels):null;
             // Native uses a negative-height viewport for VRage's zero-to-one clip convention.
             // MyCamera supplies forward depth. Native main rendering uses reversed depth; shadow maps retain forward depth.

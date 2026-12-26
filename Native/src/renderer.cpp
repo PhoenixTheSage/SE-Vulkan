@@ -2908,7 +2908,7 @@ struct Renderer {uint32_t recipe_generation=1;
             resolution_stats.width=extent.width;resolution_stats.height=extent.height;resolution_stats.output_width=output_extent.width;resolution_stats.output_height=output_extent.height;resolution_stats.fraction=render_fraction;
             try{render_world();}catch(...){extent=saved_output;throw;}extent=saved_output;
         }else {frame_mark("menu shadows");render_shadows();}
-        guest.depth_configured=false;
+        guest.depth_configured=false;far_sun.configured=false;
         if(world.current().queued)prepare_display(slot.command);
         if(!opaque_stock.ready)prepare_opaque_reference(slot.command);
         record_opaque_reference_depths(slot.command);
@@ -3119,6 +3119,7 @@ struct Renderer {uint32_t recipe_generation=1;
     #include "stock_gbuffer.inc"
     #include "world_pipeline.inc"
     #include "guest.inc"
+    #include "far_sun.inc"
     #include "tenant.inc"
     #include "stage_bindings.inc"
     #include "display.inc"
@@ -3194,7 +3195,7 @@ struct Renderer {uint32_t recipe_generation=1;
             cleanup_stock();
             cleanup_occlusion();cleanup_spot_copy();for(auto& image:spots.images)destroy_image(image);for(auto& image:spots.frozen)destroy_image(image);cleanup_highlights();cleanup_jitter();cleanup_shadow_usage();cleanup_stock_shadows();cleanup_probes();cleanup_hbao();cleanup_postprocess();cleanup_flares();cleanup_shading_rate();cleanup_display();cleanup_decals();cleanup_particles();cleanup_transparency();cleanup_environment();
             cleanup_guest();
-            cleanup_tenant();
+            cleanup_tenant();cleanup_far_sun();
             cleanup_ray();
             cleanup_opaque_reference();
             cleanup_opaque_stock();
@@ -3958,6 +3959,10 @@ int32_t SEVK_CALL sevk_guest_resource_command(void* ctx,const SevkGuestResourceC
 }
 int32_t SEVK_CALL sevk_guest_depth_views(void* ctx,const uint64_t* images,const float* matrices,uint32_t count){
     return call_deferrable(ctx,[images_copy=copy_in(images,count),matrices_copy=copy_in(matrices,uint64_t(count)*16),count](Renderer& r){auto* images=images_copy.get();auto* matrices=matrices_copy.get();r.guest_depth_views(images,matrices,count);return 0;});
+}
+int32_t SEVK_CALL sevk_far_sun(void* ctx,const float* matrix,uint32_t resolution,uint32_t target,uint32_t piece){
+    if(!matrix)return -1;
+    return call_deferrable(ctx,[matrix_copy=copy_in(matrix,16),resolution,target,piece](Renderer& r){r.set_far_sun(matrix_copy.get(),resolution,target,piece);return 0;});
 }
 uint32_t SEVK_CALL sevk_guest_depth_ready(void* ctx){
     uint32_t ready=0;call(ctx,[&](Renderer& r){ready=r.guest.depth_ready;return 0;});return ready;

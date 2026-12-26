@@ -1044,8 +1044,14 @@ delivers it at the start of guest submission.
 Not yet captured:
 - skinned and instanced actors (unknown occupants, as DX11 treats instancing);
 - voxels;
-- billboard and GPU emitters;
-- the far-sun product.
+- billboard and GPU emitters.
+
+**Distant-sun map** (`VulkanFarSun.cs`, `Native/src/far_sun.inc`, 2026-12-26): while a tenant asks
+(`GuestBridge.RequestFarSun`), Build collects depth-only packets with reserved bit 11 for casters beyond 224 m,
+within 0.4 ms and 256 packets a frame. `sevk_far_sun` sends them to one of two D32 images through projection slot 76.
+Tenants sample the finished image as renderer image `0xFFFF000000000025` or `..26`; `CaptureRayScene` element 7
+carries its id and this frame's matrix. A piece lost with a refused frame clears the image, so the damage is missing
+distant shadows until the next map.
 
 **Tests:**
 - SceneSubmissionGpuTests `--ray-scene-only`, 12 checks: a 10⁶ m camera-relative

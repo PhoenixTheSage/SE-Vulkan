@@ -12,6 +12,8 @@ static constexpr uint64_t kTenantFarCube=0xFFFF000000000022ull;
 static constexpr uint64_t kTenantBrdf=0xFFFF000000000023ull;
 // Names the world frame constants in frame[7][8]; tenants bind them with kind 6, not by id.
 static constexpr uint64_t kTenantFrameConstants=0xFFFF000000000024ull;
+// The two distant-sun depth maps (far_sun.inc); frame[15][2] names the finished one.
+static constexpr uint64_t kTenantFarSun=0xFFFF000000000025ull;
 struct TenantImage{Image image{};VkFormat format{};uint32_t width{},height{},layers{1},bpp{4},component{};bool array{},storage{},ready{};std::unordered_map<uint32_t,VkImageView> targets;};
 struct TenantBinding{uint32_t binding{};VkDescriptorType type{};uint32_t shape{},component{},size{};};
 struct TenantPipeline{VkPipeline pipeline{};VkPipelineLayout layout{};VkDescriptorSetLayout set{};std::vector<TenantBinding> bindings;bool compute{};uint32_t targets{};VkFormat formats[3]{};};
@@ -339,6 +341,7 @@ bool tenant_renderer_view(VkCommandBuffer cmd,uint64_t id,uint32_t shape,VkImage
     if(cube)view=probes.ready?probes.final[id==kTenantCloseCube?0:1].image.view:world.ambient.view;
     else if(id==kGuestHdr){if(!hdr)hdr=guest_copy_hdr(cmd,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);view=hdr;}
     else if(id==kTenantSunShadows)view=world.shadows.view;
+    else if(id==kTenantFarSun||id==kTenantFarSun+1)view=far_sun_view(id-kTenantFarSun);
     else if(id==kTenantBrdf){auto t=textures.find(probes.ready?probes.config.brdf:0);if(t!=textures.end())view=t->second.image.view;}
     else if(id>=kGuestCatalogVelocity && id<=kGuestCatalogReactiveMask){auto f=guest.images.find(id);
         if(f==guest.images.end() || f->second.is_buffer || f->second.layout==VK_IMAGE_LAYOUT_UNDEFINED || f->second.layers!=1)return false;view=f->second.image.view;layout=f->second.layout;}

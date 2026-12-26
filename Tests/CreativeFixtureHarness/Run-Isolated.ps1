@@ -26,6 +26,7 @@ param(
     [switch]$SeRtProfile, # with SeRtWorld: CPU profile of the launch thread; can freeze the game
     [switch]$SeRtInside, # with SeRtWorld: look from the saved player position, in four directions
     [switch]$SeRtSurfaces, # with SeRtSweep: instead of moving, name the material behind every native pixel and every glowing one
+    [switch]$SeRtSun, # with SeRtWorld: the sun on the largest station and on planet ground, then a fast flight
     [switch]$SeRtSweep, # with SeRtWorld and SeRtDebugViews: the first view only, then coverage and picture while the camera strafes and turns
     [switch]$SeRtDebugViews, # with SeRtWorld: also capture the shadow debug views
     [switch]$SeRtDenoisers, # with SeRtWorld: every denoiser on the same views, images and GPU time
@@ -293,6 +294,7 @@ $environmentChanges = @{
     SE_VULKAN_SERT_PROFILE=([int]$SeRtProfile.IsPresent).ToString()
     SE_VULKAN_SERT_INSIDE=([int]$SeRtInside.IsPresent).ToString()
     SE_VULKAN_SERT_SURFACES=([int]$SeRtSurfaces.IsPresent).ToString()
+    SE_VULKAN_SERT_SUN=([int]$SeRtSun.IsPresent).ToString()
     SE_VULKAN_SERT_SWEEP=([int]$SeRtSweep.IsPresent).ToString()
     SE_VULKAN_SERT_DEBUG_VIEWS=([int]$SeRtDebugViews.IsPresent).ToString()
     SE_VULKAN_SERT_FIXTURE=$(if($SeRtMotion){'motion'}elseif($SeRtWorld -and $SeRtCosts){'costs'}elseif($SeRtWorld -and $SeRtDenoisers){'denoisers'}elseif($SeRtWorld){'world'}else{([int]$SeRt.IsPresent).ToString()})

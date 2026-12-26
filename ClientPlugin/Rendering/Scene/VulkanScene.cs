@@ -102,6 +102,8 @@ namespace ClientPlugin.Rendering.Scene
             public DenseGpuVisibility.Registration VisibilityRegistration;
             public readonly ActorFrame[] Frames={new ActorFrame(),new ActorFrame(),new ActorFrame()};
             public uint CandidateStamp;
+            // The distant-sun map this actor was last collected for.
+            public uint FarSunFill;
             // Dirty marks made during Apply, folded into the Build flags at the latch (VulkanSceneHandoff).
             public byte ApplyDirtyBits;
             // Apply's copy of the fields messages and the scene update write; latched into the fields below (VulkanActorFields).

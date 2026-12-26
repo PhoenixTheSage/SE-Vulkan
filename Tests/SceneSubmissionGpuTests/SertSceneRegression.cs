@@ -34,9 +34,12 @@ partial class Program
         var devices=new object[]{"vulkan",session,0xFFFF000000000001UL,0xFFFF000000000002UL,0xFFFF000000000003UL,0xFFFF000000000004UL,0xFFFF000000000005UL,0UL,
             0xFFFF000000000024UL,0xFFFF000000000020UL,0xFFFF000000000021UL,0xFFFF000000000022UL,0xFFFF000000000023UL};
         float[] Row(MatrixD m)=>new[]{(float)m.M11,(float)m.M12,(float)m.M13,(float)m.M14,(float)m.M21,(float)m.M22,(float)m.M23,(float)m.M24,(float)m.M31,(float)m.M32,(float)m.M33,(float)m.M34,(float)m.M41,(float)m.M42,(float)m.M43,(float)m.M44};
+        // Distant sun: Build collects the map's casters, the ray scene hands it over, Anomaly's DeliverVulkan wraps it.
+        bool farSun=false;int farMaps=0;using var voxels=new VulkanVoxels(backend,scene.TextureCache);const BindingFlags hidden=BindingFlags.Instance|BindingFlags.NonPublic|BindingFlags.Public;
         byte[] Frame(bool trace)
         {
             backend.BeginPacketCollection();scene.SetCamera(Vector3D.Zero,MyTimeSpan.Zero,1f/60);scene.Draw(backend);
+            if(farSun){typeof(VulkanScene).GetMethod("RequestFarSun",hidden)!.Invoke(scene,null);typeof(VulkanScene).GetMethod("CollectFarSun",hidden)!.Invoke(scene,new object[]{voxels,Vector3D.Backward});}
             backend.QueueWorld(WorldConstants.Frame(backend.WorldFrameLayout,MatrixD.Identity,projection,64,64,light,renderSettings:scene.RenderSettings),NativeBackend.MatrixValues(projection),NativeBackend.MatrixValues(MatrixD.Invert(projection)));
             if(!backend.BeginFrame(projection,Vector3.Forward,Vector3.One,Vector3.Zero,Color.Black))throw new Exception("SE-RT scene frame missing");
             try{
@@ -45,6 +48,7 @@ partial class Program
                     var c=(object[])capture.Invoke(scene,null)!;index++;
                     var frame=new object[]{1,1,index,c[5],c[0],c[1],c[2],devices,new[]{64,64},new float[]{0,0,1,1,2,2,2,index>1?1:0,.1f,.1f,.1f,Convert.ToSingle(c[6])},
                         Row(projection),Row(projection),Array.Empty<object[]>(),c[3],c[4],null!};
+                    if(farSun&&typeof(VulkanScene).GetMethod("FarSunProduct",hidden)!.Invoke(scene,null) is object[] map){frame[15]=new object[]{1,index,map[0],map[1],double.NaN,0L,map[3],1};farMaps++;}
                     geometry??=assembler.GetMethod("Build")!.Invoke(null,new object[]{frame})!;
                     rendered=(bool)softwareType.GetMethod("Render")!.Invoke(software,new object[]{frame,geometry,1f,1f})!;
                 }
@@ -86,6 +90,19 @@ partial class Program
             double error=0;int surface=0;for(int at=0;at<lit.Length;at+=4)if(lit[at]!=baseline[at]||lit[at+1]!=baseline[at+1]||lit[at+2]!=baseline[at+2]){surface++;for(int c=0;c<3;c++)error+=Math.Abs(lit[at+c]-hardwareLit[at+c]);}
             error/=Math.Max(1,surface*3);Console.WriteLine("SERT ray query lighting: mean abs diff="+error.ToString("F2")+" over "+surface+" traced pixels; center="+hardwareLit[armor]+","+hardwareLit[armor+1]+","+hardwareLit[armor+2]);
             Check(error<=6,"ray-query traced lighting matches the software BVH result (mean difference at most 6/255)");
+
+            // Sun shadows: a caster 400 m towards the sun is outside the ray scene and reaches SE-RT only through the distant map.
+            View("SunVisibility");farSun=true;byte[] Sunlit(){byte[] image=hardwareLit;for(int i=0;i<16;i++)image=Frame(true);return image;}
+            string FarStatus(){var data=Activator.CreateInstance(sert.GetType("SERT.Rendering.RendererDiagnostics",true)!)!;softwareType.GetMethod("FillDiagnostics")!.Invoke(software,new[]{data});return (string)data.GetType().GetField("FarSunCoverage")!.GetValue(data)!;}
+            var open=Sunlit();Console.WriteLine("SERT far sun open: center="+open[armor]+","+open[armor+1]+","+open[armor+2]+" maps="+farMaps+" "+FarStatus());
+            Check(farMaps>0&&FarStatus().StartsWith("rays, with distant casters",StringComparison.Ordinal)&&open[armor]>200,"SE-RT takes the distant-sun map and the armor is sunlit without distant casters");
+            scene.Process(new MyRenderMessageCreateRenderEntity{ID=9400,Model=Path.Combine(content,"Models/Cubes/large/ArmorCenter.mwm"),DebugName="distant sun caster",WorldMatrix=MatrixD.CreateScale(16)*MatrixD.CreateTranslation(0,0,400),Flags=RenderFlags.Visible|RenderFlags.CastShadows});
+            Thread.Sleep(1100);var blocked=Sunlit();Console.WriteLine("SERT far sun blocked: center="+blocked[armor]+","+blocked[armor+1]+","+blocked[armor+2]+" "+FarStatus());
+            Check(blocked[armor]<40&&!instancesHold(9400),"a caster 400 m away, absent from the ray scene, shadows the armor through the map");
+            scene.Process(new MyRenderMessageRemoveRenderObject{ID=9400});Thread.Sleep(1100);var reopened=Sunlit();
+            Console.WriteLine("SERT far sun reopened: center="+reopened[armor]+" "+FarStatus()+"; validation errors "+backend.GetStats().ValidationErrors);
+            Check(reopened[armor]>200&&backend.TenantStats().Rejected==0,"the next map drops the removed caster");farSun=false;
+            bool instancesHold(uint id)=>((object[][])((object[])capture.Invoke(scene,null)!)[1]).Any(i=>(uint)i[0]==id);
 
             // Each denoiser over the same rays: it must run what it says, keep the scene's light, and be accepted by the device.
             string Running(){var data=Activator.CreateInstance(sert.GetType("SERT.Rendering.RendererDiagnostics",true)!)!;softwareType.GetMethod("FillDiagnostics")!.Invoke(software,new[]{data});return (string)data.GetType().GetField("Denoiser")!.GetValue(data)!;}

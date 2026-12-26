@@ -81,6 +81,11 @@ public static class GuestBridge
     /// </summary>
     public static object[] CaptureRayScene() => RayCaptureOverride != null ? RayCaptureOverride() : scene?.CaptureRayScene();
     /// <summary>
+    /// A ray tenant wants the distant-sun map: opaque casters beyond the ray scene, as element 7 of <see cref="CaptureRayScene"/>
+    /// {image id, camera-relative row-major world-to-clip, resolution, status}. Ask every frame; it stops soon after.
+    /// </summary>
+    public static bool RequestFarSun(){if(!Scene.VulkanScene.FarSunEnabled)return false;scene?.RequestFarSun();return scene!=null||RayCaptureOverride!=null;}
+    /// <summary>
     /// Tenant compute session for RayScene v1 frames (frame[7][1], where DX11 passes the device context):
     /// named BCL delegates over sevk_tenant_*. Null without a renderer.
     /// </summary>

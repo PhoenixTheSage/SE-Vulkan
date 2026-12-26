@@ -690,6 +690,8 @@ public sealed partial class VulkanVoxels : IDisposable
         private bool dead;
         // Ray scene records of this cell, dropped with its geometry or out of range.
         internal object[] RayMesh,RayVariants;internal int RayMaterials;
+        // The distant-sun map this cell was last collected for.
+        internal uint FarSunFill;
         // Resident cells: the native handle, whether native holds it, and what its committed parts were resolved against.
         internal ulong Handle;internal bool Committed,Dirty=true;internal int ResolvedVersion=-1;internal uint DefinedRevision;
         // DrawResident's cached world matrix and bounds, valid for WorldStamp (the actor's matrix) and WorldOf (Bounds).

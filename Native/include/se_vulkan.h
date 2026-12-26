@@ -652,6 +652,12 @@ SEVK_API uint32_t SEVK_CALL sevk_guest_catalog_mask(void* ctx);
  * Requests are consumed once; ready is a current-frame recorded-view mask. */
 SEVK_API int32_t SEVK_CALL sevk_guest_depth_views(void* ctx,const uint64_t* images,const float* matrices,uint32_t count);
 SEVK_API uint32_t SEVK_CALL sevk_guest_depth_ready(void* ctx);
+/* Distant-sun depth map for ray tenants, filled over several frames. World draws
+ * with reserved bit 11 render into image target (0 or 1) with this camera-relative
+ * matrix; piece counts the frames of one fill, and piece 0 clears the image. Tenants
+ * sample the images as renderer images 0xFFFF000000000025 and ..26, so managed code
+ * publishes the finished one and fills the other. Consumed once, like the views above. */
+SEVK_API int32_t SEVK_CALL sevk_far_sun(void* ctx,const float* matrix,uint32_t resolution,uint32_t target,uint32_t piece);
 /* Feature bit10 permits guest pipeline/image creation between BeginFrame and
  * EndFrame. The allocation window closes before world recording. Guest image
  * replacement waits for older submissions; structured updates retain their
