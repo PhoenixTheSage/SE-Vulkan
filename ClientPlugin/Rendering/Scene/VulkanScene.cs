@@ -1082,6 +1082,13 @@ namespace ClientPlugin.Rendering.Scene
             }
         }
 
+        /// <summary>Where a block's armor pattern starts on its texture. Stock shaders apply it to models with bones only (USE_DEFORMED_CUBE_INSTANCING).</summary>
+        static Vector2 CubeTextureShift(MyCubeInstanceData cube)
+        {
+            byte pattern = cube.GetPackedBone(7).W;
+            return new Vector2(cube.GetPackedBone(5).W / (float)(1 + ((pattern >> 4) & 15)), cube.GetPackedBone(6).W / (float)(1 + (pattern & 15)));
+        }
+
         private ulong[] DeformCube(ActorData actor, int instance, MyCubeInstanceData cube)
         {
             ulong[] handles;
@@ -1105,10 +1112,8 @@ namespace ClientPlugin.Rendering.Scene
                     vertices[o] += offset.X; vertices[o + 1] += offset.Y; vertices[o + 2] += offset.Z;
                 }
             }
-            byte packedPattern = cube.GetPackedBone(7).W;
-            float offsetU = cube.GetPackedBone(5).W / (float)(1 + ((packedPattern >> 4) & 15));
-            float offsetV = cube.GetPackedBone(6).W / (float)(1 + (packedPattern & 15));
-            for (int i = 0; i < vertices.Length / 8; ++i) { vertices[i * 8 + 6] += offsetU; vertices[i * 8 + 7] += offsetV; }
+            var shift = CubeTextureShift(cube);
+            for (int i = 0; i < vertices.Length / 8; ++i) { vertices[i * 8 + 6] += shift.X; vertices[i * 8 + 7] += shift.Y; }
             handles = UploadDerived(model, vertices);
             actor.DeformedMeshes.Add(instance, handles);
             return handles;

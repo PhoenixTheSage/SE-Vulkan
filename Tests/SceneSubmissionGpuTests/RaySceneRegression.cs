@@ -94,6 +94,49 @@ partial class Program
         int cellAt=Array.FindIndex(cellSources,s=>(uint)s[0]==9020);
         Check(cellAt>=0&&Field<uint>(cellInstances.GetValue(cellAt)!,"Root")!=uint.MaxValue,"SE-RT builds a BLAS for the cell instead of an unknown coverage box");
         var cellAgain=Capture();Check(ReferenceEquals(((object[][])cellAgain[0])[(int)((object[][])cellAgain[1]).Single(i=>(uint)i[0]==9020)[1]],cellMesh),"an unchanged cell reuses its baked mesh");
+        // Armor patterns run on across blocks: the stock shader shifts the texture of models with bones by each cube's own offset.
+        string side=Path.Combine(content,"Models/Cubes/large/armor/ArmorSide.mwm");if(!File.Exists(side))side=Directory.GetFiles(Path.Combine(content,"Models/Cubes/Large/Armor"),"*.mwm").First(f=>!f.Contains("LOD",StringComparison.OrdinalIgnoreCase)&&HasBones(f));
+        bool HasBones(string file){var importer=new VRageRender.Import.MyModelImporter();importer.ImportData(file,new[]{"BlendWeights"});return importer.GetTagData().TryGetValue("BlendWeights",out var weights)&&((Array)weights).Length!=0;}
+        Check(HasBones(side)&&!HasBones(armor),"the texture shift check uses one model with bones and one without");
+        var offsets=new[]{(new Vector4UByte(0,0,4,4),0f,0f),(new Vector4UByte(1,2,4,4),.25f,.5f),(new Vector4UByte(1,0,2,1),.5f,0f),(new Vector4UByte(3,1,4,2),.75f,.5f)};
+        float[][] Shifted(uint id,string model)
+        {
+            var row=new List<VRage.MyCubeInstanceData>();
+            foreach(var (offset,_,_) in offsets){var cube=new VRage.MyCubeInstanceData{LocalMatrix=Matrix.CreateTranslation(row.Count*2.5f,0,0)};cube.ResetBones();cube.SetTextureOffset(offset);row.Add(cube);}
+            scene.Process(new MyRenderMessageCreateRenderEntity{ID=id,Model=model,DebugName="ray pattern",WorldMatrix=MatrixD.CreateTranslation(camera+new Vector3D(0,4,-3)),Flags=RenderFlags.Visible|RenderFlags.CastShadows});
+            scene.Process(new MyRenderMessageCreateRenderInstanceBuffer{ID=id+1,Type=MyRenderInstanceBufferType.Cube});
+            scene.Process(new MyRenderMessageUpdateRenderCubeInstanceBuffer{ID=id+1,InstanceData=row,Capacity=row.Count});
+            scene.Process(new MyRenderMessageSetInstanceBuffer{ID=id,InstanceBufferId=id+1,InstanceCount=row.Count,LocalAabb=new BoundingBox(new Vector3(-2,-2,-2),new Vector3(12,2,2))});
+            var c=Capture();var v=(float[])((object[][])c[0])[(int)((object[][])c[1]).Single(i=>(uint)i[0]==id)[1]][1];int stride=v.Length/offsets.Length;
+            foreach(uint gone in new[]{id,id+1})scene.Process(new MyRenderMessageRemoveRenderObject{ID=gone});
+            return Enumerable.Range(0,offsets.Length).Select(k=>{float u=v[k*stride+6]-v[6],w=v[k*stride+7]-v[7];for(int i=0;i<stride;i+=16)if(Math.Abs(v[k*stride+i+6]-v[i+6]-u)>1e-3||Math.Abs(v[k*stride+i+7]-v[i+7]-w)>1e-3)return new[]{float.NaN,float.NaN};return new[]{u,w};}).ToArray();
+        }
+        var shifts=Shifted(9040,side);Console.WriteLine("RAYSCENE texture shifts "+Path.GetFileName(side)+": "+string.Join(" ",shifts.Select(s=>"("+s[0]+","+s[1]+")")));
+        Check(shifts.Select((s,k)=>Math.Abs(s[0]-offsets[k].Item2)<1e-3&&Math.Abs(s[1]-offsets[k].Item3)<1e-3).All(ok=>ok),"baked cubes carry the texture shift the raster shader applies");
+        Check(Shifted(9042,armor).All(s=>s[0]==0&&s[1]==0),"a model without bones is not shifted, as in the raster");
+        // Rays see the main view's detail level. The draws leave other levels in RenderModel (shadow cascades, probes), natively owned actors leave an old one.
+        var actorTable=typeof(VulkanScene).GetField("buildActors",BindingFlags.Instance|BindingFlags.NonPublic)!.GetValue(scene)!;var modelCache=typeof(VulkanScene).GetField("models",BindingFlags.Instance|BindingFlags.NonPublic)!.GetValue(scene)!;
+        var select=typeof(VulkanScene).GetMethod("SelectRepresentation",BindingFlags.Instance|BindingFlags.NonPublic)!;var getLod=modelCache.GetType().GetMethod("GetLod")!;
+        void Lodding(MyGlobalLoddingSettings global){var settings=new MyNewLoddingSettings{Global=global};var message=new MyRenderMessageUpdateNewLoddingSettings();message.Settings.CopyFrom(settings);scene.Process(message);}
+        var lodding=MyGlobalLoddingSettings.Default;lodding.IsUpdateEnabled=true;lodding.EnableLodSelection=false;lodding.MaxTransitionInSeconds=.25f;Lodding(lodding);bool actorLods=scene.ActorLodsEnabled;scene.ActorLodsEnabled=true;
+        bool newViewsBefore=scene.NewActorViewsEnabled;
+        foreach(var (id,newViews) in new[]{(9001u,false),(9002u,false),(9020u,false),(9001u,true),(9002u,true)})
+        {
+            scene.NewActorViewsEnabled=newViews;string path=newViews?" (new pipeline)":"";
+            object actor=((System.Collections.IDictionary)actorTable)[id]!;object root=actor.GetType().GetField("Model")!.GetValue(actor)!;int levels=((float[])root.GetType().GetField("LodDistances")!.GetValue(root)!).Length;
+            object[] Seen(){var c=Capture();return ((object[][])c[0])[(int)((object[][])c[1]).Single(i=>(uint)i[0]==id)[1]];}
+            var near=Seen();bool steady=true;
+            for(int lod=0;lod<=levels;lod++){select.Invoke(scene,new[]{actor,getLod.Invoke(modelCache,new[]{root,(object)lod})!,lod});steady&=ReferenceEquals(Seen(),near);}
+            Check(levels>0&&steady,"the ray mesh of actor "+id+path+" ignores the level a draw selected last ("+(levels+1)+" levels)");
+            // Backing away 200 m swaps to a coarser level once, and turning or waiting there changes nothing more.
+            var meshesSeen=new List<object>();
+            for(int step=0;step<=40;step++){scene.SetCamera(camera+new Vector3D(0,0,Math.Min(step,20)*10),MyTimeSpan.Zero,1f/60);scene.LatchFrame();for(int wait=0;wait<8;wait++){var mesh=Seen();if(meshesSeen.Count==0||!ReferenceEquals(meshesSeen[^1],mesh))meshesSeen.Add(mesh);}}
+            Console.WriteLine("RAYSCENE actor "+id+path+" levels while backing away: "+string.Join(" > ",meshesSeen.Select(m=>((int[])((object[])m)[2]).Length/3)));
+            Check(meshesSeen.Count>1&&meshesSeen.Count<=levels+1&&((int[])((object[])meshesSeen[^1])[2]).Length<((int[])near[2]).Length,"actor "+id+path+" steps down through its levels once each with distance");
+            scene.SetCamera(camera,MyTimeSpan.Zero,1f/60);scene.LatchFrame();for(int wait=0;wait<400;wait++)near=Seen();
+            Check(((int[])near[2]).Length==((int[])((object[])meshesSeen[0])[2]).Length,"actor "+id+path+" returns to its near level");
+        }
+        Lodding(default);scene.ActorLodsEnabled=actorLods;scene.NewActorViewsEnabled=newViewsBefore;
         // The real astronaut: unknown until its first pose, then its own mesh with this frame's bones; first person hides the head from the camera.
         scene.Process(new MyRenderMessageCreateRenderCharacter{ID=9030,Model=Path.Combine(content,"Models/Characters/Astronaut/SE_astronaut.mwm"),DebugName="ray character",WorldMatrix=MatrixD.CreateTranslation(camera+new Vector3D(0,-1,-4)),Flags=RenderFlags.Visible|RenderFlags.CastShadows});
         int boneCount=256;scene.Process(new MyRenderMessageSetCharacterSkeleton{CharacterID=9030,SkeletonBones=Enumerable.Range(0,boneCount).Select(_=>new MySkeletonBoneDescription{SkinTransform=Matrix.Identity,Parent=-1}).ToArray(),SkeletonIndices=null});

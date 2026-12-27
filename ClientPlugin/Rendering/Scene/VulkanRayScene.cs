@@ -24,6 +24,7 @@ namespace ClientPlugin.Rendering.Scene;
 /// Instanced actors (grid cube cells, generic instance buffers, static groups) are one instance over a mesh that
 /// bakes every live instance's local matrix, cached until the instance source, range or model changes. Armor
 /// is cube-instanced, so without this the walls of a ship are not ray geometry and lamps cast no shadows.
+/// Each cube's texture shift (<see cref="CubeTextureShift"/>) is in the baked UVs, as armor patterns run on across blocks.
 /// Cube bone deformation is not applied (undeformed cubes), and dithered instances (projections, fades) are left out.
 /// Rock comes from <see cref="VulkanVoxels.CollectRayScene"/>, one voxel mesh per visible cell, collected by Build and handed over with the frame.
 /// Not yet covered (retained as unknown/absent): skinned actors and billboard/GPU emitters.
@@ -68,6 +69,34 @@ public sealed partial class VulkanScene
     {
         public VulkanModel Model; public object[] Mesh, Variants, VariantMesh; public RayInstancedCache Instanced;
         public uint Materials; public Vector3 Paint; public Color Color; public long Textures; public bool Glass; public int Bones;
+        // The detail level rays see, kept apart from the draws' own state: see RayLod.
+        public VulkanModel LodRoot; public bool NewViews, HaveCamera; public Vector3D Camera;
+        public readonly StockNewActorLodState NewLod = new(); public StockActorLodState OldLod = new();
+    }
+    /// <summary>
+    /// The model the main view draws this actor with. ActorData.RenderModel does not answer that: the managed draws leave
+    /// whichever view they emitted last there (a shadow cascade, a probe, a spotlight), and natively owned actors (armor
+    /// cells, the pass and GPU scenes) never write it. Native keeps those levels, but its frame is still being prepared
+    /// here, so rays advance their own selector with the same distances and rules. It holds one level until a
+    /// transition ends and does not depend on what the camera sees, so turning around never changes a mesh.
+    /// </summary>
+    VulkanModel RayLod(ActorData actor, RayActor entry, BoundingBoxD bounds, MatrixD world)
+    {
+        var root = actor.Model; bool newViews = UsesNewActorViews(actor);
+        if (!ReferenceEquals(entry.LodRoot, root) || entry.NewViews != newViews)
+        { entry.LodRoot = root; entry.NewViews = newViews; entry.NewLod.Reset(); entry.OldLod = new StockActorLodState(); entry.HaveCamera = false; }
+        if (root.LodDistances.Length == 0) return root;
+        var camera = FrameView.CameraPosition; var global = actorLodSettings.Global; float coefficient = LodCoefficient(backend);
+        if (newViews)
+        {
+            bool immediate = !entry.HaveCamera || Vector3D.Distance(entry.Camera, camera) > global.MaxDistanceForSmoothCameraMovement;
+            entry.NewLod.Update(NewLodDistance(actor, world, coefficient), root.LodDistances, global, FrameView.LastFrameDelta, immediate);
+            entry.Camera = camera; entry.HaveCamera = true; var pass = actorLodSettings.GBuffer;
+            return models.GetLod(root, Math.Min(root.LodDistances.Length, Math.Max(pass.MinLod, entry.NewLod.Current + pass.LodShiftVisible)));
+        }
+        if (!ActorLodsEnabled || actor.StaticInstances != null) return root;
+        entry.OldLod.Update(OldLodDistance(actor, bounds, coefficient), root.LodDistances, global, actorLodSettings.GBuffer, FrameView.LastFrameDelta);
+        return models.GetLod(root, entry.OldLod.Current);
     }
     object[] RayRecords(ActorData actor, object[] mesh, RayActor entry)
     {
@@ -158,27 +187,29 @@ public sealed partial class VulkanScene
         if (cached != null && ReferenceEquals(cached.Source, source) && cached.Revision == revision &&
             cached.Start == start && cached.Count == count && ReferenceEquals(cached.Model, model))
         { entry.Instanced = cached; localBounds = cached.Bounds; return cached.Mesh; }
-        var live = new List<(ulong Paint, Vector3 Hsv, Matrix Local)>(count);
+        var live = new List<(ulong Paint, Vector3 Hsv, Matrix Local, Vector2 Shift)>(count);
+        bool shifted = model.BlendWeights != null && model.BlendWeights.Length != 0;
         for (int i = 0; i < count; i++)
         {
-            if (actor.StaticInstances != null) { live.Add((0, Vector3.Zero, actor.StaticInstances[i])); continue; }
+            if (actor.StaticInstances != null) { live.Add((0, Vector3.Zero, actor.StaticInstances[i], Vector2.Zero)); continue; }
             if (buffer.Cubes != null)
             {
                 var cube = buffer.Cubes[start + i];
                 // Nonzero W dithers the cube (projections, build/fade states): not a certified blocker.
                 if (cube.ColorMaskHSV.W != 0) continue;
-                AddLive(new Vector3(cube.ColorMaskHSV), cube.LocalMatrix);
+                AddLive(new Vector3(cube.ColorMaskHSV), cube.LocalMatrix, shifted ? CubeTextureShift(cube) : Vector2.Zero);
             }
             else
             {
                 var generic = buffer.Generic[start + i];
                 var mask = generic.ColorMaskHSV.ToVector4(); if (mask.W != 0) continue;
-                AddLive(new Vector3(mask), generic.LocalMatrix);
+                AddLive(new Vector3(mask), generic.LocalMatrix, Vector2.Zero);
             }
         }
-        void AddLive(Vector3 hsv, Matrix local) => live.Add((new HalfVector4(new Vector4(hsv, 0)).PackedValue, hsv, local));
+        void AddLive(Vector3 hsv, Matrix local, Vector2 shift) => live.Add((new HalfVector4(new Vector4(hsv, 0)).PackedValue, hsv, local, shift));
         var paints = live.GroupBy(i => i.Paint).ToArray();
-        var matrices = new List<Matrix>(live.Count); foreach (var paint in paints) foreach (var i in paint) matrices.Add(i.Local);
+        var matrices = new List<Matrix>(live.Count); var shifts = new List<Vector2>(live.Count);
+        foreach (var paint in paints) foreach (var i in paint) { matrices.Add(i.Local); shifts.Add(i.Shift); }
         int vertexCount = model.Vertices.Length / 8;
         long baked = (long)vertexCount * matrices.Count;
         object[] mesh = null;
@@ -187,7 +218,7 @@ public sealed partial class VulkanScene
             var vertices = new float[checked((int)(baked * 16))];
             for (int m = 0; m < matrices.Count; m++)
             {
-                var matrix = matrices[m];
+                var matrix = matrices[m]; var shift = shifts[m];
                 for (int v = 0; v < vertexCount; v++)
                 {
                     int s = v * 8, d = (m * vertexCount + v) * 16;
@@ -196,7 +227,7 @@ public sealed partial class VulkanScene
                     float length = normal.Length(); if (length > 1e-8f) normal /= length;
                     vertices[d] = position.X; vertices[d + 1] = position.Y; vertices[d + 2] = position.Z;
                     vertices[d + 3] = normal.X; vertices[d + 4] = normal.Y; vertices[d + 5] = normal.Z;
-                    vertices[d + 6] = model.Vertices[s + 6]; vertices[d + 7] = model.Vertices[s + 7];
+                    vertices[d + 6] = model.Vertices[s + 6] + shift.X; vertices[d + 7] = model.Vertices[s + 7] + shift.Y;
                     localBounds.Include(ref position);
                 }
             }
@@ -305,10 +336,9 @@ public sealed partial class VulkanScene
         {
             if (actor.Actor == null) continue;
             var actorFrame = BuildFrameOf(actor); if (actorFrame.Destroyed || !actorFrame.Visible) continue;
-            var model = actor.RenderModel ?? actor.Model;
+            var model = actor.Model;
             // Light and other model-less actors are not render geometry (DX11 enumerates renderable components only).
             if (model == null) continue;
-            bool usable = model.Vertices != null && model.Parts.Count != 0;
             // Instance buffers (cube cells, generic) and static groups bake into one mesh per actor.
             bool instanced = actor.StaticInstances != null || actor.InstanceBuffer != uint.MaxValue;
             // The actor's world AABB, as DX11 InRange uses; before its first update fall back to the (baked) model bounds.
@@ -318,6 +348,8 @@ public sealed partial class VulkanScene
             if (frameBounds && bounds.DistanceSquared(center) > RayRange * RayRange) continue;
             if (!rayActors.TryGetValue(actor.Id, out var known)) known = new RayActor();
             rayActorsNext[actor.Id] = known;
+            model = RayLod(actor, known, frameBounds ? bounds : ((BoundingBoxD)model.Bounds).TransformFast(actorFrame.World), actorFrame.World);
+            bool usable = model.Vertices != null && model.Parts.Count != 0;
             object[] mesh = null; var instancedBounds = BoundingBox.CreateInvalid();
             // A character without its first pose stays an unknown occupant: its bind pose would stand where nothing is drawn.
             bool posed = !instanced && usable && actor.SkinMatrices != null && HasBones(model);

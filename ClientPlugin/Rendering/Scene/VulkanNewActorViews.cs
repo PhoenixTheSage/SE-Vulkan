@@ -11,13 +11,12 @@ public sealed partial class VulkanScene
     public NewActorViewStats GetNewActorViewStats()=>newViewStats;
     struct ActorViewSlice {public int Lod;public float Alpha;public bool Main,Probe,Spots;public uint Cascades;}
     readonly ActorViewSlice[] actorViewSlices=new ActorViewSlice[12];int actorViewSliceCount;
+    bool UsesNewActorViews(ActorData actor)=>NewActorViewsEnabled && !KnownStockOldPipeline(actor) && actor.StaticInstances==null && actor.SkinMatrices==null && models.IsStockNewModel(actor.Model);
     bool DrawNewActorViews(NativeBackend target,ActorData actor,MatrixD world,bool probeOnly,bool occluded,bool outsideProbe,BoundingBoxD bounds,uint? selectedCascades){
-        if(!NewActorViewsEnabled || KnownStockOldPipeline(actor) || actor.StaticInstances!=null || actor.SkinMatrices!=null || !models.IsStockNewModel(actor.Model))return false;
+        if(!UsesNewActorViews(actor))return false;
         var planProfile=RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.NewViewPlan,false);
         newViewStats.Actors++;actorViewSliceCount=0;
-        float coefficient=lodFov>0?(float)(Math.Tan(lodFov*.5)/Math.Tan(70*Math.PI/360))*1080/Math.Max(1,target.PresentationHeight):1;
-        float scale=(float)BuildFrameOf(actor).ForwardScale;if(!(scale>0))scale=1;
-        Vector3 translation=(Vector3)(world.Translation-FrameView.CameraPosition);float distance=(translation.Length()/scale*coefficient+actorLodSettings.Global.ObjectDistanceAdd)*actorLodSettings.Global.ObjectDistanceMult;
+        float distance=NewLodDistance(actor,world,LodCoefficient(target));
         bool immediate=!actor.HaveNewViewCamera || Vector3D.Distance(actor.NewViewCamera,FrameView.CameraPosition)>actorLodSettings.Global.MaxDistanceForSmoothCameraMovement;
         actor.NewLod.Update(distance,actor.Model.LodDistances,actorLodSettings.Global,FrameView.LastFrameDelta,immediate);actor.NewViewCamera=FrameView.CameraPosition;actor.HaveNewViewCamera=true;
         bool main=!probeOnly&&!occluded&&(actor.Flags&RenderFlags.SkipInMainView)==0;

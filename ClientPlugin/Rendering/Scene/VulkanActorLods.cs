@@ -33,6 +33,23 @@ public sealed partial class VulkanScene
         if(actor.Representations.TryGetValue((model,actor.RenderLod),out var existing)){actor.PartFrames=existing.Frames;actor.Submission=existing.Submission;actor.SubmissionRevision=existing.Revision;actor.SubmissionType=existing.Type;actor.SubmissionColor=existing.Color;actor.SubmissionHsv=existing.Hsv;actor.SubmissionDither=existing.Dither;actor.SubmissionMetal=existing.Metal;actor.SubmissionDistanceFade=existing.DistanceFade;actor.SubmissionOpaque=existing.Opaque;}
         else{actor.PartFrames=null;actor.Submission=null;actor.SubmissionOpaque=true;foreach(var part in model.Parts)if((part.Flags&4)!=0){actor.SubmissionOpaque=false;break;}}
     }
+    private float LodCoefficient(NativeBackend target)=>lodFov>0?(float)(Math.Tan(lodFov*.5)/Math.Tan(70*Math.PI/360))*1080/Math.Max(1,target.PresentationHeight):1;
+    private float OldLodDistance(ActorData actor,BoundingBoxD bounds,float coefficient)
+    {
+        // Native actors do not install DX11 cull proxies, so their stock
+        // cached WorldAabb is empty when unparented. Use our authoritative
+        // transformed local bound for that branch of the same distance rule.
+        var actorFrame=BuildFrameOf(actor);float squared=!actorFrame.HasParent?(float)bounds.DistanceSquared(FrameView.CameraPosition):actorFrame.ParentedCameraDistanceSquared(FrameView.CameraPosition);
+        float distance=(float)Math.Sqrt(squared);distance=(distance*coefficient+actorLodSettings.Global.ObjectDistanceAdd)*actorLodSettings.Global.ObjectDistanceMult;
+        if(actor.InstanceBuffer!=uint.MaxValue && instances.TryGetValue(actor.InstanceBuffer,out var buffer) && buffer.Cubes!=null && buffer.EnabledSkinning)distance*=.25f;
+        return distance;
+    }
+    private float NewLodDistance(ActorData actor,MatrixD world,float coefficient)
+    {
+        float scale=(float)BuildFrameOf(actor).ForwardScale;if(!(scale>0))scale=1;
+        Vector3 translation=(Vector3)(world.Translation-FrameView.CameraPosition);
+        return (translation.Length()/scale*coefficient+actorLodSettings.Global.ObjectDistanceAdd)*actorLodSettings.Global.ObjectDistanceMult;
+    }
     private void DrawActorLods(NativeBackend target,ActorData actor,MatrixD world,bool probeOnly,bool occluded,bool outsideProbe,BoundingBoxD bounds,uint? selectedCascades=null)
     {
         if(DrawNewActorViews(target,actor,world,probeOnly,occluded,outsideProbe,bounds,selectedCascades))return;
@@ -45,13 +62,7 @@ public sealed partial class VulkanScene
         // distance policy; each mesh owns its own remapped live-bone palettes.
         // Static groups retain their separate ownership path.
         bool eligible=ActorLodsEnabled && actor.StaticInstances==null && actor.Model.LodDistances.Length!=0;
-        if(eligible&&!actor.SizeCulled){float coefficient=lodFov>0?(float)(Math.Tan(lodFov*.5)/Math.Tan(70*Math.PI/360))*1080/Math.Max(1,target.PresentationHeight):1;
-            // Native actors do not install DX11 cull proxies, so their stock
-            // cached WorldAabb is empty when unparented. Use our authoritative
-            // transformed local bound for that branch of the same distance rule.
-            var actorFrame=BuildFrameOf(actor);float squared=!actorFrame.HasParent?(float)bounds.DistanceSquared(FrameView.CameraPosition):actorFrame.ParentedCameraDistanceSquared(FrameView.CameraPosition);
-            float distance=(float)Math.Sqrt(squared);distance=(distance*coefficient+actorLodSettings.Global.ObjectDistanceAdd)*actorLodSettings.Global.ObjectDistanceMult;
-            if(actor.InstanceBuffer!=uint.MaxValue && instances.TryGetValue(actor.InstanceBuffer,out var buffer) && buffer.Cubes!=null && buffer.EnabledSkinning)distance*=.25f;
+        if(eligible&&!actor.SizeCulled){float distance=OldLodDistance(actor,bounds,LodCoefficient(target));
             actor.Lod.Update(distance,actor.Model.LodDistances,actorLodSettings.Global,actorLodSettings.GBuffer,FrameView.LastFrameDelta);lod=actor.Lod.Current;alpha=actor.Lod.Transition;
             actorLodStats.SelectedActors++;if(lod!=0)actorLodStats.ReducedActors++;if(alpha!=0)actorLodStats.TransitionActors++;
         }

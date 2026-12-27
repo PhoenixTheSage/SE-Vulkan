@@ -153,6 +153,7 @@ public sealed partial class Plugin
             long composed = SertDrawn(); if (composed == sweepComposed) sweepUnlit++; sweepComposed = composed;
             var frame = (object[])capture.Invoke(sceneField.GetValue(null), null); var drawn = (double[])GuestBridge.CaptureFrameInputs()[0]; var camera = new Vector3D(drawn[0], drawn[1], drawn[2]);
             if (frame == null) { sweepEmpty++; return null; }
+            if (!sweepFault && !sweepNoBody) CountMeshSwaps(frame);
             var center = (double[])frame[5]; if (sweepFrames < sweepOffsets.Length) sweepOffsets[sweepFrames++] = (float)Vector3D.Distance(camera, new Vector3D(center[0], center[1], center[2]));
             if (sweepLast.LengthSquared() > 0) sweepFastest = Math.Max(sweepFastest, (float)Vector3D.Distance(sweepLast, camera)); var step = camera - sweepLast; bool moved = sweepLast.LengthSquared() > 0; sweepLast = camera;
             if (sweepNoBody && MySession.Static.LocalCharacter?.Render is { } drawnBody)
@@ -161,6 +162,22 @@ public sealed partial class Plugin
                 foreach (var row in (object[][])frame[1]) { var m = (float[])row[2]; var box = (float[])row[4]; for (int a = 0; a < 3; a++) { float d = (float)step.GetDim(a); m[12 + a] -= d; box[a] -= d; box[a + 3] -= d; } }
             return frame;
         }));
+    }
+    // Per actor, the triangle counts of its last two ray meshes. The sweep barely moves, so a mesh that keeps changing
+    // follows the view instead of the distance (and makes SE-RT rebuild its scene).
+    readonly System.Collections.Generic.Dictionary<uint, (int Now, int Before)> sweepMeshes = new(); int sweepSwaps, sweepSettled, sweepReturns; readonly System.Collections.Generic.HashSet<uint> sweepSwapped = new();
+    void CountMeshSwaps(object[] frame)
+    {
+        var meshes = (object[][])frame[0];
+        foreach (var row in (object[][])frame[1])
+        {
+            int index = (int)row[1]; if (index < 0 || (bool)meshes[index][4]) continue; // voxel cells share one actor
+            uint id = (uint)row[0]; int triangles = ((int[])meshes[index][2]).Length / 3;
+            if (!sweepMeshes.TryGetValue(id, out var seen)) { sweepMeshes[id] = (triangles, -1); continue; }
+            if (seen.Now == triangles) continue;
+            if (sweepStep / SweepShots < SweepNames.Length && sweepLast.LengthSquared() > 0 && sweepFrames > 60) sweepSettled++; sweepSwaps++; sweepSwapped.Add(id); if (triangles == seen.Before) sweepReturns++;
+            sweepMeshes[id] = (triangles, seen.Now);
+        }
     }
     readonly System.Collections.Generic.List<float> sweepMatched = new(), sweepFaulted = new(); object sweepBackend; byte[] sweepIdentity, sweepPosition;
     int sweepBusy;
@@ -192,6 +209,6 @@ public sealed partial class Plugin
     {
         var offsets = sweepOffsets.Take(sweepFrames).ToArray(); if (offsets.Length == 0) return;
         File.WriteAllText(Path.Combine(reports, "sert-frames.txt"), "frames " + offsets.Length + "; without SE-RT light " + sweepUnlit + "; without a ray scene " + sweepEmpty +
-            "\nray scene camera off by more than 1 mm: " + offsets.Count(o => o > .001f) + "; more than 5 cm (light lost): " + offsets.Count(o => o > .05f) + "; worst " + offsets.Max().ToString("F3") + " m\ncamera step per frame, largest " + sweepFastest.ToString("F3") + " m\npixels that found their surface: " + Spread(sweepMatched) + "\nwith the wrong camera on purpose: " + Spread(sweepFaulted) + "\nframes without a gap to read in: " + sweepBusy + "; error: " + (sweepError ?? "none") + "\n");
+            "\nray scene camera off by more than 1 mm: " + offsets.Count(o => o > .001f) + "; more than 5 cm (light lost): " + offsets.Count(o => o > .05f) + "; worst " + offsets.Max().ToString("F3") + " m\ncamera step per frame, largest " + sweepFastest.ToString("F3") + " m\npixels that found their surface: " + Spread(sweepMatched) + "\nwith the wrong camera on purpose: " + Spread(sweepFaulted) + "\nray meshes swapped: " + sweepSwaps + " times (" + sweepSettled + " while strafing or turning in place) on " + sweepSwapped.Count + " of " + sweepMeshes.Count + " actors, " + sweepReturns + " of them back to the mesh before" + "\nframes without a gap to read in: " + sweepBusy + "; error: " + (sweepError ?? "none") + "\n");
     }
 }
