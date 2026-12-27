@@ -25,7 +25,7 @@ namespace ClientPlugin.Rendering.Scene;
 /// bakes every live instance's local matrix, cached until the instance source, range or model changes. Armor
 /// is cube-instanced, so without this the walls of a ship are not ray geometry and lamps cast no shadows.
 /// Each cube's texture shift (<see cref="CubeTextureShift"/>) is in the baked UVs, as armor patterns run on across blocks.
-/// Cube bone deformation is not applied (undeformed cubes), and dithered instances (projections, fades) are left out.
+/// Damaged armor is baked bent (<see cref="CubeBones"/>). Dithered instances (projections, fades) are left out.
 /// Rock comes from <see cref="VulkanVoxels.CollectRayScene"/>, one voxel mesh per visible cell, collected by Build and handed over with the frame.
 /// Not yet covered (retained as unknown/absent): skinned actors and billboard/GPU emitters.
 /// </summary>
@@ -127,6 +127,23 @@ public sealed partial class VulkanScene
         public object[] Mesh; public BoundingBox Bounds;
     }
 
+    /// <summary>
+    /// A damaged cube's nine corner offsets in the cell's space, or null for an intact one: stock construct_deformed_cube_instance_matrix.
+    /// The shader moves the vertex after rotating it and leaves the normal alone.
+    /// </summary>
+    static Vector3[] CubeBones(VRage.MyCubeInstanceData cube)
+    {
+        if (cube.GetPackedBone(3).W == 0) return null;
+        var bones = new Vector3[9]; float range = cube.BoneRange * 2;
+        for (int i = 0; i < 9; i++) { var b = cube.GetPackedBone(i); bones[i] = (new Vector3(b.X, b.Y, b.Z) / 255f + .5f / 255 - .5f) * range; }
+        return bones;
+    }
+    static Vector3 CubeBend(Vector3[] bones, Vector4I index, Vector4 weight)
+    {
+        var offset = Vector3.Zero; for (int k = 0; k < 4; k++) if (weight[k] > 0 && (uint)index[k] < 9) offset += bones[index[k]] * weight[k];
+        return offset;
+    }
+
     object RayTexture(ulong id)
     {
         if (id == 0) return null;
@@ -187,29 +204,29 @@ public sealed partial class VulkanScene
         if (cached != null && ReferenceEquals(cached.Source, source) && cached.Revision == revision &&
             cached.Start == start && cached.Count == count && ReferenceEquals(cached.Model, model))
         { entry.Instanced = cached; localBounds = cached.Bounds; return cached.Mesh; }
-        var live = new List<(ulong Paint, Vector3 Hsv, Matrix Local, Vector2 Shift)>(count);
-        bool shifted = model.BlendWeights != null && model.BlendWeights.Length != 0;
+        var live = new List<(ulong Paint, Vector3 Hsv, Matrix Local, Vector2 Shift, Vector3[] Bones)>(count);
+        bool boned = HasBones(model);
         for (int i = 0; i < count; i++)
         {
-            if (actor.StaticInstances != null) { live.Add((0, Vector3.Zero, actor.StaticInstances[i], Vector2.Zero)); continue; }
+            if (actor.StaticInstances != null) { live.Add((0, Vector3.Zero, actor.StaticInstances[i], Vector2.Zero, null)); continue; }
             if (buffer.Cubes != null)
             {
                 var cube = buffer.Cubes[start + i];
                 // Nonzero W dithers the cube (projections, build/fade states): not a certified blocker.
                 if (cube.ColorMaskHSV.W != 0) continue;
-                AddLive(new Vector3(cube.ColorMaskHSV), cube.LocalMatrix, shifted ? CubeTextureShift(cube) : Vector2.Zero);
+                AddLive(new Vector3(cube.ColorMaskHSV), cube.LocalMatrix, boned ? CubeTextureShift(cube) : Vector2.Zero, boned ? CubeBones(cube) : null);
             }
             else
             {
                 var generic = buffer.Generic[start + i];
                 var mask = generic.ColorMaskHSV.ToVector4(); if (mask.W != 0) continue;
-                AddLive(new Vector3(mask), generic.LocalMatrix, Vector2.Zero);
+                AddLive(new Vector3(mask), generic.LocalMatrix, Vector2.Zero, null);
             }
         }
-        void AddLive(Vector3 hsv, Matrix local, Vector2 shift) => live.Add((new HalfVector4(new Vector4(hsv, 0)).PackedValue, hsv, local, shift));
+        void AddLive(Vector3 hsv, Matrix local, Vector2 shift, Vector3[] bones) => live.Add((new HalfVector4(new Vector4(hsv, 0)).PackedValue, hsv, local, shift, bones));
         var paints = live.GroupBy(i => i.Paint).ToArray();
-        var matrices = new List<Matrix>(live.Count); var shifts = new List<Vector2>(live.Count);
-        foreach (var paint in paints) foreach (var i in paint) { matrices.Add(i.Local); shifts.Add(i.Shift); }
+        var matrices = new List<Matrix>(live.Count); var shifts = new List<Vector2>(live.Count); var bends = new List<Vector3[]>(live.Count);
+        foreach (var paint in paints) foreach (var i in paint) { matrices.Add(i.Local); shifts.Add(i.Shift); bends.Add(i.Bones); }
         int vertexCount = model.Vertices.Length / 8;
         long baked = (long)vertexCount * matrices.Count;
         object[] mesh = null;
@@ -218,11 +235,12 @@ public sealed partial class VulkanScene
             var vertices = new float[checked((int)(baked * 16))];
             for (int m = 0; m < matrices.Count; m++)
             {
-                var matrix = matrices[m]; var shift = shifts[m];
+                var matrix = matrices[m]; var shift = shifts[m]; var bones = bends[m];
                 for (int v = 0; v < vertexCount; v++)
                 {
                     int s = v * 8, d = (m * vertexCount + v) * 16;
                     var position = Vector3.Transform(new Vector3(model.Vertices[s], model.Vertices[s + 1], model.Vertices[s + 2]), matrix);
+                    if (bones != null && v < model.BlendIndices.Length && v < model.BlendWeights.Length) position += CubeBend(bones, model.BlendIndices[v], model.BlendWeights[v]);
                     var normal = Vector3.TransformNormal(new Vector3(model.Vertices[s + 3], model.Vertices[s + 4], model.Vertices[s + 5]), matrix);
                     float length = normal.Length(); if (length > 1e-8f) normal /= length;
                     vertices[d] = position.X; vertices[d + 1] = position.Y; vertices[d + 2] = position.Z;

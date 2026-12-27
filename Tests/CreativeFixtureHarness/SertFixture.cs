@@ -96,6 +96,28 @@ public sealed partial class Plugin
         SertSet("ShadowDebugView", "Lighting");
     }
 
+    /// <summary>Bends the pillar and the far walls and floor by up to 0.8 m through the grid's own skeleton, as a collision does.</summary>
+    void DamageSertRoom()
+    {
+        int bent = 0;
+        var skeleton = typeof(MyCubeGrid).GetField("Skeleton", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(sertRoom); var setBone = skeleton.GetType().GetMethod("SetBone");
+        foreach (var block in sertRoom.GetBlocks().Where(b => b.BlockDefinition.Id.SubtypeName == "LargeBlockArmorBlock").ToArray())
+        {
+            var cell = block.Position; bool pillar = cell.X == 0 && cell.Z == 0 && cell.Y >= 1 && cell.Y <= 3;
+            if (!pillar && cell.X != -3 && cell.Z != -3 && cell.Y != 0) continue;
+            for (int i = 0; i < 27; i++)
+            {
+                var corner = new Vector3I(i % 3, i / 3 % 3, i / 9); var bone = cell * 2 + corner;
+                // The same offset for every cube that shares the bone, so the walls stay closed.
+                var offset = new Vector3((float)Math.Sin(bone.X * 2.1 + bone.Y * 1.3), (float)Math.Sin(bone.Y * 1.7 + bone.Z), (float)Math.Sin(bone.Z * 2.3 + bone.X * .7)) * .8f;
+                setBone.Invoke(skeleton, new object[] { bone, offset });
+            }
+            bent++;
+        }
+        foreach (var block in sertRoom.GetBlocks().ToArray()) sertRoom.SetBlockDirty(block);
+        Report("SE-RT room damaged: " + bent + " armor blocks bent.");
+    }
+
     // Captures are queued for the render thread: never change a setting in the step that captures.
     void ExerciseSert(double seconds)
     {
@@ -126,9 +148,14 @@ public sealed partial class Plugin
             case 19: SertWrite("sert-direct-no-refine"); Capture("sert-direct-no-refine"); sertNext = seconds + 3; break;
             case 20: SertSet("ShadowDebugView", "Lighting"); sertNext = seconds + 8; break;
             case 21: SertWrite("sert-no-refine"); Capture("sert-no-refine"); sertNext = seconds + 3; break;
-            case 22: SertSet("Enabled", false); sertNext = seconds + 8; break;
-            case 23: SertWrite("sert-native-after"); Capture("sert-native-after"); sertNext = seconds + 8; break;
-            case 24:
+            // Damaged armor: the ray mesh must follow the bent walls, or rays stop at the straight ones (magenta in the coverage view).
+            case 22: DamageSertRoom(); sertNext = seconds + 6; break;
+            case 23: SertWrite("sert-damage"); Capture("sert-damage"); sertNext = seconds + 3; break;
+            case 24: SertSet("ShadowDebugView", "RayCoverage"); sertNext = seconds + 6; break;
+            case 25: SertWrite("sert-damage-coverage"); Capture("sert-damage-coverage"); sertNext = seconds + 3; break;
+            case 26: SertSet("ShadowDebugView", "Lighting"); SertSet("Enabled", false); sertNext = seconds + 8; break;
+            case 27: SertWrite("sert-native-after"); Capture("sert-native-after"); sertNext = seconds + 8; break;
+            case 28:
                 var missing = captureNames.Where(name => !File.Exists(Path.Combine(reports, name + ".png"))).ToArray();
                 if (missing.Length != 0) { sertNext = seconds + 2; return; }
                 completed = true; completedAt = clock.Elapsed.TotalSeconds;

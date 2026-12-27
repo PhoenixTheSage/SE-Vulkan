@@ -114,6 +114,41 @@ partial class Program
         var shifts=Shifted(9040,side);Console.WriteLine("RAYSCENE texture shifts "+Path.GetFileName(side)+": "+string.Join(" ",shifts.Select(s=>"("+s[0]+","+s[1]+")")));
         Check(shifts.Select((s,k)=>Math.Abs(s[0]-offsets[k].Item2)<1e-3&&Math.Abs(s[1]-offsets[k].Item3)<1e-3).All(ok=>ok),"baked cubes carry the texture shift the raster shader applies");
         Check(Shifted(9042,armor).All(s=>s[0]==0&&s[1]==0),"a model without bones is not shifted, as in the raster");
+        // Damage bends armor through the cube's bones, in place: same buffer, same cubes. The game's own ComputeBoneOffset is the reference.
+        {
+            var bentModel=((System.Collections.IDictionary)typeof(VulkanScene).GetField("actors",BindingFlags.Instance|BindingFlags.NonPublic)!.GetValue(scene)!);
+            var spin=Matrix.CreateWorld(new Vector3(2.5f,0,0),Vector3.Right,Vector3.Up);
+            VRage.MyCubeInstanceData Cube(Matrix local,bool bent){var cube=new VRage.MyCubeInstanceData{LocalMatrix=local};cube.ResetBones();cube.BoneRange=2.5f;cube.SetTextureOffset(new Vector4UByte(1,2,4,4));
+                if(bent){for(int b=0;b<9;b++)cube[b]=new Vector3UByte((byte)(128+b*9),(byte)(128-b*7),(byte)(100+b*5));cube.EnableSkinning=true;}return cube;}
+            void Update(bool bent)=>scene.Process(new MyRenderMessageUpdateRenderCubeInstanceBuffer{ID=9051,InstanceData=new List<VRage.MyCubeInstanceData>{Cube(Matrix.Identity,bent),Cube(spin,bent),Cube(Matrix.CreateTranslation(5,0,0),false)},Capacity=3});
+            scene.Process(new MyRenderMessageCreateRenderEntity{ID=9050,Model=side,DebugName="ray damage",WorldMatrix=MatrixD.CreateTranslation(camera+new Vector3D(0,4,-3)),Flags=RenderFlags.Visible|RenderFlags.CastShadows});
+            scene.Process(new MyRenderMessageCreateRenderInstanceBuffer{ID=9051,Type=MyRenderInstanceBufferType.Cube});Update(false);
+            scene.Process(new MyRenderMessageSetInstanceBuffer{ID=9050,InstanceBufferId=9051,InstanceCount=3,LocalAabb=new BoundingBox(new Vector3(-3),new Vector3(8))});
+            object[] Baked(object[] c)=>((object[][])c[0])[(int)((object[][])c[1]).Single(i=>(uint)i[0]==9050)[1]];
+            var intactFrame=Capture();var intact=Baked(intactFrame);Update(true);var bentFrame=Capture();var bentMesh=Baked(bentFrame);
+            object damaged=bentModel[9050u]!;object damagedModel=damaged.GetType().GetField("Model")!.GetValue(damaged)!;
+            var boneIndex=(Vector4I[])damagedModel.GetType().GetField("BlendIndices")!.GetValue(damagedModel)!;var boneWeight=(Vector4[])damagedModel.GetType().GetField("BlendWeights")!.GetValue(damagedModel)!;
+            float[] a=(float[])intact[1],d=(float[])bentMesh[1];int each=a.Length/48;float worst=0,most=0,still=0,uv=0;
+            for(int m=0;m<3;m++)for(int v=0;v<each;v++){int slot=(m*each+v)*16;var delta=new Vector3(d[slot]-a[slot],d[slot+1]-a[slot+1],d[slot+2]-a[slot+2]);var cube=Cube(m==1?spin:Matrix.Identity,true);
+                var index=new Vector4UByte((byte)boneIndex[v].X,(byte)boneIndex[v].Y,(byte)boneIndex[v].Z,(byte)boneIndex[v].W);
+                if(m==2)still=Math.Max(still,delta.Length());else{most=Math.Max(most,delta.Length());worst=Math.Max(worst,(delta-cube.ComputeBoneOffset(ref index,ref boneWeight[v])).Length());}
+                uv=Math.Max(uv,Math.Abs(d[slot+6]-a[slot+6])+Math.Abs(d[slot+7]-a[slot+7]));}
+            Console.WriteLine($"RAYSCENE damage: moved up to {most:F3} m, off by {worst:F6} m, intact neighbour {still:F6} m");
+            Check(boneIndex.Length==each&&most>.3f&&worst<2e-3f,"damaged cubes are baked bent like the raster, also when rotated");
+            Check(still==0&&uv==0,"an intact cube in the same cell and the texture stay where they were");
+            Check((int)bentMesh[0]!=(int)intact[0]&&Signature(Frame(bentFrame,8))!=Signature(Frame(intactFrame,8)),"damage gives the mesh a new revision, so SE-RT rebuilds it");
+            Check(ReferenceEquals(Baked(Capture()),bentMesh),"without new damage the bent mesh is reused");
+            Update(false);var repaired=(float[])Baked(Capture())[1];Check(repaired.Length==a.Length&&repaired.AsSpan().SequenceEqual(a),"repairing the armor straightens its ray mesh");
+            // The DX11 bake reads the same cube from the instance buffer's bytes.
+            var dx=Assembly.LoadFrom(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../../../../Anomaly/ClientPlugin/bin/Release/net10.0/Anomaly.dll"))).GetTypes().Single(t=>t.Name=="Dx11RayScene");
+            const BindingFlags inner=BindingFlags.Static|BindingFlags.NonPublic;var packed=new byte[128];float dxWorst=0;
+            var sample=Cube(spin,true);System.Runtime.InteropServices.MemoryMarshal.Write(packed.AsSpan(64),in sample);var dxBones=(Vector3[])dx.GetMethod("CubeBones",inner)!.Invoke(null,new object[]{packed,64})!;
+            for(int v=0;v<each;v++){var raw=new float[16];for(int k=0;k<4;k++){raw[8+k]=boneIndex[v][k];raw[12+k]=boneWeight[v][k];}var index=new Vector4UByte((byte)boneIndex[v].X,(byte)boneIndex[v].Y,(byte)boneIndex[v].Z,(byte)boneIndex[v].W);
+                dxWorst=Math.Max(dxWorst,((Vector3)dx.GetMethod("CubeBend",inner)!.Invoke(null,new object[]{dxBones,raw,0})!-sample.ComputeBoneOffset(ref index,ref boneWeight[v])).Length());}
+            var plain=Cube(spin,false);System.Runtime.InteropServices.MemoryMarshal.Write(packed.AsSpan(64),in plain);
+            Check(dxWorst<2e-3f&&dx.GetMethod("CubeBones",inner)!.Invoke(null,new object[]{packed,64})==null,"the DX11 bake bends a cube the same way and leaves an intact one alone");
+            foreach(uint gone in new uint[]{9050,9051})scene.Process(new MyRenderMessageRemoveRenderObject{ID=gone});
+        }
         // Rays see the main view's detail level. The draws leave other levels in RenderModel (shadow cascades, probes), natively owned actors leave an old one.
         var actorTable=typeof(VulkanScene).GetField("buildActors",BindingFlags.Instance|BindingFlags.NonPublic)!.GetValue(scene)!;var modelCache=typeof(VulkanScene).GetField("models",BindingFlags.Instance|BindingFlags.NonPublic)!.GetValue(scene)!;
         var select=typeof(VulkanScene).GetMethod("SelectRepresentation",BindingFlags.Instance|BindingFlags.NonPublic)!;var getLod=modelCache.GetType().GetMethod("GetLod")!;
