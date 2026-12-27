@@ -43,13 +43,13 @@ namespace CreativeFixtureHarness;
 
 /// <summary>
 /// Run-Isolated -PlanetShadow, in the game's Star System world: Final Frontier's planet shadow off and on, in one process, on
-/// either backend. The highest peak well inside the night, the same planet from orbit, and noon ground, for EarthLike and a
+/// either backend. The highest peak well inside the night, sunset, the same planet from orbit, and noon ground, for EarthLike and a
 /// moon. With -SeRt the peak is also drawn by SE-RT. planet-shadow.txt describes each view.
 /// </summary>
 public sealed partial class Plugin
 {
     static readonly bool planetShadow = Environment.GetEnvironmentVariable("SE_VULKAN_PLANET_SHADOW") == "1";
-    static readonly string[] ShadowPlanets = { "EarthLike", "Moon" }, ShadowViews = { "peak", "orbit", "noon" };
+    static readonly string[] ShadowPlanets = { "EarthLike", "Moon" }, ShadowViews = { "peak", "dusk", "orbit", "noon" };
     object frontier; int shadowView = -1, shadowShot; bool shadowSet; double shadowNext, shadowNight; Vector3D shadowEye, shadowTarget, shadowUp;
 
     static Type Loaded(string name) => AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType(name, false)).FirstOrDefault(t => t != null);
@@ -83,6 +83,11 @@ public sealed partial class Plugin
         {
             var way = Vector3D.Normalize(side - sun * .5); shadowEye = center + way * radius * 2.6; shadowTarget = center; shadowUp = sun; note = "the day/night line from 2.6 radii";
         }
+        else if (view == "dusk")
+        {
+            var way = Way(1, Math.PI / 180); shadowUp = way; shadowEye = center + way * (body.MaximumRadius + 300);
+            shadowTarget = shadowEye + Vector3D.Normalize(sun - way * Vector3D.Dot(sun, way)) * 100 - way * 10; note = "one degree past the day/night line, above the peaks, facing the sun";
+        }
         else if (view == "noon")
         {
             var way = Vector3D.Normalize(sun + side * .5); var at = Ground(way); shadowUp = way; shadowEye = at + way * 60; shadowTarget = shadowEye + Vector3D.Normalize(Vector3D.Cross(way, other)) * 100 - way * 25; note = "sun high";
@@ -115,13 +120,13 @@ public sealed partial class Plugin
         if (shadowView >= 0) ShadowCamera();
         if (seconds < shadowNext || captureNames.Any(n => !File.Exists(Path.Combine(reports, n + ".png")))) return;
         // In order: on first, so Anomaly has planets to describe; SE-RT last, since it needs its scene built.
-        string[] shots = sertAssembly != null && shadowView >= 0 && ShadowViews[shadowView % 3] != "orbit" ? new[] { "on", "off", "sert-off", "sert-on" } : new[] { "on", "off" };
+        string[] shots = sertAssembly != null && shadowView >= 0 && ShadowViews[shadowView % ShadowViews.Length] != "orbit" ? new[] { "on", "off", "sert-off", "sert-on" } : new[] { "on", "off" };
         if (shadowView < 0 || shadowShot == shots.Length)
         {
             if (++shadowView == ShadowPlanets.Length * ShadowViews.Length)
             { File.WriteAllText(Path.Combine(reports, "fixture-completed.txt"), DateTime.UtcNow.ToString("u")); completed = true; completedAt = clock.Elapsed.TotalSeconds; return; }
             Toggle(true); if (shadowView == 0 && shadowNext == 0) { shadowView = -1; shadowNext = seconds + 5; return; }
-            PlaceShadowView(ShadowPlanets[shadowView / 3], ShadowViews[shadowView % 3]); ShadowCamera(); shadowShot = 0; shadowSet = false; shadowNext = seconds + (shadowView == 0 ? 25 : 12); return;
+            PlaceShadowView(ShadowPlanets[shadowView / ShadowViews.Length], ShadowViews[shadowView % ShadowViews.Length]); ShadowCamera(); shadowShot = 0; shadowSet = false; shadowNext = seconds + (shadowView == 0 ? 25 : 12); return;
         }
         string shot = shots[shadowShot];
         if (!shadowSet)
@@ -131,6 +136,6 @@ public sealed partial class Plugin
         }
         if (shot.StartsWith("sert", StringComparison.Ordinal) && SertDrawn() - sertSince < 60) { if (seconds > shadowNext + 200) throw new TimeoutException("SE-RT drew no picture"); return; }
         ShadowNote("  " + shot + ": sun left at the target " + Loaded("ClientPlugin.Shaders.PlanetSunShadow")?.GetMethod("Evaluate").Invoke(null, new object[] { shadowTarget }) + " | " + Status("ClientPlugin.Integration.PlanetShadowBridge", "Status") + " | packs " + Status("ClientPlugin.Shaders.ShaderPackRegistry", "StatusLine") + " | bindings " + Status("ClientPlugin.Shaders.ShaderBindRegistry", "StatusLine"));
-        Capture(ShadowPlanets[shadowView / 3] + "-" + ShadowViews[shadowView % 3] + "-" + shot); shadowShot++; shadowSet = false; shadowNext = seconds + .5;
+        Capture(ShadowPlanets[shadowView / ShadowViews.Length] + "-" + ShadowViews[shadowView % ShadowViews.Length] + "-" + shot); shadowShot++; shadowSet = false; shadowNext = seconds + .5;
     }
 }

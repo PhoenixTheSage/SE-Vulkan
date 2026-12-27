@@ -73,7 +73,7 @@ partial class Program
         if(lateHistory){int count=LateColorHistoryRegression(core,assets,output,backend,projection,light);Console.WriteLine("PASS "+count+" actual-core late color-history checks");return 0;}
         if(catalogLifecycle){int count=CatalogLifecycleRegression(core,backend,projection,light);Console.WriteLine("PASS "+count+" actual-core catalog lifecycle checks");return 0;}
         if(!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("ANOMALY_TEST_PLANET_SUN_ONLY")))
-        {int count=PlanetSunRegression(core,output,backend,projection,light);Console.WriteLine("PASS "+count+" planet sun shadow checks");return 0;}
+        {int count=PlanetSunRegression(core,output,backend,projection,light)+PlanetHazeRegression(core,backend,light);Console.WriteLine("PASS "+count+" planet sun shadow checks");return 0;}
         if(!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("ANOMALY_TEST_PRODUCT_DEMAND_ONLY")))
         {int count=ProductDemandRegression(core,output,backend,projection,light);Console.WriteLine("PASS "+count+" actual-core product demand checks");return 0;}
         int checks=0;

@@ -42,4 +42,4 @@ active parity goal; plugin adapters/vendor algorithms/performance remain separat
 automated work. No deployment or player-profile changes occur here.
 
 Set ANOMALY_TEST_PLANET_SUN_ONLY=1 with `--native-bindings-only` to run only the planet shadow checks: Final
-Frontier's pack in the native sun stage, compared with Anomaly's C# formula at 4096 places.
+Frontier's pack in the native sun stage, compared with Anomaly's C# formula at 4096 places, and in the native atmosphere stage from noon to midnight.
