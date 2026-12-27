@@ -842,7 +842,8 @@ void guest_fill_owned(const GuestPass& pass, GuestPipeline& pipeline, uint8_t* o
     }
     if ((pass.flags & 1) && pipeline.owned_bytes >= 144) {
         float light[12]{};
-        light[0] = guest.frame.sun_toward[0]; light[1] = guest.frame.sun_toward[1]; light[2] = guest.frame.sun_toward[2]; light[3] = guest.frame.sun_diffuse;
+        // directionalLightVec points from the sun; the pack entry negates it, as on DX11.
+        light[0] = -guest.frame.sun_toward[0]; light[1] = -guest.frame.sun_toward[1]; light[2] = -guest.frame.sun_toward[2]; light[3] = guest.frame.sun_diffuse;
         std::memcpy(light + 4, guest.frame.sun_color, 12); light[7] = 1.f;
         std::memcpy(light + 8, guest.frame.sun_color, 12); light[11] = 1.f;
         std::memcpy(owned, light, 48);

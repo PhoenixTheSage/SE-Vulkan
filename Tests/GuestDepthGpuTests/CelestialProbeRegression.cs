@@ -30,7 +30,7 @@ partial class Program
         }
         bool Uniform(float[] pixels,float r,float g,float b)=>Enumerable.Range(0,16*16).All(i=>Math.Abs(pixels[i*4]-r)<.002f&&Math.Abs(pixels[i*4+1]-g)<.002f&&Math.Abs(pixels[i*4+2]-b)<.002f);
         string root=Path.Combine(output,"CelestialProbe-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(root);string shader=Path.Combine(root,"Background.hlsl");
-        File.WriteAllText(shader,"#include <AnomalyCelestial.hlsli>\nfloat3 AnomalyEvaluateCelestial(AnomalyCelestialInput input){return input.isProbe?float3(.25,.5,.75):float3(.75,.5,.25);}\n#include <AnomalyCelestialEntry.hlsli>\n");
+        File.WriteAllText(shader,"#include <AnomalyCelestial.hlsli>\nfloat3 AnomalyEvaluateCelestial(AnomalyCelestialInput input){float sun=input.sunDirection.z>.9?.5:0;return input.isProbe?float3(.25,sun,.75):float3(.75,sun,.25);} // light travels along -z, so the sun is at +z\n#include <AnomalyCelestialEntry.hlsli>\n");
         try{
             var stock=Frame();Console.WriteLine("CELESTIAL stock face0="+string.Join(",",stock.Faces[0].Take(3)));
             Check(registry.GetMethod("Register",stat).Invoke(null,new object[]{id,shader}) is true,"celestial provider registers on Vulkan");
@@ -38,7 +38,7 @@ partial class Program
             Check(snapshot.Any(p=>(string)programType.GetField("Id").GetValue(p)==id+".probe"),"registration adds the probe-face variant beside the main program");
             Frame();var owned=Frame(true);int at=(32*64+32)*4;Console.WriteLine("CELESTIAL owned face0="+string.Join(",",owned.Faces[0].Take(3))+" main="+string.Join(",",owned.Hdr.Skip(at).Take(3)));
             for(int i=0;i<12;i++)Check(Uniform(owned.Faces[i],.25f,.5f,.75f),"probe target"+(i/6)+" face"+(i%6)+" holds the provider's isProbe=1 colour on every texel");
-            Check(owned.Hdr[at]>owned.Hdr[at+2]&&owned.Hdr[at+1]>0,"main view keeps the isProbe=0 variant (red-dominant), never the probe colour");
+            Check(owned.Hdr[at]>owned.Hdr[at+2]&&owned.Hdr[at+1]>0,"main view keeps the isProbe=0 variant (red-dominant), never the probe colour, and has the sun where light comes from");
             var sync=Frame();Check(sync.Faces.Zip(owned.Faces,(x,y)=>x.SequenceEqual(y)).All(v=>v),"probe-face celestial output agrees across recording modes");
             registry.GetMethod("SetEnabled",stat).Invoke(null,new object[]{id,false});var disabled=Frame(true);
             Check(disabled.Faces.Zip(stock.Faces,(x,y)=>x.SequenceEqual(y)).All(v=>v),"disabling the provider restores exact stock probe faces");

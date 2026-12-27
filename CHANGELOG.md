@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix the sun disc of sky packs such as Final Frontier standing on the opposite side of the sky from the light.
+
 - Ray-tracing plugins can ask for a distant-sun depth map: shadow casters from 224 m to 32 km towards the sun, refreshed about once a second over several frames.
 
 - Ray-tracing plugins receive each block's paint and color, so glowing strips and bounced light have the block's color.
