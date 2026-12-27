@@ -23,6 +23,7 @@ param(
     [switch]$SeRt,
     [switch]$SeRtMotion,
     [string]$SeRtWorld,
+    [switch]$PlanetShadow, # either backend, SeRt optional, in the game's own Star System world or SeRtWorld: Final Frontier's planet shadow off and on at a night peak, orbit and noon
     [switch]$SeRtProfile, # with SeRtWorld: CPU profile of the launch thread; can freeze the game
     [switch]$SeRtInside, # with SeRtWorld: look from the saved player position, in four directions
     [switch]$SeRtSurfaces, # with SeRtSweep: instead of moving, name the material behind every native pixel and every glowing one
@@ -77,7 +78,9 @@ if($MeshDecalOverlap -and !$MeshDecals){throw 'MeshDecalOverlap requires MeshDec
 if($GlassOverlap -and ($Transparency -or $AnomalyParity -or $LightingDiagnostics -or $Postprocessing -or $Asteroids -or $Planets)){throw 'GlassOverlap is an independent, quality-pinned scene; do not combine it with other camera/effect scenarios.'}
 if($MeshDecals -and ($GlassOverlap -or $Transparency -or $AnomalyParity -or $LightingDiagnostics -or $Postprocessing -or $Asteroids -or $Planets)){throw 'MeshDecals requires its independent pinned scene.'}
 if($SeRtMotion -and !$SeRt){throw 'SeRtMotion needs SeRt.'}
-if($SeRtWorld -and (!$SeRt -or $SeRtMotion -or $LoadFixtureWorld)){throw 'SeRtWorld needs SeRt and runs on its own.'}
+if($PlanetShadow -and !$SeRtWorld){$SeRtWorld=Join-Path (Split-Path -Parent $Bin64) 'Content/CustomWorlds/Star System'}
+if($SeRtWorld -and ((!$SeRt -and !$PlanetShadow) -or $SeRtMotion -or $LoadFixtureWorld)){throw 'SeRtWorld needs SeRt or PlanetShadow and runs on its own.'}
+if($PlanetShadow){$SeRtWith=@($SeRtWith)+'FinalFrontier' | Where-Object {$_} | Select-Object -Unique}
 if(($SeRtWith -or $SeRtSettings) -and !$SeRtWorld){throw 'SeRtWith and SeRtSettings need SeRtWorld.'}
 if($SeRt -and ($GlassOverlap -or $MeshDecals -or $Reflex -or $AnomalyParity -or $Backend -ne 'Vulkan')){throw 'SeRt is an independent Vulkan scene; do not combine it with other fixtures.'}
 if($LightingDiagnostics -and !$AnomalyParity){throw 'LightingDiagnostics uses the controlled AnomalyParity camera/environment scenario.'}
@@ -105,7 +108,7 @@ $builtPlugin = Join-Path $repository 'ClientPlugin/bin/Release/net48/Vulkan.dll'
 if(($GlassOverlap -or $MeshDecals) -and !(Test-Path -LiteralPath (Join-Path $repository 'Native/build/Release/se_vulkan_native.dll'))){throw 'Build the current native renderer before the isolated material fixture.'}
 & dotnet build (Join-Path $repository 'ClientPlugin/ClientPlugin.csproj') -c Release -p:RunPostBuildEvent=Never
 if ($LASTEXITCODE -ne 0) { throw 'Current managed renderer build failed.' }
-if ($AnomalyParity -or $Reflex -or $SeRt) {
+if ($AnomalyParity -or $Reflex -or $SeRt -or $PlanetShadow) {
     $anomalyRoot = [IO.Path]::GetFullPath((Join-Path $siblings 'Anomaly'))
     & dotnet build (Join-Path $anomalyRoot 'ClientPlugin/ClientPlugin.csproj') -c Release -m:1 -p:BuildInParallel=false -p:RunPostBuildEvent=Never
     if ($LASTEXITCODE -ne 0) { throw 'Current Anomaly build failed.' }
@@ -156,14 +159,14 @@ Copy-Item -LiteralPath (Join-Path $repository 'Vulkan.xml') -Destination (Join-P
 Copy-FixtureAssets (Join-Path $repository 'Assets') (Join-Path $vulkanLocal 'Assets')
 $anomalyId = ''
 $anomalySha = ''
-if ($AnomalyParity -or $GlassOverlap -or $MeshDecals -or $Reflex -or $SeRt) {
+if ($AnomalyParity -or $GlassOverlap -or $MeshDecals -or $Reflex -or $SeRt -or $PlanetShadow) {
     $nativeBuild=if($Reflex){'Native/build-reflex'}else{'Native/build'}
     Copy-Item -LiteralPath (Join-Path $repository "$nativeBuild/Release/se_vulkan_native.dll") -Destination (Join-Path $vulkanLocal 'Assets/Native/win-x64/se_vulkan_native.dll')
     # Keep private native shader interfaces paired with this build, without
     # deploying either artifact into the normal asset directory.
     Copy-Item -Path (Join-Path $repository "$nativeBuild/shaders/*.spv") -Destination (Join-Path $vulkanLocal 'Assets/Shaders/Compiled')
 }
-if ($AnomalyParity -or $Reflex -or $SeRt) {
+if ($AnomalyParity -or $Reflex -or $SeRt -or $PlanetShadow) {
     $anomalyLocal = Join-Path $edition 'Local/Anomaly'
     New-Item -ItemType Directory -Force -Path $anomalyLocal | Out-Null
     $anomalyBuilt = Join-Path $anomalyRoot 'ClientPlugin/bin/Release/net48'
@@ -254,7 +257,7 @@ if($Reflex) {
     $outer.AppendChild($value) | Out-Null;$entry.AppendChild($outer) | Out-Null;$fixtureXml.SelectSingleNode('//dictionary').AppendChild($entry) | Out-Null
     $fixtureXml.Save($fixtureConfig)
 }
-if($LightingDiagnostics -or $GlassOverlap -or $MeshDecals) {
+if($LightingDiagnostics -or $GlassOverlap -or $MeshDecals -or $PlanetShadow) {
     # Device auto-detection differs between backends. Seed every compared
     # quality setting before startup; the harness reapplies and records the
     # actual settings after the menu's config reload.
@@ -294,6 +297,7 @@ $environmentChanges = @{
     SE_VULKAN_SERT_PROFILE=([int]$SeRtProfile.IsPresent).ToString()
     SE_VULKAN_SERT_INSIDE=([int]$SeRtInside.IsPresent).ToString()
     SE_VULKAN_SERT_SURFACES=([int]$SeRtSurfaces.IsPresent).ToString()
+    SE_VULKAN_PLANET_SHADOW=([int]$PlanetShadow.IsPresent).ToString()
     SE_VULKAN_SERT_SUN=([int]$SeRtSun.IsPresent).ToString()
     SE_VULKAN_SERT_SWEEP=([int]$SeRtSweep.IsPresent).ToString()
     SE_VULKAN_SERT_DEBUG_VIEWS=([int]$SeRtDebugViews.IsPresent).ToString()

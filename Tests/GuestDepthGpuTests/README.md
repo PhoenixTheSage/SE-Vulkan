@@ -40,3 +40,6 @@ The final combined998-check gate passes with validation enabled and zero errors.
 Native CTest executes16 passes plus one configured reference skip. Windows live acceptance is waived for the
 active parity goal; plugin adapters/vendor algorithms/performance remain separate
 automated work. No deployment or player-profile changes occur here.
+
+Set ANOMALY_TEST_PLANET_SUN_ONLY=1 with `--native-bindings-only` to run only the planet shadow checks: Final
+Frontier's pack in the native sun stage, compared with Anomaly's C# formula at 4096 places.

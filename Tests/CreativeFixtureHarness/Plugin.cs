@@ -139,6 +139,7 @@ public sealed partial class Plugin : IPlugin
         {
             MyScreenManager.GetFirstScreenOfType<MyGuiScreenGDPR>()?.CloseScreenNow();
             MyScreenManager.GetFirstScreenOfType<MyGuiScreenWelcomeScreen>()?.CloseScreenNow();
+            if (planetShadow) CloseSpawnMenu();
             ObserveReflex();
             if (clock.Elapsed.TotalSeconds >= nextReport) { nextReport += 10; Report("Fixture progress"); }
             if (started && !spawned && MySession.Static != null) sawSession = true;
@@ -293,6 +294,7 @@ public sealed partial class Plugin : IPlugin
 
     private void Restore()
     {
+        if (planetShadow) { RestorePlanetShadow(); return; }
         if (sertWorld) { RestoreSertWorld(); return; }
         if (!MySession.Static.CreativeMode || MySession.Static.Name != WorldName || !IsWithin(MySession.Static.CurrentPath, userData))
             throw new InvalidOperationException("Reloaded save is not the isolated Creative fixture.");
@@ -363,6 +365,7 @@ public sealed partial class Plugin : IPlugin
 
     private void Exercise()
     {
+        if(planetShadow){ExercisePlanetShadow(clock.Elapsed.TotalSeconds-spawnedAt);return;}
         if(reflexOverlayMode){ExerciseReflexOverlay();return;}
         if(reflexTimingMode){ExerciseReflexTiming();return;}
         if(glassOverlapMode){ExerciseGlassOverlap(clock.Elapsed.TotalSeconds-spawnedAt);return;}
