@@ -31,6 +31,7 @@ param(
     [switch]$SeRtSweep, # with SeRtWorld and SeRtDebugViews: the first view only, then coverage and picture while the camera strafes and turns
     [switch]$SeRtDebugViews, # with SeRtWorld: also capture the shadow debug views
     [switch]$SeRtDenoisers, # with SeRtWorld: every denoiser on the same views, images and GPU time
+    [string]$SeRtDenoiserList, # with SeRtDenoisers: comma list instead of the three; Reference is the unfiltered long average
     [string[]]$SeRtWith, # with SeRtWorld: other plugins to load, with the user's own settings (DLSS, HdrRender, FRS, FrameGen, Reflex, SSGI, Aurora, FinalFrontier)
     [string]$SeRtSettings, # with SeRtWorld: user data folder whose game and plugin settings the run copies
     [switch]$SeRtCosts, # with SeRtWorld: GPU time of each SE-RT pass instead of captures
@@ -301,6 +302,7 @@ $environmentChanges = @{
     SE_VULKAN_SERT_SUN=([int]$SeRtSun.IsPresent).ToString()
     SE_VULKAN_SERT_SWEEP=([int]$SeRtSweep.IsPresent).ToString()
     SE_VULKAN_SERT_DEBUG_VIEWS=([int]$SeRtDebugViews.IsPresent).ToString()
+    SE_VULKAN_SERT_DENOISERS=$SeRtDenoiserList
     SE_VULKAN_SERT_FIXTURE=$(if($SeRtMotion){'motion'}elseif($SeRtWorld -and $SeRtCosts){'costs'}elseif($SeRtWorld -and $SeRtDenoisers){'denoisers'}elseif($SeRtWorld){'world'}else{([int]$SeRt.IsPresent).ToString()})
     SE_VULKAN_LIGHTING_DIAGNOSTICS=([int]$LightingDiagnostics.IsPresent).ToString()
     SE_VULKAN_GLASS_OVERLAP_FIXTURE=([int]$GlassOverlap.IsPresent).ToString()

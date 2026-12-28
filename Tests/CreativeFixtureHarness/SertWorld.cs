@@ -174,7 +174,14 @@ public sealed partial class Plugin
     // Each denoiser on the same views in one process (Run-Isolated -SeRtDenoisers): settled, under a steady strafe, and the
     // direct and bounce light alone, with the GPU time of the whole tenant list.
     bool sertDenoisers;
-    static readonly string[] SertDenoiserNames = { "BuiltIn", "Nrd", "RayReconstruction" };
+    // Denoiser names, or "Reference": a long average without a filter (SoftwareVulkan.Reference), what the others are judged by.
+    static readonly string[] SertDenoiserNames = (Environment.GetEnvironmentVariable("SE_VULKAN_SERT_DENOISERS") is string chosen && chosen.Length > 0 ? chosen : "BuiltIn,Nrd,RayReconstruction").Split(',');
+    static bool SertReference(string name) => name == "Reference";
+    void SertDenoiser(string name)
+    {
+        sertAssembly.GetType("SERT.Rendering.SoftwareVulkan", true).GetField("Reference", BindingFlags.Static | BindingFlags.NonPublic)?.SetValue(null, SertReference(name));
+        SertSet("Denoiser", SertReference(name) ? "BuiltIn" : name);
+    }
     int sertDenoiser; Vector3D sertEye, sertTarget;
     void CompareSertDenoisers(double seconds)
     {
@@ -193,12 +200,12 @@ public sealed partial class Plugin
         switch (sertStage)
         {
             case 0:
-                sertConfig.GetType().GetField("target", any).SetValue(sertConfig, 1000f); SertSet("Denoiser", SertDenoiserNames[0]); SertSet("Enabled", true); sertNext = seconds + 60; break;
-            case 1: SertSet("Denoiser", SertDenoiserNames[sertDenoiser]); SertSet("ShadowDebugView", "Lighting"); sertEye = MySpectator.Static.Position; sertTarget = sertEye + MySpectator.Static.Orientation.Forward * 10; sertTimes.Clear(); sertNext = seconds + 3; break;
-            case 2: sertNext = seconds + 1.5; break;
+                sertConfig.GetType().GetField("target", any).SetValue(sertConfig, 1000f); SertDenoiser(SertDenoiserNames[0]); SertSet("Enabled", true); sertNext = seconds + 60; break;
+            case 1: SertDenoiser(SertDenoiserNames[sertDenoiser]); SertSet("ShadowDebugView", "Lighting"); sertEye = MySpectator.Static.Position; sertTarget = sertEye + MySpectator.Static.Orientation.Forward * 10; sertTimes.Clear(); sertNext = seconds + (SertReference(SertDenoiserNames[sertDenoiser]) ? 14 : 3); break;
+            case 2: Capture(name + "-still"); sertNext = seconds + 1.5; break;
             case 3:
                 sertTimes.Sort(); File.AppendAllText(Path.Combine(reports, "sert-costs.txt"), "=== " + name + " GPU ms " + string.Join(" ", new[] { .5, .1, .9 }.Select(q => (sertTimes.Count == 0 ? double.NaN : sertTimes[(int)((sertTimes.Count - 1) * q)]).ToString("F2", CultureInfo.InvariantCulture))) + " (median, 10%, 90% of " + sertTimes.Count + ")\n" + SertReport() + "\n");
-                Capture(name); sertNext = seconds + 1; break;
+                Capture(name); sertNext = seconds + 1; if (SertReference(SertDenoiserNames[sertDenoiser])) sertStage = 8; break;
             case 4: Capture(name + "-moving"); sertNext = seconds + .3; break;
             case 5: Camera(sertEye, sertTarget); SertSet("ShadowDebugView", "DirectLighting"); sertNext = seconds + 2; break;
             case 6: Capture(name + "-direct"); sertNext = seconds + .5; break;
