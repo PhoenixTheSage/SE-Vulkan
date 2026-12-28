@@ -10,8 +10,9 @@ namespace ClientPlugin.Rendering.Scene;
 public sealed partial class VulkanVoxels
 {
     // New cells are converted for at most this many vertices a frame (at least one cell), so fast flight spreads the cost.
-    // A cell waiting for its turn is absent, as all rock was before.
-    const int RayVerticesPerFrame=60000;
+    // Meanwhile a reader gets the last complete list: a rock changes its detail level all at once, with no holes between.
+    const int RayVerticesPerFrame=30000,RayStaleFrames=60;
+    readonly List<RayCell> rayComplete=new();int rayStale;
     /// <summary>One rock cell of the ray scene. World and bounds are absolute, so any later reader can apply its own camera.</summary>
     public readonly struct RayCell(uint actor,object[] mesh,object[] variants,MatrixD world,BoundingBoxD bounds)
     {
@@ -29,7 +30,7 @@ public sealed partial class VulkanVoxels
     /// </summary>
     public void CollectRayScene(Vector3D camera,double range,bool wanted,List<RayCell> cells)
     {
-        cells.Clear();if(!wanted)RaySceneReady=false;if(!wanted&&!rayActive)return;
+        cells.Clear();if(!wanted){RaySceneReady=false;rayComplete.Clear();rayStale=0;}if(!wanted&&!rayActive)return;
         RequireOwner();rayActive=wanted;bool complete=true;if(wanted)Materials.RefreshRaySets();int budget=RayVerticesPerFrame;
         foreach(var actor in actors.Values)
         {
@@ -55,6 +56,8 @@ public sealed partial class VulkanVoxels
                 cells.Add(new(actor.Id,cell.RayMesh,cell.RayVariants,world,new BoundingBoxD(cell.Bounds.Min,cell.Bounds.Max).TransformFast(world)));
             }
         }
+        if(wanted&&complete){rayComplete.Clear();rayComplete.AddRange(cells);rayStale=0;}
+        else if(wanted&&RaySceneReady&&rayStale++<RayStaleFrames){cells.Clear();cells.AddRange(rayComplete);}
         RaySceneReady=wanted&&(complete||RaySceneReady);
     }
     static unsafe object[] RayMesh(Cell cell,ref int revision,out int vertexCount)

@@ -17,7 +17,10 @@ partial class Program
         ulong Signature(object[] frame)=>(ulong)assembler.GetMethod("Signature")!.Invoke(null,new object[]{frame})!;
         void Refresh(object geometry,object[] frame)=>assembler.GetMethod("Refresh")!.Invoke(null,new object[]{geometry,frame});
         T Field<T>(object o,string n)=>(T)o.GetType().GetField(n)!.GetValue(o)!;
+        int IndexOf(object geometry,uint actor){var rows=Field<Array>(geometry,"Instances");for(int i=0;i<rows.Length;i++)if(Field<uint>(rows.GetValue(i)!,"Identity")==actor)return i;return -1;}
         var capture=typeof(VulkanScene).GetMethod("CollectRayScene",BindingFlags.Instance|BindingFlags.NonPublic)!;
+        // Every mesh at once; the workers have their own checks below.
+        VulkanScene.RayInlineVertices=long.MaxValue;
         // A distant camera proves the double-precision camera-relative transforms SE-RT expects.
         var camera=new Vector3D(1e6,-2e5,3e5);scene.SetCamera(camera,MyTimeSpan.Zero,1f/60);scene.LatchFrame(); // the capture reads the latched (Build) view
         string armor=Path.Combine(content,"Models/Cubes/large/ArmorCenter.mwm"),shelf=Path.Combine(content,"Models/Cubes/Large/Shelf_1.mwm");
@@ -59,8 +62,8 @@ partial class Program
         // Moving an actor refreshes its world transform without a rebuild.
         var move=new MyRenderMessageUpdateRenderObject{ID=9001};move.Data.WorldMatrix=MatrixD.CreateTranslation(camera+new Vector3D(1,0,-5));move.Data.HasWorldMatrix=true;scene.Process(move);
         var moved=Frame(Capture(),3);Check(Signature(moved)==signature,"moving an actor keeps the topology signature");
-        Refresh(geometry,moved);var instanceRows=Field<Array>(geometry,"Instances");var sources=Field<object[][]>(geometry,"InstanceSources");
-        int at=Array.FindIndex(sources,s=>(uint)s[0]==9001);var refreshedWorld=Field<System.Numerics.Matrix4x4>(instanceRows.GetValue(at)!,"World");
+        Refresh(geometry,moved);var instanceRows=Field<Array>(geometry,"Instances");
+        int at=IndexOf(geometry,9001);var refreshedWorld=Field<System.Numerics.Matrix4x4>(instanceRows.GetValue(at)!,"World");
         Check(Math.Abs(refreshedWorld.M41-1)<1e-4&&Math.Abs(refreshedWorld.M43+5)<1e-4,"Refresh carries the moved camera-relative transform");
 
         // A per-material colour override reaches the refreshed material.
@@ -90,8 +93,8 @@ partial class Program
         float minX=float.MaxValue,maxX=float.MinValue;for(int v=0;v<cellVerts.Length;v+=16){minX=Math.Min(minX,cellVerts[v]);maxX=Math.Max(maxX,cellVerts[v]);}
         float armorMin=float.MaxValue,armorMax=float.MinValue;for(int v=0;v<verts.Length;v+=16){armorMin=Math.Min(armorMin,verts[v]);armorMax=Math.Max(armorMax,verts[v]);}
         Check(Math.Abs(minX-armorMin)<1e-3&&Math.Abs(maxX-(armorMax+7.5f))<1e-3,"baked cubes sit at their instance translations in the cell's space");
-        var cellGeometry=Build(Frame(cellCapture,5));var cellSources=Field<object[][]>(cellGeometry,"InstanceSources");var cellInstances=Field<Array>(cellGeometry,"Instances");
-        int cellAt=Array.FindIndex(cellSources,s=>(uint)s[0]==9020);
+        var cellGeometry=Build(Frame(cellCapture,5));var cellInstances=Field<Array>(cellGeometry,"Instances");
+        int cellAt=IndexOf(cellGeometry,9020);
         Check(cellAt>=0&&Field<uint>(cellInstances.GetValue(cellAt)!,"Root")!=uint.MaxValue,"SE-RT builds a BLAS for the cell instead of an unknown coverage box");
         var cellAgain=Capture();Check(ReferenceEquals(((object[][])cellAgain[0])[(int)((object[][])cellAgain[1]).Single(i=>(uint)i[0]==9020)[1]],cellMesh),"an unchanged cell reuses its baked mesh");
         // Armor patterns run on across blocks: the stock shader shifts the texture of models with bones by each cube's own offset.
@@ -186,13 +189,38 @@ partial class Program
             for(int i=0;i<t.Length;i+=3){var side=Vector3.Cross(At(t[i+1],0)-At(t[i],0),At(t[i+2],0)-At(t[i],0));if(side.LengthSquared()<1e-14f)continue;all++;if(Vector3.Dot(side,At(t[i],3)+At(t[i+1],3)+At(t[i+2],3))>0)along++;}return along/(double)all;}
         double bodySide=Along(((object[][])posedCapture[0])[(int)body[1]]),armorSide=Along(armorMesh);Console.WriteLine($"RAYSCENE winding along normal: astronaut {bodySide:P1}, armor {armorSide:P1}");
         Check(bodySide<.05&&armorSide<.05,"models are wound clockwise from outside: cross(b-a,c-a) points into the body, which SE-RT's camera rays rely on");
-        var bodyGeometry=Build(Frame(posedCapture,6));int bodyAt=Array.FindIndex(Field<object[][]>(bodyGeometry,"InstanceSources"),s=>(uint)s[0]==9030);
+        var bodyGeometry=Build(Frame(posedCapture,6));int bodyAt=IndexOf(bodyGeometry,9030);
         Check(Field<uint>(Field<Array>(bodyGeometry,"Instances").GetValue(bodyAt)!,"Root")!=uint.MaxValue&&Field<int[]>(bodyGeometry,"SkinRoots").Length>=1,"SE-RT builds the character as a mesh it skins every frame");
         Pose(.5f);foreach(string hiddenPart in new[]{"Astronaut_head","Head","Spacesuit_hood"})scene.Process(new MyRenderMessageUpdateModelProperties{ID=9030,MaterialName=VRage.Utils.MyStringId.GetOrCompute(hiddenPart),FlagsChange=new RenderFlagsChange{Remove=RenderFlags.Visible}});
         var hiddenCapture=Capture();var hiddenParts=(object[])Body(hiddenCapture)[3];
         Check(hiddenParts.Length==bodyParts.Length&&hiddenParts.Count(p=>(bool)((object[])p)[6]) is int left&&left>0&&left<hiddenParts.Length&&bodyParts.All(p=>!(bool)((object[])p)[6])&&((float[])((object[])bodyParts[0])[3])[12]==.25f,"first person marks the head as hidden and leaves the last frame's pose alone");
         Check(Signature(Frame(hiddenCapture,7))==Signature(Frame(posedCapture,6)),"moving and hiding the head need no new scene");Refresh(bodyGeometry,Frame(hiddenCapture,7));
         Check(Field<System.Numerics.Matrix4x4[]>(bodyGeometry,"Poses").Any(m=>m.M41==.5f)&&!Field<System.Numerics.Matrix4x4[]>(bodyGeometry,"Poses").Any(m=>m.M41==.25f),"Refresh moves the bones in place");
+        {
+            // Workers bake large meshes: nothing is captured half-made, and the last mesh stays until the next is done.
+            int Missing()=>(int)typeof(VulkanScene).GetField("rayMissing",BindingFlags.Instance|BindingFlags.NonPublic)!.GetValue(scene)!;
+            object[] Row(object[] c)=>((object[][])c[1]).SingleOrDefault(i=>(uint)i[0]==9060);object[] MeshOf(object[] c)=>((object[][])c[0])[(int)Row(c)[1]];
+            void Cubes(int n)=>scene.Process(new MyRenderMessageUpdateRenderCubeInstanceBuffer{ID=9061,InstanceData=Enumerable.Range(0,n).Select(k=>new VRage.MyCubeInstanceData{LocalMatrix=Matrix.CreateTranslation(k*2.5f,0,0)}).ToList(),Capacity=n});
+            (object[] Capture,bool Kept) Settled(object[] old){bool kept=true;for(int t=0;t<2000;t++){var c=Capture();var row=Row(c);if(row!=null&&!ReferenceEquals(MeshOf(c),old))return(c,kept);kept&=old==null?row==null&&Missing()>0:row!=null&&Missing()==0;Thread.Sleep(1);}throw new Exception("a ray mesh was never finished");}
+            VulkanScene.RayInlineVertices=0;
+            scene.Process(new MyRenderMessageCreateRenderEntity{ID=9060,Model=side,DebugName="ray worker",WorldMatrix=MatrixD.CreateTranslation(camera+new Vector3D(0,4,-3)),Flags=RenderFlags.Visible|RenderFlags.CastShadows});
+            scene.Process(new MyRenderMessageCreateRenderInstanceBuffer{ID=9061,Type=MyRenderInstanceBufferType.Cube});Cubes(400);
+            scene.Process(new MyRenderMessageSetInstanceBuffer{ID=9060,InstanceBufferId=9061,InstanceCount=400,LocalAabb=new BoundingBox(new Vector3(-3),new Vector3(1000,3,3))});
+            var made=Settled(null);Check(made.Kept,"a mesh still being baked is left out and counted as missing, not shown as an unknown box");
+            int before=((int[])MeshOf(made.Capture)[2]).Length;Cubes(300);var fewer=Settled(MeshOf(made.Capture));
+            Check(fewer.Kept&&before/400==((int[])MeshOf(fewer.Capture)[2]).Length/300,"changed blocks keep the last mesh until the new one is done, which has them all");
+            VulkanScene.RayInlineVertices=long.MaxValue;foreach(uint gone in new uint[]{9060,9061})scene.Process(new MyRenderMessageRemoveRenderObject{ID=gone});
+            // A longer range takes in the block at 400 m, and the default leaves it out again.
+            var range=typeof(VulkanScene).GetField("RayRange",BindingFlags.Instance|BindingFlags.NonPublic)!;bool Far()=>((object[][])Capture()[1]).Any(i=>(uint)i[0]==9003);
+            range.SetValue(scene,512d);bool reached=Far();range.SetValue(scene,256d);Check(reached&&!Far(),"the range option widens the captured scene");
+            Check(scene.SetRayRange(5000)==VulkanScene.RayRangeMaximum&&scene.SetRayRange(float.NaN)==VulkanScene.RayRangeDefault,"odd ranges are brought into bounds");
+            // Rows are written again only while every tenant allows it, never within the frames still being read, and hold the same values.
+            string Text(object[] c)=>string.Join("|",((object[][])c[1]).Select(r=>r[0]+","+r[1]+","+string.Join(" ",(float[])r[2])+","+string.Join(" ",(float[])r[4])));
+            var fresh=Capture();var kept=Capture();Check(!((object[][])fresh[1]).Intersect((object[][])kept[1]).Any(),"tenants may keep a frame's rows by default");
+            string expected=Text(kept);scene.SetRayRowReuse(true);var ring=Enumerable.Range(0,5).Select(_=>Capture()).ToArray();
+            Check(ring.All(c=>Text(c)==expected)&&ReferenceEquals(((object[][])ring[0][1])[0],((object[][])ring[4][1])[0])&&!Enumerable.Range(1,3).Any(i=>((object[][])ring[0][1]).Intersect((object[][])ring[i][1]).Any()),"reused rows hold the same scene and skip the frames in flight");
+            scene.SetRayRowReuse(false);var late=Capture();Check(Text(late)==expected&&!ring.Any(c=>((object[][])c[1]).Intersect((object[][])late[1]).Any())&&Text(kept)==expected,"a tenant that keeps rows gets its own");
+        }
         foreach(uint id in new uint[]{9001,9002,9003,9020,9021,9030})scene.Process(new MyRenderMessageRemoveRenderObject{ID=id});
         return checks;
     }

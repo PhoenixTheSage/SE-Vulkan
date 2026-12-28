@@ -1,6 +1,12 @@
 # SE-Vulkan changelog
 
-## Unreleased
+## 1.13.0 — 2026-12-28
+
+- Ray-tracing plugins can ask for the scene distance they need (128 to 1024 m, default 256); the distant-sun map follows it.
+
+- Fast flight with ray tracing no longer stalls while objects change detail: ray meshes are made by workers, and the last ones stay until the new ones are ready. Rock changes its detail in the ray scene all at once.
+- Smoother frames with ray tracing on: small ray meshes are built together on the graphics card, old ones are released a few at a time, new objects are taken in over several frames, and the capture makes much less garbage.
+- Ray Reconstruction sets up the two resolutions it moves between when it starts, so changing no longer stalls the game for 35 to 40 ms.
 
 - Fix the sun disc of sky packs such as Final Frontier standing on the opposite side of the sky from the light.
 

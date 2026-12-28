@@ -21,9 +21,9 @@ namespace ClientPlugin.Rendering.Scene;
 public sealed partial class VulkanScene
 {
     internal const int FarSunResolution=2048;
-    // Casters nearer than this to the map's center are left to the ray scene. The gap to RayRange is how far the camera may
-    // move before a caster could be in neither.
-    const double FarSunInner=RayRange-32,FarSunRadius=288,FarSunReach=32000;
+    // Casters nearer to the map's center than RayRange less this are left to the ray scene, and the map reaches as far past
+    // it: how far the camera may move before a caster could be in neither.
+    const double FarSunMargin=32,FarSunReach=32000;
     // Beyond this move, bounce receivers could leave the map or reach a caster drawn in it.
     const double FarSunMaximumMove=96,FarSunRefreshMove=16,FarSunUrgentMove=32;
     static readonly long FarSunBudget=Stopwatch.Frequency/2500;// 0.4 ms
@@ -34,28 +34,28 @@ public sealed partial class VulkanScene
     /// <summary>Which casters belong in one map, and where.</summary>
     internal struct FarSunView
     {
-        public Vector3D Center,Right,Up,Sun;public MatrixD World;
+        public Vector3D Center,Right,Up,Sun;public MatrixD World;public double Inner,Radius;
         public readonly bool Covers(BoundingBoxD box)
         {
             var h=box.HalfExtents;var c=box.Center-Center;
-            if(Math.Abs(Vector3D.Dot(c,Right))>FarSunRadius+Extent(h,Right)||Math.Abs(Vector3D.Dot(c,Up))>FarSunRadius+Extent(h,Up))return false;
+            if(Math.Abs(Vector3D.Dot(c,Right))>Radius+Extent(h,Right)||Math.Abs(Vector3D.Dot(c,Up))>Radius+Extent(h,Up))return false;
             // Anything wholly behind the receivers cannot shadow them.
-            double along=Vector3D.Dot(c,Sun),half=Extent(h,Sun);return along+half>-FarSunRadius&&along-half<FarSunReach;
+            double along=Vector3D.Dot(c,Sun),half=Extent(h,Sun);return along+half>-Radius&&along-half<FarSunReach;
         }
         static double Extent(Vector3D h,Vector3D axis)=>Math.Abs(h.X*axis.X)+Math.Abs(h.Y*axis.Y)+Math.Abs(h.Z*axis.Z);
-        public static FarSunView Create(Vector3D camera,Vector3D sun)
+        public static FarSunView Create(Vector3D camera,Vector3D sun,double range=RayRangeDefault)
         {
             var up=Math.Abs(Vector3D.Dot(sun,Vector3D.Up))>.95?Vector3D.Right:Vector3D.Up;
             var right=Vector3D.Normalize(Vector3D.Cross(up,sun));up=Vector3D.Normalize(Vector3D.Cross(sun,right));
             // Whole texels, so a new map of an unmoved scene has the same edges.
-            const double texel=2*FarSunRadius/FarSunResolution;double x=Vector3D.Dot(camera,right),y=Vector3D.Dot(camera,up);
+            double radius=range+FarSunMargin,texel=2*radius/FarSunResolution;double x=Vector3D.Dot(camera,right),y=Vector3D.Dot(camera,up);
             var center=camera+right*(Math.Round(x/texel)*texel-x)+up*(Math.Round(y/texel)*texel-y);
-            var projection=(MatrixD)Matrix.CreateOrthographic((float)(FarSunRadius*2),(float)(FarSunRadius*2),1,(float)(FarSunReach+FarSunRadius));
-            return new FarSunView{Center=camera,Right=right,Up=up,Sun=sun,World=MatrixD.CreateLookAt(center+sun*FarSunReach,center,up)*projection};
+            var projection=(MatrixD)Matrix.CreateOrthographic((float)(radius*2),(float)(radius*2),1,(float)(FarSunReach+radius));
+            return new FarSunView{Center=camera,Right=right,Up=up,Sun=sun,Inner=range-FarSunMargin,Radius=radius,World=MatrixD.CreateLookAt(center+sun*FarSunReach,center,up)*projection};
         }
     }
     /// <summary>Whether the ray scene may not hold this caster for every camera the map serves.</summary>
-    internal static bool FarSunBeyond(BoundingBoxD bounds,in FarSunView view)=>bounds.DistanceSquared(view.Center)>FarSunInner*FarSunInner;
+    internal static bool FarSunBeyond(BoundingBoxD bounds,in FarSunView view)=>bounds.DistanceSquared(view.Center)>view.Inner*view.Inner;
     /// <summary>Off (SE_VULKAN_FAR_SUN=0): ray tenants are refused the map and keep native sun shadows in the mix.</summary>
     public static bool FarSunEnabled=System.Environment.GetEnvironmentVariable("SE_VULKAN_FAR_SUN")!="0";
     int farSunDemand;
@@ -83,7 +83,7 @@ public sealed partial class VulkanScene
             // An error would repeat every frame.
             if(now-farSunFailed<FarSunInterval*5)return;
             if(farSunReady&&now-farSunStarted<FarSunInterval&&Vector3D.DistanceSquared(farSunMap.Center,camera)<FarSunRefreshMove*FarSunRefreshMove)return;
-            farSunFill=FarSunView.Create(camera,sun);farSunFilling=true;farSunStarted=now;farSunFillId++;farSunPiece=0;
+            farSunFill=FarSunView.Create(camera,sun,RayRange);farSunFilling=true;farSunStarted=now;farSunFillId++;farSunPiece=0;
             // Twice the refresh distance in one step: at this speed and frame rate a fill over several frames ends too far behind.
             farSunUrgent=farSunReady&&Vector3D.DistanceSquared(farSunMap.Center,camera)>FarSunUrgentMove*FarSunUrgentMove;farSunCursor=farSunCasters=farSunSkipped=0;
             ReleaseFarSunActors();farSunActorCount=buildActors.Count;if(farSunActors.Length<farSunActorCount)farSunActors=new ActorData[farSunActorCount+farSunActorCount/4];

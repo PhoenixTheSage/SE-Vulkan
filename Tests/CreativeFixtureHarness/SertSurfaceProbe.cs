@@ -88,10 +88,13 @@ public sealed partial class Plugin
         static float[] Floats(int[] words) { var f = new float[words.Length]; Buffer.BlockCopy(words, 0, f, 0, words.Length * 4); return f; }
         public SurfaceScene(object scene)
         {
+            scene.GetType().GetMethod("Flatten").Invoke(scene, null);
             object Get(string n) => scene.GetType().GetField(n, Hidden).GetValue(scene);
             Triangles = Words((Array)Get("Triangles")); Instances = Words((Array)Get("Instances")); Nodes = Words((Array)Get("Nodes")); Materials = Words((Array)Get("Materials"));
             Positions = Floats(Words((Array)Get("Vertices"))); InstanceValues = Floats(Instances); NodeValues = Floats(Nodes); MaterialValues = Floats(Materials);
-            Sources = (object[][])Get("InstanceSources"); Top = (uint)Get("TlasRoot"); Emitters = ((uint, uint)[])Get("Emitters");
+            var rows = (Array)Get("Instances"); var identity = rows.GetType().GetElementType().GetField("Identity");
+            // Per instance: the actor and its parts.
+            Sources = ((object[][])Get("InstanceParts")).Select((parts, i) => new[] { identity.GetValue(rows.GetValue(i)), parts }).ToArray(); Top = (uint)Get("TlasRoot"); Emitters = ((uint, uint)[])Get("Emitters");
         }
         // Instance: world 0..15, inverse 16..31, min 32, root 35, max 36, identity 39, material base 40. Vertex: position 0, u 3, v 7.
         public Matrix Row(int i, int at) { int k = i * 44 + at; var v = InstanceValues; return new Matrix(v[k], v[k + 1], v[k + 2], v[k + 3], v[k + 4], v[k + 5], v[k + 6], v[k + 7], v[k + 8], v[k + 9], v[k + 10], v[k + 11], v[k + 12], v[k + 13], v[k + 14], v[k + 15]); }
@@ -133,7 +136,7 @@ public sealed partial class Plugin
         public int Material(int instance, int triangle) => Instances[instance * 44 + 40] + Triangles[triangle * 4 + 3];
         public string Name(int instance, int triangle)
         {
-            var variant = (object[])((object[])Sources[instance][3])[Triangles[triangle * 4 + 3]]; var part = (object[])variant[0]; var textures = (object[])variant[2]; var paths = (string[])variant[5];
+            var variant = (object[])((object[])Sources[instance][1])[Triangles[triangle * 4 + 3]]; var part = (object[])variant[0]; var textures = (object[])variant[2]; var paths = (string[])variant[5];
             string Short(string p) => string.IsNullOrEmpty(p) ? "-" : p.Length > 46 ? ".." + p.Substring(p.Length - 44) : p;
             return part[3] + "/" + part[5] + " flags " + Materials[Material(instance, triangle) * 24 + 9] + " missing " + string.Join("", textures.Select(t => t == null ? "x" : "o")) + " " + Short(paths[0]) + " | " + Short(paths[2]);
         }
@@ -142,7 +145,9 @@ public sealed partial class Plugin
     void ProbeSertSurfaces(Func<string, object> get, Func<object, ulong> id, Action<ulong, int, long, byte[]> read, byte[] identity, byte[] position)
     {
         var metadata = new byte[position.Length]; read(id(get("previousMetadata")), 0, 0, metadata);
-        var scene = new SurfaceScene(get("builtScene")); int width = (int)get("width"); var text = new StringBuilder(); int total = 0;
+        var scene = new SurfaceScene(get("builtScene"));
+        if (scene.Nodes.Length == 0) { File.WriteAllText(Path.Combine(reports, "sert-surfaces.txt"), "No trees to probe: hardware tracing keeps them on the GPU."); return; }
+        int width = (int)get("width"); var text = new StringBuilder(); int total = 0;
         var tallies = new Dictionary<string, Dictionary<string, int>>(); var random = new Random(1);
         void Count(string group, string name) { if (!tallies.TryGetValue(group, out var g)) tallies[group] = g = new Dictionary<string, int>(); g[name] = g.TryGetValue(name, out int n) ? n + 1 : 1; }
         for (int i = 0; i < identity.Length / 8; i++)

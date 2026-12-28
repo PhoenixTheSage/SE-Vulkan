@@ -66,7 +66,8 @@ struct NgxDenoiser {
     bool available{}, failed{};
     int result{};                        // last refusal, for the status bits
     uint64_t recorded{};                 // completion of the last frame that evaluated it
-    uint32_t in_w{}, in_h{}, out_w{}, out_h{};
+    struct Feature { void* handle{}; uint32_t in_w{}, in_h{}, out_w{}, out_h{}; uint64_t used{}; } kept[2]; // each keeps its own history
+    uint64_t uses{}; uint32_t refused{}; // width of another size the library would not take
     void* library{}, *feature{}, *caps{}, *eval_params{};
 };
 NgxDenoiser denoiser;
@@ -386,14 +387,13 @@ static void ngx_shutdown() {
 // The caller has let the GPU finish with the feature.
 void ngx_release_denoiser() {
     using Release = int (*)(void*);
-    if (denoiser.feature) if (auto release = reinterpret_cast<Release>(ngx_symbol("NVSDK_NGX_VULKAN_ReleaseFeature"))) release(denoiser.feature);
-    denoiser.feature = nullptr;
+    if (auto release = reinterpret_cast<Release>(ngx_symbol("NVSDK_NGX_VULKAN_ReleaseFeature"))) for (auto& kept : denoiser.kept) if (kept.handle) release(kept.handle);
+    denoiser.feature = nullptr; for (auto& kept : denoiser.kept) kept = {}; denoiser.refused = 0;
     auto destroy = reinterpret_cast<Release>(ngx_symbol("NVSDK_NGX_VULKAN_DestroyParameters"));
     if (destroy && denoiser.eval_params) destroy(denoiser.eval_params);
     if (destroy && denoiser.caps) destroy(denoiser.caps);
     denoiser.eval_params = denoiser.caps = nullptr;
     denoiser.available = false;
-    denoiser.in_w = denoiser.in_h = denoiser.out_w = denoiser.out_h = 0;
 }
 
 // Writes the model preset hint for every quality mode onto the capability parameters that CreateFeature reads.
@@ -674,21 +674,26 @@ bool ngx_denoiser_ready() {
 bool ngx_denoise(VkCommandBuffer cmd, const TenantImage* const (&images)[8], const float (&values)[40]) {
     if (!ngx_denoiser_ready()) return false;
     uint32_t in_w = images[0]->width, in_h = images[0]->height, out_w = images[1]->width, out_h = images[1]->height;
-    bool created = false;
-    if (!denoiser.feature || denoiser.in_w != in_w || denoiser.in_h != in_h || denoiser.out_w != out_w || denoiser.out_h != out_h) {
+    // Creating a feature takes about 35 ms, and one takes inputs down to half its output only, so a tenant that lowers and
+    // raises its trace size under load goes back and forth between two kept ones.
+    auto find = [&](uint32_t w, uint32_t h) -> NgxDenoiser::Feature* {
+        for (auto& kept : denoiser.kept) if (kept.handle && kept.in_w == w && kept.in_h == h && kept.out_w == out_w && kept.out_h == out_h) return &kept;
+        return nullptr;
+    };
+    auto make = [&](NgxDenoiser::Feature& slot, uint32_t w, uint32_t h) {
         using Release = int (*)(void*);
-        if (denoiser.feature) { join_present(false); vkDeviceWaitIdle(device); if (auto release = reinterpret_cast<Release>(ngx_symbol("NVSDK_NGX_VULKAN_ReleaseFeature"))) release(denoiser.feature); denoiser.feature = nullptr; }
+        if (slot.handle) { join_present(false); vkDeviceWaitIdle(device); if (auto release = reinterpret_cast<Release>(ngx_symbol("NVSDK_NGX_VULKAN_ReleaseFeature"))) release(slot.handle); if (denoiser.feature == slot.handle) denoiser.feature = nullptr; slot = {}; }
         auto vt = *reinterpret_cast<void***>(denoiser.caps);
         auto set_int = reinterpret_cast<void (*)(void*, const char*, int)>(vt[3]);
         auto set_uint = reinterpret_cast<void (*)(void*, const char*, unsigned)>(vt[4]);
         set_uint(denoiser.caps, "CreationNodeMask", 1);
         set_uint(denoiser.caps, "VisibilityNodeMask", 1);
-        set_uint(denoiser.caps, "Width", in_w);
-        set_uint(denoiser.caps, "Height", in_h);
+        set_uint(denoiser.caps, "Width", w);
+        set_uint(denoiser.caps, "Height", h);
         set_uint(denoiser.caps, "OutWidth", out_w);
         set_uint(denoiser.caps, "OutHeight", out_h);
         // Equal sizes only denoise (DLAA, 5); a larger output also reconstructs detail (performance, 0).
-        set_int(denoiser.caps, "PerfQualityValue", in_w == out_w && in_h == out_h ? 5 : 0);
+        set_int(denoiser.caps, "PerfQualityValue", w == out_w && h == out_h ? 5 : 0);
         // IsHDR | MVLowRes | AutoExposure
         set_int(denoiser.caps, "DLSS.Feature.Create.Flags", 1 | 2 | 64);
         set_int(denoiser.caps, "DLSS.Enable.Output.Subrects", 0);
@@ -699,10 +704,19 @@ bool ngx_denoise(VkCommandBuffer cmd, const TenantImage* const (&images)[8], con
         auto create = reinterpret_cast<Create>(ngx_symbol("NVSDK_NGX_VULKAN_CreateFeature"));
         void* handle = nullptr;
         denoiser.result = create ? create(cmd, 13, denoiser.caps, &handle) : static_cast<int>(0xBAD00000);
-        if (!ngx_ok(denoiser.result) || !handle) { denoiser.failed = true; return false; }
-        denoiser.feature = handle; denoiser.in_w = in_w; denoiser.in_h = in_h; denoiser.out_w = out_w; denoiser.out_h = out_h; created = true;
-        tenant_barrier(cmd);
+        if (!ngx_ok(denoiser.result) || !handle) return false;
+        slot = {handle, w, h, out_w, out_h, 0}; tenant_barrier(cmd); return true;
+    };
+    auto& kept = denoiser.kept; auto* use = find(in_w, in_h); bool created = !use;
+    if (created) {
+        use = !kept[0].handle ? &kept[0] : !kept[1].handle ? &kept[1] : kept[0].used < kept[1].used ? &kept[0] : &kept[1];
+        if (!make(*use, in_w, in_h)) { denoiser.failed = true; return false; }
     }
+    // The tenant's other size, made a frame after the first one instead of when the load rises. Without it the switch only takes longer.
+    uint32_t other_w = values[37] >= 32.f && values[37] <= 16384.f ? uint32_t(values[37]) : 0, other_h = values[38] >= 32.f && values[38] <= 16384.f ? uint32_t(values[38]) : 0;
+    auto& spare = use == &kept[0] ? kept[1] : kept[0];
+    if (!created && other_w && other_h && denoiser.refused != other_w && !find(other_w, other_h) && !make(spare, other_w, other_h)) denoiser.refused = other_w;
+    bool moved = denoiser.feature != use->handle; denoiser.feature = use->handle; use->used = ++denoiser.uses;
     // Tenant images rest in GENERAL, which is what NGX expects of the output; it samples its inputs as SHADER_READ_ONLY.
     auto sampled = [&](bool begin) {
         for (uint32_t i = 0; i < 8; ++i) if (i != 1)
@@ -732,7 +746,7 @@ bool ngx_denoise(VkCommandBuffer cmd, const TenantImage* const (&images)[8], con
     set_float(params, "Jitter.Offset.Y", values[1]);
     set_float(params, "MV.Scale.X", values[2]);
     set_float(params, "MV.Scale.Y", values[3]);
-    set_int(params, "Reset", created || values[36] != 0.f ? 1 : 0);
+    set_int(params, "Reset", created || moved || values[36] != 0.f ? 1 : 0);
     set_uint(params, "DLSS.Render.Subrect.Dimensions.Width", in_w);
     set_uint(params, "DLSS.Render.Subrect.Dimensions.Height", in_h);
     set_float(params, "DLSS.Pre.Exposure", 1.f);
@@ -742,7 +756,10 @@ bool ngx_denoise(VkCommandBuffer cmd, const TenantImage* const (&images)[8], con
     denoiser.recorded = tenant_retire_completion();
     denoiser.result = evaluate ? evaluate(cmd, denoiser.feature, params, nullptr) : static_cast<int>(0xBAD00000);
     sampled(false);
-    if (!ngx_ok(denoiser.result)) { denoiser.failed = true; return false; }
+    if (!ngx_ok(denoiser.result)) {
+        denoiser.failed = true;
+        return false;
+    }
     return true;
 }
 

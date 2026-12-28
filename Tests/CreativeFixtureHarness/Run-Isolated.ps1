@@ -2,7 +2,7 @@ param(
     [Parameter(Mandatory=$true)][string]$Bin64,
     [Parameter(Mandatory=$true)][string]$Pulsar,
     [ValidateSet('Vulkan','Dx11')][string]$Backend = 'Vulkan',
-    [ValidateRange(120,600)][int]$DurationSeconds = 240,
+    [ValidateRange(120,1800)][int]$DurationSeconds = 240,
     [switch]$ObserveD3D11,
     [switch]$Asteroids,
     [switch]$Planets,
@@ -28,6 +28,8 @@ param(
     [switch]$SeRtInside, # with SeRtWorld: look from the saved player position, in four directions
     [switch]$SeRtSurfaces, # with SeRtSweep: instead of moving, name the material behind every native pixel and every glowing one
     [switch]$SeRtSun, # with SeRtWorld: the sun on the largest station and on planet ground, then a fast flight
+    [switch]$SeRtFlight, # with SeRtWorld, either backend: every frame's time while flying past the largest station and over ground, SE-RT off and on
+    [string]$SeRtFlightSettings, # with SeRtFlight: SE-RT settings for it, 'Name=value,...'
     [switch]$SeRtSweep, # with SeRtWorld and SeRtDebugViews: the first view only, then coverage and picture while the camera strafes and turns
     [switch]$SeRtDebugViews, # with SeRtWorld: also capture the shadow debug views
     [switch]$SeRtDenoisers, # with SeRtWorld: every denoiser on the same views, images and GPU time
@@ -83,7 +85,7 @@ if($PlanetShadow -and !$SeRtWorld){$SeRtWorld=Join-Path (Split-Path -Parent $Bin
 if($SeRtWorld -and ((!$SeRt -and !$PlanetShadow) -or $SeRtMotion -or $LoadFixtureWorld)){throw 'SeRtWorld needs SeRt or PlanetShadow and runs on its own.'}
 if($PlanetShadow){$SeRtWith=@($SeRtWith)+'FinalFrontier' | Where-Object {$_} | Select-Object -Unique}
 if(($SeRtWith -or $SeRtSettings) -and !$SeRtWorld){throw 'SeRtWith and SeRtSettings need SeRtWorld.'}
-if($SeRt -and ($GlassOverlap -or $MeshDecals -or $Reflex -or $AnomalyParity -or $Backend -ne 'Vulkan')){throw 'SeRt is an independent Vulkan scene; do not combine it with other fixtures.'}
+if($SeRt -and ($GlassOverlap -or $MeshDecals -or $Reflex -or $AnomalyParity -or ($Backend -ne 'Vulkan' -and !$SeRtFlight))){throw 'SeRt is an independent Vulkan scene; do not combine it with other fixtures.'}
 if($LightingDiagnostics -and !$AnomalyParity){throw 'LightingDiagnostics uses the controlled AnomalyParity camera/environment scenario.'}
 if($StaticLightingDiagnostics -and !$LightingDiagnostics){throw 'StaticLightingDiagnostics requires LightingDiagnostics.'}
 if($StockShadowFit -and !$StockShadowSchedule){throw 'StockShadowFit requires StockShadowSchedule and retained cascade ownership.'}
@@ -250,7 +252,7 @@ Copy-Item -LiteralPath (Join-Path $pulsarSource 'Legacy/config.xml') -Destinatio
 <item><Key>WindowMode</Key><Value><Value xsi:type="xsd:string">0</Value></Value></item>
 </dictionary></Data></MyObjectBuilder_ConfigData>
 '@.Replace('">640<',"`">$Width<").Replace('">480<',"`">$Height<") | Set-Content -LiteralPath (Join-Path $gameData 'SpaceEngineers.cfg') -Encoding utf8
-if($Reflex) {
+if($Reflex -or $SeRtFlight) {
     $fixtureConfig=Join-Path $gameData 'SpaceEngineers.cfg'
     [xml]$fixtureXml=Get-Content -LiteralPath $fixtureConfig -Raw
     $entry=$fixtureXml.CreateElement('item');$key=$fixtureXml.CreateElement('Key');$key.InnerText='VerticalSync';$entry.AppendChild($key) | Out-Null
@@ -286,7 +288,9 @@ if($SeRtSettings) {
     }
     $userConfig.Save((Join-Path $gameData 'SpaceEngineers.cfg'))
 }
-if ($ShaderCacheFrom) { Copy-FixtureAssets (Join-Path $ShaderCacheFrom 'GameData/Storage/Vulkan') (Join-Path $gameData 'Storage/Vulkan') }
+if ($ShaderCacheFrom) { Copy-FixtureAssets (Join-Path $ShaderCacheFrom 'GameData/Storage/Vulkan') (Join-Path $gameData 'Storage/Vulkan')
+    # DX11's own cache: SE-RT's tracing shaders take minutes to compile.
+    if ($Backend -eq 'Dx11' -and (Test-Path (Join-Path $ShaderCacheFrom 'GameData/ShaderCache2'))) { Copy-FixtureAssets (Join-Path $ShaderCacheFrom 'GameData/ShaderCache2') (Join-Path $gameData 'ShaderCache2') } }
 $gameData | Set-Content -LiteralPath (Join-Path $gameData '.se-vulkan-creative-fixture') -Encoding utf8
 if (!$ValidationLayerPath) { $ValidationLayerPath = Join-Path $repository 'Native/build/validation/Bin' }
 $layerDirectory = [IO.Path]::GetFullPath($ValidationLayerPath)
@@ -302,6 +306,8 @@ $environmentChanges = @{
     SE_VULKAN_SERT_SUN=([int]$SeRtSun.IsPresent).ToString()
     SE_VULKAN_SERT_SWEEP=([int]$SeRtSweep.IsPresent).ToString()
     SE_VULKAN_SERT_DEBUG_VIEWS=([int]$SeRtDebugViews.IsPresent).ToString()
+    SE_VULKAN_SERT_FLIGHT=([int]$SeRtFlight.IsPresent).ToString()
+    SE_VULKAN_SERT_FLIGHT_SETTINGS=$SeRtFlightSettings
     SE_VULKAN_SERT_DENOISERS=$SeRtDenoiserList
     SE_VULKAN_SERT_FIXTURE=$(if($SeRtMotion){'motion'}elseif($SeRtWorld -and $SeRtCosts){'costs'}elseif($SeRtWorld -and $SeRtDenoisers){'denoisers'}elseif($SeRtWorld){'world'}else{([int]$SeRt.IsPresent).ToString()})
     SE_VULKAN_LIGHTING_DIAGNOSTICS=([int]$LightingDiagnostics.IsPresent).ToString()

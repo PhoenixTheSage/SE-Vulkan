@@ -570,6 +570,10 @@ public sealed class MyVulkanRender : IMyRender
             UpdateVoxels(frame.HaveCamera,frame.CameraWorld,frame.VoxelFrustum,frame.VoxelFar,frame.CameraSmooth,renderConfiguration.User.VoxelTextureQuality);
             // The occlusion revision follows this frame's voxel changes (the update above).
             if(drawScene)scene.Next.ExternalDepthRevision=scene.ExternalDepthRevision=voxels.MeshUpdates+voxels.LodChanges;
+            // Everything the ray scene is made of was latched with the frame or updated just above. A guest section below waits for the
+            // previous frame's ray tenant, so capturing here lets the two run side by side instead of one after the other.
+            bool raysFirst=drawScene&&frame.ApplyBuildOrder;
+            if(raysFirst)using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.RayScene))launch.RayFrame=scene.BuildRayScene(voxels);
             var worldResolution=resolution.Update(backend,frame.DeviceSettings,renderConfiguration,drawScene,animationDelta*1000);
             GuestBridge.BeginScene(backend,scene);GuestBridge.SetPostprocess(postprocess);
             // The guest view clip follows the frame being built (it was set during message intake).
@@ -601,7 +605,7 @@ public sealed class MyVulkanRender : IMyRender
             }
             if(drawScene)scene.CollectGuestSceneDepth(voxels);
             using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.RayScene))if(drawScene&&backend.WorldReady)scene.CollectFarSun(voxels,-(Vector3D)light.SunLightDirection);
-            using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.RayScene))launch.RayFrame=drawScene?scene.BuildRayScene(voxels):null;
+            using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.RayScene)){if(!raysFirst)launch.RayFrame=drawScene?scene.BuildRayScene(voxels):null;scene.AttachFarSun(launch.RayFrame);}
             // Native uses a negative-height viewport for VRage's zero-to-one clip convention.
             // MyCamera supplies forward depth. Native main rendering uses reversed depth; shadow maps retain forward depth.
             MatrixD reversedProjection = viewProjection;

@@ -73,11 +73,17 @@ public sealed partial class NativeBackend
     public void TenantDestroy(ulong id) { tenantDestroy ??= PostFunction<TenantDestroyFn>("sevk_tenant_destroy"); Check(tenantDestroy(context, id), context); }
     public void TenantRecord(byte[] commands, byte[] bindings, byte[] blob)
     {
+        TenantRecordParts(commands, commands?.Length ?? 0, bindings, bindings?.Length ?? 0, blob, blob?.Length ?? 0);
+    }
+    /// <summary>TenantRecord from the first bytes of arrays the tenant keeps, so a frame's uploads need no new ones.</summary>
+    public void TenantRecordParts(byte[] commands, int commandBytes, byte[] bindings, int bindingBytes, byte[] blob, int blobBytes)
+    {
         commands ??= Array.Empty<byte>(); bindings ??= Array.Empty<byte>(); blob ??= Array.Empty<byte>();
-        if (commands.Length % TenantCommandBytes != 0 || bindings.Length % TenantBindingBytes != 0) throw new ArgumentException("Tenant commands are 128-byte and bindings 32-byte records.");
-        if (commands.Length == 0) return;
+        if ((uint)commandBytes > (uint)commands.Length || (uint)bindingBytes > (uint)bindings.Length || (uint)blobBytes > (uint)blob.Length) throw new ArgumentException("Tenant record sizes exceed their arrays.");
+        if (commandBytes % TenantCommandBytes != 0 || bindingBytes % TenantBindingBytes != 0) throw new ArgumentException("Tenant commands are 128-byte and bindings 32-byte records.");
+        if (commandBytes == 0) return;
         tenantRecord ??= PostFunction<TenantRecordFn>("sevk_tenant_record");
-        Check(tenantRecord(context, commands, (uint)(commands.Length / TenantCommandBytes), bindings, (uint)(bindings.Length / TenantBindingBytes), blob, (ulong)blob.Length), context);
+        Check(tenantRecord(context, commands, (uint)(commandBytes / TenantCommandBytes), bindings, (uint)(bindingBytes / TenantBindingBytes), blob, (ulong)blobBytes), context);
     }
     public void TenantReadback(ulong id, int layer, long offset, byte[] data)
     {
@@ -101,7 +107,8 @@ public sealed partial class NativeBackend
     /// ApiVersion: Func&lt;int&gt;; CreateBuffer: Func&lt;long,ulong&gt;; CreateImage: Func&lt;int,int,int,int,int,ulong&gt;
     /// (width, height, layers, VkFormat, flags); CreateCompute: Func&lt;byte[],string,ulong&gt;;
     /// CreateRaster: Func&lt;byte[],string,byte[],string,int[],ulong&gt;; Destroy: Action&lt;ulong&gt;;
-    /// Record: Action&lt;byte[],byte[],byte[]&gt; (commands, bindings, blob); Readback: Action&lt;ulong,int,long,byte[]&gt;;
+    /// Record: Action&lt;byte[],byte[],byte[]&gt; (commands, bindings, blob);
+    /// RecordParts: Action&lt;byte[],int,byte[],int,byte[],int&gt;, the same with the bytes used of each array; Readback: Action&lt;ulong,int,long,byte[]&gt;;
     /// Stats: Func&lt;ulong[]&gt; {buffers, images, pipelines, bytes, frames, commands, dispatches, draws, rejected, builds, accels};
     /// RayQuery: Func&lt;bool&gt;; CreateAccel: Func&lt;bool,ulong&gt; (top level when true);
     /// Timing: Func&lt;double[]&gt; {GPU milliseconds of the latest completed tenant list, completed measurements}
@@ -123,6 +130,7 @@ public sealed partial class NativeBackend
             ["Timing"] = (Func<double[]>)(() => { var s = TenantStats(); return new[] { s.Timestamps && s.Measurements > 0 ? s.GpuMilliseconds : double.NaN, s.Measurements }; }),
             ["RayReconstruction"] = (Func<string, int>)TenantRayReconstruction,
             ["Record"] = (Action<byte[], byte[], byte[]>)TenantRecord,
+            ["RecordParts"] = (Action<byte[], int, byte[], int, byte[], int>)TenantRecordParts,
             ["Readback"] = (Action<ulong, int, long, byte[]>)TenantReadback,
             ["Stats"] = (Func<ulong[]>)(() => { var s = TenantStats(); return new[] { s.Buffers, s.Images, s.Pipelines, s.Bytes, s.Frames, s.Commands, s.Dispatches, s.Draws, s.Rejected, s.Builds, s.Accels }; }),
         };

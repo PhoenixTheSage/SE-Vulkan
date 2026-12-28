@@ -107,7 +107,7 @@ public sealed partial class Plugin : IPlugin
                 throw new InvalidOperationException("Baseline reload accepts only a marked private fixture save contained in this isolated GameData.");
         }
         int parsed;
-        if (int.TryParse(Environment.GetEnvironmentVariable("SE_VULKAN_CREATIVE_DURATION_SECONDS"), out parsed) && parsed >= 120 && parsed <= 600) duration = parsed;
+        if (int.TryParse(Environment.GetEnvironmentVariable("SE_VULKAN_CREATIVE_DURATION_SECONDS"), out parsed) && parsed >= 120 && parsed <= 1800) duration = parsed;
         transparencyMode=Environment.GetEnvironmentVariable("SE_VULKAN_TRANSPARENCY_FIXTURE")=="1";
         glassOverlapMode=Environment.GetEnvironmentVariable("SE_VULKAN_GLASS_OVERLAP_FIXTURE")=="1";
         meshInstanceFade=Environment.GetEnvironmentVariable("SE_VULKAN_MESH_INSTANCE_FADE")=="1";

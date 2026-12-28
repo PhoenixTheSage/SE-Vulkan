@@ -67,7 +67,12 @@ void tenant_sample_timing(){
 }
 void tenant_collect(uint64_t complete){
     tenant_sample_timing();
-    for(auto it=tenant.retired.begin();it!=tenant.retired.end();)if(it->completion<=complete){tenant_destroy_retired(*it);it=tenant.retired.erase(it);}else ++it;
+    // Entries are in completion order. A scene change can retire hundreds of small acceleration structures at once and
+    // each costs the driver tens of microseconds, so a frame destroys a share of them; a long backlog raises the share.
+    auto started=std::chrono::steady_clock::now();size_t done=0,least=1+tenant.retired.size()/64;
+    while(done<tenant.retired.size() && tenant.retired[done].completion<=complete && (done<least || std::chrono::steady_clock::now()-started<std::chrono::microseconds(200)))
+        tenant_destroy_retired(tenant.retired[done++]);
+    tenant.retired.erase(tenant.retired.begin(),tenant.retired.begin()+ptrdiff_t(done));
 }
 void cleanup_tenant(){
     for(auto& r:tenant.retired)tenant_destroy_retired(r);
@@ -383,7 +388,15 @@ VkDescriptorSet tenant_set(VkCommandBuffer cmd,const TenantPipeline& p,const Sev
     for(auto& w:writes)w.dstSet=set;vkUpdateDescriptorSets(device,uint32_t(writes.size()),writes.data(),0,nullptr);return set;
 }
 // Builds into the accel, growing its storage; scratch is per slot and serialized by the command barriers.
+struct TenantBuild{TenantAccel* accel{};VkAccelerationStructureGeometryKHR geometry{};uint32_t count{};};
 void tenant_build(VkCommandBuffer cmd,TenantAccel& a,const VkAccelerationStructureGeometryKHR& geometry,uint32_t count,uint32_t s){
+    std::vector<TenantBuild> one{{&a,geometry,count}};tenant_builds(cmd,one,s);
+}
+// Different accels, built side by side: each has its own part of the scratch buffer, so nothing between them waits.
+void tenant_builds(VkCommandBuffer cmd,std::vector<TenantBuild>& items,uint32_t s){
+    std::vector<VkAccelerationStructureBuildGeometryInfoKHR> infos;std::vector<VkAccelerationStructureBuildRangeInfoKHR> spans(items.size());
+    std::vector<const VkAccelerationStructureBuildRangeInfoKHR*> ranges;std::vector<VkDeviceSize> places;VkDeviceSize need=0;infos.reserve(items.size());
+    for(auto& item:items){auto& a=*item.accel;const auto& geometry=item.geometry;uint32_t count=item.count;
     VkAccelerationStructureBuildGeometryInfoKHR build{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
     build.type=a.top?VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR:VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;build.flags=VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
     build.mode=VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;build.geometryCount=1;build.pGeometries=&geometry;
@@ -396,12 +409,14 @@ void tenant_build(VkCommandBuffer cmd,TenantAccel& a,const VkAccelerationStructu
         VkAccelerationStructureCreateInfoKHR info{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};info.buffer=a.storage.handle;info.size=sizes.accelerationStructureSize;info.type=build.type;
         check(vkCreateAccelerationStructureKHR(device,&info,nullptr,&a.handle),"create tenant acceleration structure");a.size=sizes.accelerationStructureSize;
     }
-    auto& scratch=tenant.scratch[s];VkDeviceSize need=sizes.buildScratchSize+ray.scratch_alignment;
+    build.dstAccelerationStructure=a.handle;infos.push_back(build);places.push_back(need);
+    need+=(sizes.buildScratchSize+ray.scratch_alignment-1)&~VkDeviceSize(ray.scratch_alignment-1);}
+    auto& scratch=tenant.scratch[s];need+=ray.scratch_alignment;
     if(scratch.bytes<need){if(scratch.handle){TenantRetired r{};r.completion=tenant_retire_completion();r.buffer=scratch;tenant.retired.push_back(std::move(r));}
-        scratch=make_buffer(std::max<VkDeviceSize>(need,1ull<<20),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,false);}
-    build.dstAccelerationStructure=a.handle;build.scratchData.deviceAddress=(ray_address(scratch.handle)+ray.scratch_alignment-1)&~(ray.scratch_alignment-1);
-    VkAccelerationStructureBuildRangeInfoKHR range{count,0,0,0};const VkAccelerationStructureBuildRangeInfoKHR* ranges=&range;
-    vkCmdBuildAccelerationStructuresKHR(cmd,1,&build,&ranges);++tenant.stats.builds;
+        scratch=make_buffer(std::max<VkDeviceSize>(need+need/2,8ull<<20),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,false);}
+    const VkDeviceAddress base=(ray_address(scratch.handle)+ray.scratch_alignment-1)&~VkDeviceAddress(ray.scratch_alignment-1);
+    for(size_t i=0;i<items.size();++i){infos[i].scratchData.deviceAddress=base+places[i];spans[i].primitiveCount=items[i].count;ranges.push_back(&spans[i]);}
+    vkCmdBuildAccelerationStructuresKHR(cmd,uint32_t(infos.size()),infos.data(),ranges.data());tenant.stats.builds+=items.size();
 }
 // An empty TLAS answers unbound acceleration-structure bindings (every ray misses).
 VkAccelerationStructureKHR tenant_dummy_tlas(VkCommandBuffer cmd,uint32_t s){
@@ -436,6 +451,7 @@ void tenant_execute(VkCommandBuffer cmd){
     check(vmaFlushAllocation(allocator,stream.memory,0,used),"flush tenant stream");
     // The slot is fenced before re-recording, so its previous measurement is complete: read it before the reset.
     if(tenant.timing){tenant_sample_timing();tenant.timing_valid[s]=false;vkCmdResetQueryPool(cmd,tenant.timing,s*2,2);vkCmdWriteTimestamp2(cmd,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,tenant.timing,s*2);}
+    struct Written{uint64_t buffer,offset,bytes;};std::vector<Written> written;
     tenant_initialize(cmd);tenant_barrier(cmd);VkImageView hdr{};
     for(size_t i=0;i<tenant.commands.size();++i){const auto& c=tenant.commands[i];bool ok=true;
         if(c.op==1 || c.op==2){const auto& p=tenant.pipelines.at(c.pipeline);VkDescriptorSet set=tenant_set(cmd,p,c,offsets,hdr,s);ok=set!=VK_NULL_HANDLE;
@@ -456,7 +472,13 @@ void tenant_execute(VkCommandBuffer cmd){
             region.srcSubresource=region.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,src.layers};region.extent={src.width,src.height,1};
             vkCmdCopyImage(cmd,src.image.handle,VK_IMAGE_LAYOUT_GENERAL,dst.image.handle,VK_IMAGE_LAYOUT_GENERAL,1,&region);}
         else if(c.op==7){VkBufferCopy region{uploads[i],c.offset,c.bytes};vkCmdCopyBuffer(cmd,stream.handle,tenant.buffers.at(c.targets[0]).handle,1,&region);}
-        else if(c.op==9){VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};g.flags=VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR;
+        else if(c.op==9){
+            // The builds that follow join this one, up to a mesh that is built twice or 200,000 triangles.
+            std::vector<TenantBuild> batch;uint64_t triangles=0;size_t next=i;
+            for(;next<tenant.commands.size();++next){const auto& c=tenant.commands[next];if(c.op!=9)break;
+            auto* target=&tenant.accels.at(c.targets[0]);if(!batch.empty() && (triangles+c.x>200000 || batch.size()>=256))break;
+            if(std::any_of(batch.begin(),batch.end(),[&](const TenantBuild& b){return b.accel==target;}))break;
+            VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};g.flags=VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR;
             const auto& src=tenant.buffers.at(c.source);
             if(c.flags&1){g.geometryType=VK_GEOMETRY_TYPE_AABBS_KHR;g.geometry.aabbs={VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR};
                 g.geometry.aabbs.data.deviceAddress=ray_address(src.handle,c.offset);g.geometry.aabbs.stride=24;}
@@ -464,7 +486,8 @@ void tenant_execute(VkCommandBuffer cmd){
                 g.geometry.triangles.vertexFormat=VK_FORMAT_R32G32B32_SFLOAT;g.geometry.triangles.vertexData.deviceAddress=ray_address(src.handle);
                 g.geometry.triangles.vertexStride=c.value[0];g.geometry.triangles.maxVertex=c.value[1]-1;g.geometry.triangles.indexType=VK_INDEX_TYPE_UINT32;
                 g.geometry.triangles.indexData.deviceAddress=ray_address(tenant.buffers.at(c.targets[1]).handle,c.offset);}
-            tenant_build(cmd,tenant.accels.at(c.targets[0]),g,c.x,s);}
+            triangles+=c.x;batch.push_back({target,g,c.x});}
+            tenant_builds(cmd,batch,s);tenant.stats.commands+=next-i-1;i=next-1;}
         else if(c.op==10){
             // BLAS ids become addresses when the TLAS command runs, after this list's earlier BLAS builds created them.
             // A BLAS never built is an inactive instance (reference 0). Host writes before submission need only a flush.
@@ -486,7 +509,13 @@ void tenant_execute(VkCommandBuffer cmd){
             if(wide!=denoiser.directory){denoiser.directory=wide;denoiser.failed=false;denoiser.result=0;}
             ngx_denoiser_ready();}
         if(!ok)++tenant.stats.rejected;
-        ++tenant.stats.commands;tenant_barrier(cmd);}
+        ++tenant.stats.commands;
+        // Uploads to different places need no order among themselves.
+        if(c.op==7){written.push_back({c.targets[0],c.offset,c.bytes});
+            if(i+1<tenant.commands.size() && tenant.commands[i+1].op==7 && written.size()<128){const auto& n=tenant.commands[i+1];
+                if(std::none_of(written.begin(),written.end(),[&](const Written& w){return w.buffer==n.targets[0] && n.offset<w.offset+w.bytes && w.offset<n.offset+n.bytes;}))continue;}
+            written.clear();}
+        tenant_barrier(cmd);}
     if(tenant.timing){vkCmdWriteTimestamp2(cmd,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,tenant.timing,s*2+1);tenant.timing_valid[s]=true;}
     ++tenant.stats.frames;tenant_end_frame();
 }

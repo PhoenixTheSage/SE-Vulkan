@@ -85,6 +85,10 @@ public static class GuestBridge
     /// {image id, camera-relative row-major world-to-clip, resolution, status}. Ask every frame; it stops soon after.
     /// </summary>
     public static bool RequestFarSun(){if(!Scene.VulkanScene.FarSunEnabled)return false;scene?.RequestFarSun();return scene!=null||RayCaptureOverride!=null;}
+    /// <summary>How far from the camera ray tenants need the ray scene, in meters. Returns the distance it will be complete to.</summary>
+    public static float SetRayRange(float meters)=>scene?.SetRayRange(meters)??0;
+    /// <summary>Whether every ray tenant reads instance rows only inside its callback; the capture then writes later frames into them.</summary>
+    public static bool SetRayRowReuse(bool allowed){scene?.SetRayRowReuse(allowed);return allowed&&scene!=null;}
     /// <summary>
     /// Tenant compute session for RayScene v1 frames (frame[7][1], where DX11 passes the device context):
     /// named BCL delegates over sevk_tenant_*. Null without a renderer.

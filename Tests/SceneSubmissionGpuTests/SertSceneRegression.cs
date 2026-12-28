@@ -13,6 +13,7 @@ partial class Program
     static int SertSceneRegression(NativeBackend backend,VulkanScene scene,string content,string output,Action<bool,string> check)
     {
         int checks=0;void Check(bool ok,string text){check(ok,text);checks++;}
+        VulkanScene.RayInlineVertices=long.MaxValue;
         var sert=Assembly.LoadFrom(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../../../../SE-RT/ClientPlugin/bin/Release/net10.0/SERT.dll")));
         string assets=Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,"../../../../../../SE-RT/Assets")),shaders=Path.Combine(content,"Shaders");
         // The compile Anomaly's RayScene.CompileShader performs on Vulkan: game shaders as the first include root.
@@ -36,6 +37,7 @@ partial class Program
         float[] Row(MatrixD m)=>new[]{(float)m.M11,(float)m.M12,(float)m.M13,(float)m.M14,(float)m.M21,(float)m.M22,(float)m.M23,(float)m.M24,(float)m.M31,(float)m.M32,(float)m.M33,(float)m.M34,(float)m.M41,(float)m.M42,(float)m.M43,(float)m.M44};
         // Distant sun: Build collects the map's casters, the ray scene hands it over, Anomaly's DeliverVulkan wraps it.
         bool farSun=false;int farMaps=0;using var voxels=new VulkanVoxels(backend,scene.TextureCache);const BindingFlags hidden=BindingFlags.Instance|BindingFlags.NonPublic|BindingFlags.Public;
+        float traceScale=1;
         byte[] Frame(bool trace)
         {
             backend.BeginPacketCollection();scene.SetCamera(Vector3D.Zero,MyTimeSpan.Zero,1f/60);scene.Draw(backend);
@@ -50,7 +52,7 @@ partial class Program
                         Row(projection),Row(projection),Array.Empty<object[]>(),c[3],c[4],null!};
                     if(farSun&&typeof(VulkanScene).GetMethod("FarSunProduct",hidden)!.Invoke(scene,null) is object[] map){frame[15]=new object[]{1,index,map[0],map[1],double.NaN,0L,map[3],1};farMaps++;}
                     geometry??=assembler.GetMethod("Build")!.Invoke(null,new object[]{frame})!;
-                    rendered=(bool)softwareType.GetMethod("Render")!.Invoke(software,new object[]{frame,geometry,1f,1f})!;
+                    rendered=(bool)softwareType.GetMethod("Render")!.Invoke(software,new object[]{frame,geometry,traceScale,1f})!;
                 }
             }finally{backend.EndFrame();}
             return backend.Readback(64,64);
@@ -116,6 +118,18 @@ partial class Program
                     Check(running.StartsWith(name,StringComparison.Ordinal)&&rendered&&backend.TenantStats().Rejected==0,name+" runs with no rejected commands ("+view+")");
                     Check(Math.Abs(mean-reference)<=Math.Max(3,reference*.12),name+" keeps the "+view+" energy of the built-in filter");
                 }
+            }
+            // Automatic resolution: the next size is made over several frames while the last one keeps drawing.
+            bool Resizing()=>(bool)softwareType.GetProperty("Resizing")!.GetValue(software)!;int TraceWidth()=>(int)softwareType.GetField("width",BindingFlags.Instance|BindingFlags.NonPublic)!.GetValue(software)!;
+            foreach(string choice in new[]{"BuiltIn","Nrd","RayReconstruction"}){
+                double before=Mean(Settle(choice,"Lighting"));traceScale=.75f;int waited=0;double least=double.MaxValue;
+                do{least=Math.Min(least,Mean(Frame(true)));waited++;}while(Resizing()&&waited<200);
+                Console.WriteLine("SERT step to 3/4 size, "+choice+": "+waited+" frames, mean "+before.ToString("F2")+" least "+least.ToString("F2"));
+                Check(waited<200&&TraceWidth()==48&&rendered&&backend.TenantStats().Rejected==0&&least>before*.7,"a smaller trace size arrives while every frame stays lit ("+choice+")");
+                traceScale=.6f;for(int i=0;i<200&&(i==0||Resizing());i++)Frame(true);int smaller=TraceWidth();bool kept=rendered&&Running().StartsWith(choice=="BuiltIn"?"built-in":choice=="Nrd"?"NVIDIA NRD":"NVIDIA DLSS",StringComparison.Ordinal);traceScale=.75f;for(int i=0;i<200&&(i==0||Resizing());i++)Frame(true);
+                Console.WriteLine("SERT smaller size, "+choice+": width "+TraceWidth()+" rendered "+rendered+" rejected "+backend.TenantStats().Rejected+" "+Running()+" / "+softwareType.GetProperty("Status")!.GetValue(software));
+                Check(smaller==39&&kept&&TraceWidth()==48&&rendered&&backend.TenantStats().Rejected==0,"smaller and larger again keeps the denoiser running ("+choice+")");
+                traceScale=1;for(int i=0;i<200&&(i==0||Resizing());i++)Frame(true);Check(TraceWidth()==64&&rendered&&backend.TenantStats().Rejected==0,"and back to the full size ("+choice+")");
             }
         }finally{softwareType.GetMethod("Dispose")!.Invoke(software,null);compiler.Dispose();}
         return checks;

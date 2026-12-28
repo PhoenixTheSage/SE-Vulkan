@@ -128,6 +128,7 @@ public sealed partial class Plugin
         sertWatch.Beat(); sertWatch.Sample(!sertProfile || sertCosts || sertView >= 0 ? null : sertStage == 1 ? "native" : sertStage == 3 && seconds > sertNext - 8 ? "sert" : null); if (completed) sertWatch.Stop();
 #endif
         if (seconds >= sertSampled) { sertSampled = seconds + 1; File.AppendAllText(Path.Combine(reports, "sert-world.txt"), "=== " + seconds.ToString("F1") + " stage " + sertStage + (sertSweep ? " body " + bodyStep + (sweepNoBody ? " absent" : "") : "") + " frames " + SertFrames() + "\n" + SertReport() + "\n\n"); }
+        if (sertFlight) { StepSertFlight(seconds); return; }
         if (sertSun) { StepSertSun(seconds); return; }
         if (sertCosts) { MeasureSertPasses(seconds); return; }
         if (sertDenoisers) { CompareSertDenoisers(seconds); return; }

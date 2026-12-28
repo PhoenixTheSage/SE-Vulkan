@@ -746,7 +746,7 @@ SEVK_API int32_t SEVK_CALL sevk_readback_hdr(void* ctx, void* rgba16f, uint64_t 
  * 10 build TLAS targets[0] from x 80-byte blob records {VkTransformMatrixKHR rows, custom index, mask, flags, pad, BLAS id, 0},
  * 11 DLSS Ray Reconstruction: bindings 0-7 are tenant images {HDR color, output, linear depth, motion (previous minus current),
  *   diffuse albedo, specular albedo, normal with linear roughness in w, specular hit distance}; the output may be larger than the inputs.
- *   blob: 40 floats {jitter xy, motion scale to input pixels xy, world-to-view, view-to-clip (row vectors), reset, 0, 0, 0},
+ *   blob: 40 floats {jitter xy, motion scale to input pixels xy, world-to-view, view-to-clip (row vectors), reset, other width, other height, 0},
  * 12 names the folder that holds the Ray Reconstruction library (UTF-8 blob, empty = none) and brings it up; features bit2 or bit3 answers.
  * Binding kinds: 0 null (zero dummy), 1 tenant image (sampled or storage per shader), 2 tenant buffer,
  * 3 uniform from blob (blob_offset as offset, bytes), 4 renderer image id (guest sentinels), 5 world texture id,
