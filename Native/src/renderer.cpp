@@ -2424,7 +2424,8 @@ struct Renderer {uint32_t recipe_generation=1;
         Buffer staging = make_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true); Texture texture{};
         try {
             std::memcpy(staging.mapped, data, static_cast<size_t>(bytes)); check(vmaFlushAllocation(allocator, staging.memory, 0, bytes), "flush texture staging");
-            texture.image = make_image(width, height, selected, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT,mip_count);
+            // Transfer source: build_compressed_voxel_array copies block-compressed layers straight from these images.
+            texture.image = make_image(width, height, selected, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT,mip_count);
             if(width>32&&height>32&&mip_count>1){
                 VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
                 view.image=texture.image.handle;view.viewType=VK_IMAGE_VIEW_TYPE_2D;view.format=selected;
