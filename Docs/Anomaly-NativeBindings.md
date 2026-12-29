@@ -1014,6 +1014,10 @@ The `--debug-lines-only` lane passes 31 checks with zero validation errors.
   request with an HDR tenant's paper white set, `HdrScreenshot` writes the ZIP
   half-float EXR and a paper-white SDR PNG, ported from HdrRender's ExrWriter
   and SaveSdr.
+- **`sevk_request_picture`** copies the next frame's world without the HUD, or
+  its enlarged world. While `sevk_set_picture_scale` is above 0, worlds resolve
+  at that multiple of the output size and DLSS, FSR and upscalers registered with
+  `sevk_register_upscaler` are not called; guest passes see the larger extent.
 
 The HDR lane passes 42 checks. These cover the display-info shape, the
 low-latency round trip, refusal of HDR readback on a non-FP16 target, the

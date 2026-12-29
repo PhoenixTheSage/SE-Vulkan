@@ -296,7 +296,10 @@ bool display_tenant(){
 }
 static bool post_storage_fp16(const PostStage& stage){return stage.storage_format==SpvImageFormatUnknown||stage.storage_format==SpvImageFormatRgba16f;}
 void render_postprocess(VkCommandBuffer cmd,WorldSlot& slot){
-    guest_replay(cmd,4);if(!(post.config.flags&1)){guest_replay(cmd,5);return;}auto flags=post.config.flags;auto& exposure=post.exposure[post.exposure_index];
+    guest_replay(cmd,4);if(!(post.config.flags&1)){guest_replay(cmd,5);return;}auto flags=post.config.flags;
+    // An enlarged picture stands in for the upscaled screen: that has no lens pass, and FXAA replaces the upscaler's edge smoothing.
+    if(picture_enlarging()&&upscaler_requested())flags=(flags|32u)&~256u;
+    auto& exposure=post.exposure[post.exposure_index];
     if(flags&2){post_pass(cmd,slot,1,post.half,{world.hdr.view});post_buffer_barrier(cmd,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,VK_ACCESS_2_MEMORY_READ_BIT|VK_ACCESS_2_MEMORY_WRITE_BIT,VK_PIPELINE_STAGE_2_TRANSFER_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);vkCmdFillBuffer(cmd,post.histogram.handle,0,256,0);post_buffer_barrier(cmd,VK_PIPELINE_STAGE_2_TRANSFER_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_STORAGE_READ_BIT|VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
         uint32_t id=flags&1024?4:3;post_note_execution(id);auto& s=post.stages[id];auto set=post_set(slot,id,post.half,{post.half.image.view,world.gbuffer[3].view});vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,s.pipeline);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,s.pipeline_layout,0,1,&set,0,nullptr);vkCmdDispatch(cmd,(post.half.width+15)/16,(post.half.height+15)/16,1);++post.stats.histogram_dispatches;post_buffer_barrier(cmd,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
         auto& next=post.exposure[post.exposure_index^1];post_pass(cmd,slot,2,next,{VK_NULL_HANDLE,exposure.image.view});post.exposure_index^=1;

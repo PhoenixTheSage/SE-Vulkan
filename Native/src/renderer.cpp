@@ -1397,7 +1397,7 @@ struct Renderer {uint32_t recipe_generation=1;
         snapshot_published.store(true,std::memory_order_release);
     }
     // The fraction an active upscaler imposes (what ngx_apply_scale and fsr_apply_scale set), or none.
-    static std::optional<float> upscaler_fraction(){{auto& n=ngx_request();std::lock_guard l(n.mu);if(n.enabled&&!n.directory.empty())return std::clamp(ngx_scale(n.mode),.25f,1.f);}{auto& f=fsr_request();std::lock_guard l(f.mu);if(f.enabled&&!f.directory.empty())return std::clamp(fsr_scale(f.mode),.25f,1.f);}return upscaler_external_fraction();}
+    static std::optional<float> upscaler_fraction(){if(picture_enlarging())return picture_scale().load(std::memory_order_acquire);{auto& n=ngx_request();std::lock_guard l(n.mu);if(n.enabled&&!n.directory.empty())return std::clamp(ngx_scale(n.mode),.25f,1.f);}{auto& f=fsr_request();std::lock_guard l(f.mu);if(f.enabled&&!f.directory.empty())return std::clamp(fsr_scale(f.mode),.25f,1.f);}return upscaler_external_fraction();}
     static bool upscaler_requested(){{auto& n=ngx_request();std::lock_guard l(n.mu);if(n.enabled&&!n.directory.empty())return true;}{auto& f=fsr_request();std::lock_guard l(f.mu);if(f.enabled&&!f.directory.empty())return true;}return upscaler_external_fraction().has_value();}
     // Ordinary calls: recording finished, then deferred calls in issue order.
     void await_recording(std::unique_lock<std::mutex>& lock){wait_record(lock,[&]{return !record_pending&&!record_running;});if(record_failed){record_failed=false;throw std::runtime_error(record_error);}}
@@ -2913,6 +2913,8 @@ struct Renderer {uint32_t recipe_generation=1;
         if(!opaque_stock.ready)prepare_opaque_reference(slot.command);
         record_opaque_reference_depths(slot.command);
         extent = output_extent;
+        bool picture_taken=false;
+        if(capture_requested&&picture.kind==SEVK_PICTURE_ENLARGED)picture_taken=picture_copy_enlarged(slot.command,world.slots[slot_index]);
         // Guest passes own dynamic-rendering scopes. AfterUpscale must finish
         // before the swapchain scope used by composition and sprites begins.
         ensure_frame_image();
@@ -2926,15 +2928,22 @@ struct Renderer {uint32_t recipe_generation=1;
         frame_mark("meshes");for(const auto& draw:frame_meshes) emit_mesh(draw);
         frame_mark("debug lines");emit_lines(slot.command);
         if(world.current().queued && has_output_billboards()){prepare_output_billboard_depth(slot.command);begin_main_rendering(*static_cast<SevkFrameInfo*>(slot.uniform.mapped),true);render_output_billboards(slot.command,world.slots[slot_index]);}
+        if(capture_requested&&picture.kind==SEVK_PICTURE_WORLD){
+            if(!readback_supported) throw std::runtime_error("surface does not support transfer-source capture");
+            vkCmdEndRendering(slot.command);
+            picture_copy(slot.command,frame_decoupled?decoupled.output[slot_index].handle:swapchain?swap_images[image_index]:offscreen.handle,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,extent.width,extent.height,color_format==VK_FORMAT_R16G16B16A16_SFLOAT?8:4);
+            begin_main_rendering(*static_cast<SevkFrameInfo*>(slot.uniform.mapped),true);picture_taken=true;
+        }
         performance.compose_us=perf_take();frame_mark("sprites");emit_sprites(slot.command,output_extent,frame_sprites.data(),static_cast<uint32_t>(frame_sprites.size()),sprite_pipeline,additive_pipeline,sprite_premul_pipeline,sprite_premul_additive_pipeline,sprite_w?float(sprite_w):float(output_extent.width),sprite_h?float(sprite_h):float(output_extent.height),true);
         vkCmdEndRendering(slot.command);
         if(display_state.generated_index!=UINT32_MAX){frame_mark("generated frame");auto generated_output=reflex_output;generated_output.ordinal=UINT64_MAX;sevk_reflex::MarkerRegion generated_record(reflex,generated_output,8,9);record_generated_color(slot.command,display_state.generated_index);}
         }
         performance.sprite_us=perf_take();
-        if(capture_requested&&target_ready) {
+        if(capture_requested&&target_ready&&!picture.kind) {
             if(!readback_supported) throw std::runtime_error("surface does not support transfer-source capture");
             wait(capture_completion);
-            if(!capture.handle) capture=make_buffer(uint64_t(extent.width)*extent.height*(color_format==VK_FORMAT_R16G16B16A16_SFLOAT?8:4),VK_BUFFER_USAGE_TRANSFER_DST_BIT,true);
+            const uint64_t capture_bytes=uint64_t(extent.width)*extent.height*(color_format==VK_FORMAT_R16G16B16A16_SFLOAT?8:4);if(capture.handle&&capture.bytes!=capture_bytes)destroy_buffer(capture);
+            if(!capture.handle) capture=make_buffer(capture_bytes,VK_BUFFER_USAGE_TRANSFER_DST_BIT,true);
             VkImage image=frame_decoupled?decoupled.output[slot_index].handle:swapchain?swap_images[image_index]:offscreen.handle;
             barrier(slot.command,image,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_ASPECT_COLOR_BIT,
                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,VK_PIPELINE_STAGE_2_TRANSFER_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
@@ -3013,7 +3022,7 @@ struct Renderer {uint32_t recipe_generation=1;
                 return submitted;};}tail("tail submit us");if(tl_pipelined){tl_us[2]+=tl_since(acquired_at);++tl_frames;}tl_submit[slot_index]=std::chrono::steady_clock::now();tl_post_at=tl_submit[slot_index];
         performance.submit_us=perf_take();
         check_gpu(result, "submit rendered frame"); if(upload_wait)upload_fence=0; if(!async_frame)++accepted_direct_frames; ++stats.submitted_frames;critical_finish.submitted=true;
-        if(capture_requested) {capture_completion=slot.completion;capture_valid=true;capture_requested=false;}
+        if(capture_requested) {if(!picture.kind||picture_taken){capture_completion=slot.completion;capture_valid=true;}else capture_valid=false;capture_requested=false;}
         depth_initialized = true; if(target_ready){last_image_valid = true; last_image_index = image_index;}
         if (frame_decoupled&&target_ready) {
             std::function<PresentResult()> present_task;
@@ -3091,7 +3100,7 @@ struct Renderer {uint32_t recipe_generation=1;
     void readback(void* data, uint64_t bytes) {
         if (recording || !last_image_valid || !readback_supported || !data || bytes != uint64_t(extent.width) * extent.height * 4)
             throw std::runtime_error("readback requires a completed frame and exact RGBA8 buffer for "+std::to_string(extent.width)+"x"+std::to_string(extent.height));
-        if(capture_valid) {
+        if(capture_valid&&!picture.kind) {
             wait(capture_completion);check(vmaInvalidateAllocation(allocator,capture.memory,0,capture.bytes),"invalidate presentation capture");
             if(color_format==VK_FORMAT_R16G16B16A16_SFLOAT)sevk::capture_scrgb_rgba8(static_cast<const uint16_t*>(capture.mapped),static_cast<uint8_t*>(data),bytes/4);
             else std::memcpy(data,capture.mapped,static_cast<size_t>(bytes));
@@ -3125,6 +3134,7 @@ struct Renderer {uint32_t recipe_generation=1;
     #include "display.inc"
     #include "jitter.inc"
     #include "display_info.inc"
+    #include "picture.inc"
     #include "ngx.inc"
     #include "fsr.inc"
     #include "upscaler.inc"
@@ -3575,7 +3585,18 @@ int32_t SEVK_CALL sevk_get_stats(void* context, SevkStats* stats) {
     return call(context,[&](Renderer& renderer){renderer.collect();return copy(renderer);});
 }
 int32_t SEVK_CALL sevk_readback(void* context, void* rgba8, uint64_t bytes) { return call(context, [&](Renderer& r) { r.readback(rgba8,bytes); return 0; }); }
-int32_t SEVK_CALL sevk_request_readback(void* context) {return call(context,[&](Renderer& r) {if(!r.readback_supported) throw std::runtime_error("capture unsupported by presentation surface");r.capture_requested=true;return 0;});}
+int32_t SEVK_CALL sevk_request_readback(void* context) {return call(context,[&](Renderer& r) {if(!r.readback_supported) throw std::runtime_error("capture unsupported by presentation surface");r.picture.kind=0;r.capture_requested=true;return 0;});}
+int32_t SEVK_CALL sevk_request_picture(void* context,uint32_t kind) {return call(context,[&](Renderer& r) {if(kind!=SEVK_PICTURE_WORLD&&kind!=SEVK_PICTURE_ENLARGED) throw std::runtime_error("unknown picture kind");
+    if(kind==SEVK_PICTURE_WORLD&&!r.readback_supported) throw std::runtime_error("capture unsupported by presentation surface");r.picture={};r.picture.kind=kind;r.capture_requested=true;return 0;});}
+int32_t SEVK_CALL sevk_get_picture(void* context,uint32_t* width,uint32_t* height,uint32_t* pixel_bytes) {if(!width||!height||!pixel_bytes)return -1;return call(context,[&](Renderer& r) {
+    const bool ready=r.capture_valid&&r.picture.kind;*width=ready?r.picture.width:0;*height=ready?r.picture.height:0;*pixel_bytes=ready?r.picture.pixel_bytes:0;return 0;});}
+int32_t SEVK_CALL sevk_read_picture(void* context,void* pixels,uint64_t bytes) {return call(context,[&](Renderer& r) {r.picture_read(pixels,bytes);return 0;});}
+int32_t SEVK_CALL sevk_set_picture_scale(void* context,float scale,float* applied) {if(!applied||!std::isfinite(scale))return -1;return call(context,[&](Renderer& r) {
+    if(r.recording) throw std::runtime_error("picture scale cannot change during recording");
+    const bool was=Renderer::picture_enlarging();*applied=r.picture_fit(scale);const bool now=*applied>0;
+    Renderer::picture_scale().store(*applied,std::memory_order_release);
+    if(now&&!was)r.ngx_picture_begin();
+    if(was&&!now){r.render_fraction=1;r.ngx_picture_end();}return 0;});}
 void SEVK_CALL sevk_destroy(void* context) { if (active_context == context) active_context = nullptr; if(context){auto* r=static_cast<Renderer*>(context);r->record_stage.wait();
     // SE_VULKAN_PIPELINE_REPORT=<file>: pipelined frames, cascade-mask prediction misses and waits,
     // plus native pass packing joins that blocked, split into render thread and recording worker.

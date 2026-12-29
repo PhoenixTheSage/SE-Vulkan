@@ -120,7 +120,7 @@ static float fsr_scale(uint32_t mode) {
 }
 
 void fsr_apply_scale() {
-    if (ngx_active()) return;
+    if (picture_enlarging() || ngx_active()) return;
     auto& request = fsr_request();
     std::lock_guard<std::mutex> lock(request.mu);
     if (!request.enabled || request.directory.empty()) return;
@@ -131,6 +131,7 @@ void fsr_apply_scale() {
 }
 
 bool fsr_active() {
+    if (picture_enlarging()) return false;
     auto& request = fsr_request();
     std::lock_guard<std::mutex> lock(request.mu);
     return request.enabled && !request.directory.empty();

@@ -24,12 +24,11 @@ using VRageRender.Profiler;
 namespace ClientPlugin.Rendering;
 
 /// <summary>Owns the Vulkan render thread while preserving VRage's pooled frame protocol.</summary>
-public sealed class MyVulkanRender : IMyRender
+public sealed partial class MyVulkanRender : IMyRender
 {
     // Environment-backed scheduling fields must be read after startup settings.
     static MyVulkanRender() { }
     private sealed class Generated { public int Width, Height; public byte[] Pixels; public ulong Handle; public bool MipMaps, Mask; }
-    private sealed class Capture { public string Path; public bool Notify, IgnoreSprites; public Vector2 Scale; }
     private readonly MyNullRenderProfiler profiler = new();
     private readonly VulkanRenderStats renderStats = new();
     private readonly NativeProbe probe;
@@ -37,7 +36,6 @@ public sealed class MyVulkanRender : IMyRender
     private readonly Action<MyUpdateFrame> returnPreFrame;
     private readonly HashSet<MyRenderMessageEnum> pendingWarnings = new();
     private readonly Dictionary<string, Generated> generated = new(StringComparer.Ordinal);
-    private readonly Queue<Capture> captures = new();
     private NativeBackend backend;
     private VulkanWindowHost host;
     private VulkanScene scene;
@@ -375,7 +373,7 @@ public sealed class MyVulkanRender : IMyRender
                     Handoff(frame);
                     // Once a second, with Build joined: its native reads may wait for the recording in flight.
                     SampleDiagnostics();
-                    if(captures.Count>0){JoinLaunch();presentHere=true;PublishVisible(publishedVisible);backend.BeginUploads();uploadsOpen=true;BuildFrame(frame);reflexFrame?.Produced();return;}
+                    if(captures.Count>0){JoinLaunch();presentHere=true;PublishVisible(publishedVisible);PrepareCaptures(frame.DrawScene);backend.BeginUploads();uploadsOpen=true;BuildFrame(frame);reflexFrame?.Produced();return;}
                     var laps=FrameProfiler.Current;FrameProfiler.Detach();
                     var cpuSequence=RendererCpuProfiler.ReserveWorker();
                     buildThread.Launch(()=>BuildOnThread(frame,laps,cpuSequence));
@@ -436,6 +434,7 @@ public sealed class MyVulkanRender : IMyRender
             catch{EndOpenUploads();throw;}
             if(frame==null){EndOpenUploads();return;}
             Handoff(frame);
+            if(captures.Count>0)PrepareCaptures(frame.DrawScene);
             BuildFrame(frame);
             PublishVisible(frameVisible);
             reflexFrame?.Produced();
@@ -753,7 +752,7 @@ public sealed class MyVulkanRender : IMyRender
     {
         if (!frameOpen) { ReleaseGuestFrames();FrameProfiler.Commit(Sandbox.MySandboxGame.IsPaused, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0); return; }
         using var reflexOutput=backend.BindReflexOutput(openReflexOutput);
-        if (renderThread && captures.Count > 0) backend.RequestReadback();
+        if (renderThread && captures.Count > 0) RequestCapture();
         FrameProfiler.Lap(FrameProfiler.Section.Host);
         long nativeStart = System.Diagnostics.Stopwatch.GetTimestamp();
         GuestBridge.Bind(backend, scene);
@@ -1054,30 +1053,6 @@ public sealed class MyVulkanRender : IMyRender
         if (!mask) { if (bytes.Length != result.Length) throw new InvalidDataException("Generated RGBA byte count mismatch."); Buffer.BlockCopy(bytes, 0, result, 0, result.Length); }
         else { if (bytes.Length != width * height) throw new InvalidDataException("Generated alpha byte count mismatch."); for (int i = 0; i < bytes.Length; i++) { result[i * 4] = result[i * 4 + 1] = result[i * 4 + 2] = 255; result[i * 4 + 3] = bytes[i]; } }
         return result;
-    }
-    private void CompleteCaptures()
-    {
-        while (captures.Count > 0)
-        {
-            var capture = captures.Dequeue(); bool success = false;
-            try
-            {
-                if (capture.IgnoreSprites || (capture.Scale != Vector2.One && capture.Scale != Vector2.Zero)) throw new NotSupportedException("Scaled and world-only capture are pending; use a native-size full-frame PNG.");
-                string path = capture.Path;
-                if (string.IsNullOrEmpty(path)) path = Path.Combine(MyFileSystem.UserDataPath, "Screenshots", "Vulkan-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmssfff") + ".png");
-                var extent = backend.GetStats();
-                int width = (int)extent.Width, height = (int)extent.Height; float paperWhite = GuestBridge.HdrScreenshotPaperWhite;
-                // HdrRender's DX11 behaviour: a PNG request on an HDR display keeps the original as EXR beside a paper-white SDR PNG.
-                if (paperWhite > 0 && backend.GetDisplayInfo().HdrActive != 0 && string.Equals(Path.GetExtension(path), ".png", StringComparison.OrdinalIgnoreCase))
-                    HdrScreenshot.Save(path, width, height, backend.ReadbackHdr(width, height), paperWhite);
-                else PngWriter.Save(path, width, height, backend.Readback(width, height));
-                capture.Path = path; success = true;
-                VulkanDiagnostics.Set("Screenshot readback", SubsystemState.Active, "Native image copied to PNG on explicit request.", extent.SubmittedFrames);
-            }
-            catch (Exception error) { VulkanDiagnostics.Failure("Screenshot: " + error.Message); }
-            var response = MyRenderProxy.MessagePool.Get<MyRenderMessageScreenshotTaken>(MyRenderMessageEnum.ScreenshotTaken);
-            response.Success = success; response.Filename = capture.Path; response.ShowNotification = capture.Notify; EnqueueOutputMessage(response);
-        }
     }
     private void PublishScreenSize(int width, int height)
     {

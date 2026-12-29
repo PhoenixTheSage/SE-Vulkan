@@ -176,6 +176,16 @@ SEVK_API int32_t SEVK_CALL sevk_remove_resource(void* context, uint32_t kind, ui
 SEVK_API int32_t SEVK_CALL sevk_get_stats(void* context, SevkStats* stats);
 SEVK_API int32_t SEVK_CALL sevk_request_readback(void* context);
 SEVK_API int32_t SEVK_CALL sevk_readback(void* context, void* rgba8, uint64_t bytes);
+/* Pictures of the next frame other than the window image. WORLD: the window image before the HUD sprites. ENLARGED: the
+ * post-processed world of a frame rendered above the output size. sevk_get_picture gives 0x0 when the frame had none;
+ * pixels are RGBA8 (display encoded) or, 8 bytes each, RGBA16F scRGB. */
+enum SevkPictureKind { SEVK_PICTURE_WORLD=1, SEVK_PICTURE_ENLARGED=2 };
+SEVK_API int32_t SEVK_CALL sevk_request_picture(void* context, uint32_t kind);
+SEVK_API int32_t SEVK_CALL sevk_get_picture(void* context, uint32_t* width, uint32_t* height, uint32_t* pixel_bytes);
+SEVK_API int32_t SEVK_CALL sevk_read_picture(void* context, void* pixels, uint64_t bytes);
+/* Between frames: following worlds resolve at scale times the output size, without upscalers. applied is the largest
+ * scale that memory and image limits allow, 0 when none above 1 does. scale 0 returns to normal rendering. */
+SEVK_API int32_t SEVK_CALL sevk_set_picture_scale(void* context, float scale, float* applied);
 SEVK_API void SEVK_CALL sevk_destroy(void* context);
 SEVK_API const char* SEVK_CALL sevk_last_error(void* context);
 /* Independent stock pass, between main frames. Inputs are consumed before

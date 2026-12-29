@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Fix the motion of asteroids and planet ground while the camera moves: it held the camera's turning and not its movement, on Vulkan only. DLSS, FSR, Ray Reconstruction and every other effect that uses last frame's picture smeared rock or dropped its history while walking or flying.
+- Save thumbnails, blueprint pictures and enlarged screenshots work on Vulkan; the renderer refused all three. Thumbnails and blueprint pictures leave out the HUD and are written as JPEG when the game asks for it. A 2x, 4x or 8x screenshot draws the world at that size, without DLSS or FSR and, as on DX11, without the HUD; the game stands almost still for a moment while it settles. If the size does not fit in graphics memory, the largest that fits is saved.
 
 ## 1.13.0 — 2026-12-28
 

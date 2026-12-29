@@ -399,6 +399,20 @@ int main(int argc, char** argv) {
         SevkSprite gray_lcd=sprite;gray_lcd.texture_id=5;
         ok(sevk_begin_frame(context,&frame),context);ok(sevk_draw_sprites(context,&gray_lcd,1),context);ok(sevk_end_frame(context),context);ok(sevk_readback(context,pixels.data(),pixels.size()),context);
         require(pixel(10,10,0)>=136 && pixel(10,10,0)<=139,"sRGB offscreen LCD preserves linear midgray without double encoding");
+        {   // The world picture is copied before the sprites; the window image after it keeps them.
+            const auto with_hud=pixels;std::vector<uint8_t> world(pixels.size());uint32_t w=0,h=0,size=0;
+            ok(sevk_begin_frame(context,&frame),context);ok(sevk_draw_sprites(context,&gray_lcd,1),context);ok(sevk_request_picture(context,SEVK_PICTURE_WORLD),context);ok(sevk_end_frame(context),context);
+            ok(sevk_get_picture(context,&w,&h,&size),context);require(uint64_t(w)*h*size==world.size()&&size==4,"world picture has the output size");
+            ok(sevk_read_picture(context,world.data(),world.size()),context);ok(sevk_readback(context,pixels.data(),pixels.size()),context);
+            require(pixels==with_hud,"a world picture leaves the window image as it was");
+            const auto at=(10*w+10)*4;require(world[at]!=pixels[at]&&world[at+3]==255,"world picture has no HUD sprite and is opaque");
+            // No world is queued here, so nothing can be drawn larger.
+            float applied=-1;ok(sevk_set_picture_scale(context,2,&applied),context);require(applied==2,"a small enlarged picture fits");
+            ok(sevk_begin_frame(context,&frame),context);ok(sevk_request_picture(context,SEVK_PICTURE_ENLARGED),context);ok(sevk_end_frame(context),context);
+            ok(sevk_get_picture(context,&w,&h,&size),context);require(w==0&&h==0,"a frame without a world gives no enlarged picture");
+            ok(sevk_set_picture_scale(context,1e6f,&applied),context);require(applied>1&&applied<=16384,"an oversized request is cut to what fits");
+            ok(sevk_set_picture_scale(context,0,&applied),context);require(applied==0,"normal size returns");
+        }
         const uint8_t alpha_texel[]={255,0,0,128}, premul_texel[]={188,0,0,128};
         ok(sevk_upload_texture(context,7,1,1,0,1,alpha_texel,sizeof(alpha_texel)),context);
         ok(sevk_upload_texture(context,8,1,1,0,1,premul_texel,sizeof(premul_texel)),context);
@@ -446,7 +460,7 @@ int main(int argc, char** argv) {
         SevkStats stats{}; stats.size = sizeof(stats); ok(sevk_get_stats(context,&stats),context);
         std::cout << "Submitted " << stats.submitted_frames << " frames, mesh " << stats.mesh_draws << ", sprite " << stats.sprite_draws << ", validation errors " << stats.validation_errors << '\n';
         if (stats.validation_errors) std::cerr << stats.detail << '\n';
-        require(stats.submitted_frames == 26 && stats.mesh_draws == 19 && stats.sprite_draws == 23 && stats.validation_errors == 0, "render counters/validation");
+        require(stats.submitted_frames == 28 && stats.mesh_draws == 19 && stats.sprite_draws == 24 && stats.validation_errors == 0, "render counters/validation");
         ok(sevk_get_ray_capabilities(context, &ray_caps), context);
         require(ray_caps.dispatches==0, "enable 0 does not dispatch");
         ok(sevk_guest_create_image(context,9001,2,2,1,0),context);

@@ -63,11 +63,11 @@ static_assert(sizeof(NgxFeatureInfo) == 40, "NGX feature info layout");
 struct NgxDenoiser {
     std::wstring directory, applied;     // folder the tenant named; folder the live NGX instance was given
     const wchar_t* paths[2]{};
-    bool available{}, failed{};
+    bool available{}, failed{}, picture_failed{};
     int result{};                        // last refusal, for the status bits
     uint64_t recorded{};                 // completion of the last frame that evaluated it
     struct Feature { void* handle{}; uint32_t in_w{}, in_h{}, out_w{}, out_h{}; uint64_t used{}; } kept[2]; // each keeps its own history
-    uint64_t uses{}; uint32_t refused{}; // width of another size the library would not take
+    uint64_t uses{}; uint32_t refused{}, picture_refused{}; // width of another size the library would not take
     void* library{}, *feature{}, *caps{}, *eval_params{};
 };
 NgxDenoiser denoiser;
@@ -311,7 +311,21 @@ static float ngx_scale(uint32_t mode) {
     }
 }
 
+// Around an enlarged picture. Its Ray Reconstruction feature takes over 1 GB at 3840x2160 and would stay as one of the two
+// kept ones; a size that the library or the memory refused there says nothing about the normal one.
+void ngx_picture_begin() { denoiser.picture_failed = denoiser.failed; denoiser.picture_refused = denoiser.refused; }
+void ngx_picture_end() {
+    denoiser.failed = denoiser.picture_failed; denoiser.refused = denoiser.picture_refused;
+    const uint32_t output = sprite_w ? sprite_w : extent.width; bool idle = false;
+    auto release = reinterpret_cast<int (*)(void*)>(ngx_symbol("NVSDK_NGX_VULKAN_ReleaseFeature"));
+    if (release) for (auto& kept : denoiser.kept) if (kept.handle && kept.out_w > output) {
+        if (!idle) { join_present(false); vkDeviceWaitIdle(device); idle = true; }
+        release(kept.handle); if (denoiser.feature == kept.handle) denoiser.feature = nullptr; kept = {};
+    }
+}
+
 void ngx_apply_scale() {
+    if (picture_enlarging()) { render_fraction = picture_scale().load(std::memory_order_acquire); return; }
     auto& request = ngx_request();
     std::lock_guard<std::mutex> lock(request.mu);
     if (!request.enabled || request.directory.empty()) return;
@@ -322,6 +336,7 @@ void ngx_apply_scale() {
 }
 
 bool ngx_active() {
+    if (picture_enlarging()) return false;
     auto& request = ngx_request();
     std::lock_guard<std::mutex> lock(request.mu);
     return request.enabled && !request.directory.empty();
@@ -715,7 +730,7 @@ bool ngx_denoise(VkCommandBuffer cmd, const TenantImage* const (&images)[8], con
     // The tenant's other size, made a frame after the first one instead of when the load rises. Without it the switch only takes longer.
     uint32_t other_w = values[37] >= 32.f && values[37] <= 16384.f ? uint32_t(values[37]) : 0, other_h = values[38] >= 32.f && values[38] <= 16384.f ? uint32_t(values[38]) : 0;
     auto& spare = use == &kept[0] ? kept[1] : kept[0];
-    if (!created && other_w && other_h && denoiser.refused != other_w && !find(other_w, other_h) && !make(spare, other_w, other_h)) denoiser.refused = other_w;
+    if (!created && !picture_enlarging() && other_w && other_h && denoiser.refused != other_w && !find(other_w, other_h) && !make(spare, other_w, other_h)) denoiser.refused = other_w;
     bool moved = denoiser.feature != use->handle; denoiser.feature = use->handle; use->used = ++denoiser.uses;
     // Tenant images rest in GENERAL, which is what NGX expects of the output; it samples its inputs as SHADER_READ_ONLY.
     auto sampled = [&](bool begin) {
@@ -790,6 +805,7 @@ void ngx_from_tonemap(VkCommandBuffer cmd) {
 }
 
 void cleanup_ngx() noexcept {
+    picture_scale().store(0.f, std::memory_order_release); // process-wide: a new renderer starts at normal size
     ngx_release_denoiser();
     ngx_release_feature();
     // Parameter maps require an initialized NGX instance; release them before

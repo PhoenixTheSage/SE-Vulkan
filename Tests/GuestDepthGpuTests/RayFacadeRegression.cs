@@ -64,7 +64,7 @@ partial class Program
             // Delivery: the renderer capture becomes a v1 frame before submission, so a commit inside the callback owns this frame.
             overrideField.SetValue(null,(Func<object[]>)(()=>synthetic));frames=0;Frame(false);
             uint frameIndex=(uint)Call("Backend.GuestFrame","U32",16);var viewProj=(Matrix)Call("Backend.GuestFrame","MatrixAt",136);
-            Check(frames==1&&last!=null&&last.Length==17&&(int)last[0]==1&&last[2] is uint index&&index==frameIndex&&((object[])last[4]).Length==1&&((float[])last[6]).Length==16,"a registered tenant receives one v1 frame per guest frame with the renderer capture");
+            Check(frames==1&&last!=null&&last.Length>=17&&(int)last[0]==1&&last[2] is uint index&&index==frameIndex&&((object[])last[4]).Length==1&&((float[])last[6]).Length==16,"a registered tenant receives one v1 frame per guest frame with the renderer capture");
             var devices=(object[])last[7];var view=(float[])last[10];
             // DX11 frame[7] positions: device, context (tenant session), LBuffer, depth, GBuffer0-2, velocity, frame constants, sun shadows, close/far cubes, BRDF.
             Check(devices.Length==13&&(string)devices[0]=="vulkan"&&devices[1] is IReadOnlyDictionary<string,Delegate> session&&session.ContainsKey("Record")&&(ulong)devices[2]==0xFFFF000000000001UL&&(ulong)devices[3]==0xFFFF000000000002UL

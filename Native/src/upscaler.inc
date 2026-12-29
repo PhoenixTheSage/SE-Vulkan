@@ -53,7 +53,7 @@ static std::optional<float> upscaler_external_fraction() {
 }
 
 void upscaler_apply_scale() {
-    if (ngx_active() || fsr_active()) return; // NGX and FSR keep precedence, as in upscaler_fraction
+    if (picture_enlarging() || ngx_active() || fsr_active()) return; // NGX and FSR keep precedence, as in upscaler_fraction
     if (auto fraction = upscaler_external_fraction()) render_fraction = *fraction;
 }
 
@@ -79,7 +79,7 @@ UpscalerRuntime external_upscale;
 
 // Runs after ngx_from_tonemap (which clears upscale_ready) and before fsr_from_tonemap.
 void upscaler_from_tonemap(VkCommandBuffer cmd) {
-    if (display_state.upscale_ready || ngx_active() || fsr_active()) return;
+    if (display_state.upscale_ready || picture_enlarging() || ngx_active() || fsr_active()) return;
     UpscalerRegistration entry;
     if (!upscaler_claimed(entry)) return;
     auto* tone = post.after_tonemap;
