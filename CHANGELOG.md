@@ -1,5 +1,9 @@
 # SE-Vulkan changelog
 
+## Unreleased
+
+- Fix the motion of asteroids and planet ground while the camera moves: it held the camera's turning and not its movement, on Vulkan only. DLSS, FSR, Ray Reconstruction and every other effect that uses last frame's picture smeared rock or dropped its history while walking or flying.
+
 ## 1.13.0 — 2026-12-28
 
 - Ray-tracing plugins can ask for the scene distance they need (128 to 1024 m, default 256); the distant-sun map follows it.

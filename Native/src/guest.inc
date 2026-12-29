@@ -869,7 +869,13 @@ void guest_fill_owned(const GuestPass& pass, GuestPipeline& pipeline, uint8_t* o
     if (pipeline.owned_bytes >= 208) {
         std::memcpy(owned, world.current().inverse.data(), 64);
         std::memcpy(owned + 64, guest.frame.view_proj, 64);
-        std::memcpy(owned + 128, guest.frame.prev_view_proj, 64);
+        // CameraVelocity rebuilds positions relative to this frame's camera; the previous matrix wants them relative to the
+        // last one, as DX11's CameraVelocityPass gives it. Without the step every pixel filled from depth, all voxels
+        // among them, had the camera's rotation in its motion and not its movement.
+        float prev[16]; std::memcpy(prev, guest.frame.prev_view_proj, 64);
+        if (guest.frame.history_valid) for (uint32_t c = 0; c < 4; ++c)
+            prev[12 + c] += guest.frame.camera_delta[0] * prev[c] + guest.frame.camera_delta[1] * prev[4 + c] + guest.frame.camera_delta[2] * prev[8 + c];
+        std::memcpy(owned + 128, prev, 64);
     }
 }
 

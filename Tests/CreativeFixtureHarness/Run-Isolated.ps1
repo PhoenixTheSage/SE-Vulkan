@@ -33,6 +33,7 @@ param(
     [switch]$SeRtSweep, # with SeRtWorld and SeRtDebugViews: the first view only, then coverage and picture while the camera strafes and turns
     [switch]$SeRtDebugViews, # with SeRtWorld: also capture the shadow debug views
     [switch]$SeRtDenoisers, # with SeRtWorld: every denoiser on the same views, images and GPU time
+    [string]$SeRtMoving, # with SeRtWorld: comma list of denoisers, each photographed at one pose at rest and while strafing and turning through it
     [string]$SeRtDenoiserList, # with SeRtDenoisers: comma list instead of the three; Reference is the unfiltered long average
     [string[]]$SeRtWith, # with SeRtWorld: other plugins to load, with the user's own settings (DLSS, HdrRender, FRS, FrameGen, Reflex, SSGI, Aurora, FinalFrontier)
     [string]$SeRtSettings, # with SeRtWorld: user data folder whose game and plugin settings the run copies
@@ -85,7 +86,7 @@ if($PlanetShadow -and !$SeRtWorld){$SeRtWorld=Join-Path (Split-Path -Parent $Bin
 if($SeRtWorld -and ((!$SeRt -and !$PlanetShadow) -or $SeRtMotion -or $LoadFixtureWorld)){throw 'SeRtWorld needs SeRt or PlanetShadow and runs on its own.'}
 if($PlanetShadow){$SeRtWith=@($SeRtWith)+'FinalFrontier' | Where-Object {$_} | Select-Object -Unique}
 if(($SeRtWith -or $SeRtSettings) -and !$SeRtWorld){throw 'SeRtWith and SeRtSettings need SeRtWorld.'}
-if($SeRt -and ($GlassOverlap -or $MeshDecals -or $Reflex -or $AnomalyParity -or ($Backend -ne 'Vulkan' -and !$SeRtFlight))){throw 'SeRt is an independent Vulkan scene; do not combine it with other fixtures.'}
+if($SeRt -and ($GlassOverlap -or $MeshDecals -or $Reflex -or $AnomalyParity -or ($Backend -ne 'Vulkan' -and !$SeRtFlight -and !$SeRtMoving))){throw 'SeRt is an independent Vulkan scene; do not combine it with other fixtures.'}
 if($LightingDiagnostics -and !$AnomalyParity){throw 'LightingDiagnostics uses the controlled AnomalyParity camera/environment scenario.'}
 if($StaticLightingDiagnostics -and !$LightingDiagnostics){throw 'StaticLightingDiagnostics requires LightingDiagnostics.'}
 if($StockShadowFit -and !$StockShadowSchedule){throw 'StockShadowFit requires StockShadowSchedule and retained cascade ownership.'}
@@ -182,6 +183,14 @@ if ($AnomalyParity -or $Reflex -or $SeRt -or $PlanetShadow) {
     $anomalyId = '<string>A9C29274-E447-49EE-881B-C980E6D190FD</string>'
 }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'bin/Release/net48/CreativeFixtureHarness.dll') -Destination (Join-Path $harnessLocal 'plugin.dll')
+# Pulsar 2.5 loads plugins in dependency order and reads their types at once.
+@'
+<?xml version="1.0"?>
+<PluginData xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="GitHubPlugin">
+  <Id>CreativeFixtureHarness.dll</Id><FriendlyName>CreativeFixtureHarness</FriendlyName><Author>SE-Vulkan tests</Author>
+  <DependencyIds><Id>AE72EBB8-F4A8-4ADB-A400-19CC46FDAB79</Id></DependencyIds>
+</PluginData>
+'@ | Set-Content -LiteralPath (Join-Path $harnessLocal 'plugin.xml') -Encoding utf8
 if(($LightingDiagnostics -or $MeshDecals) -and $Backend -eq 'Dx11') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../CreativeFixtureHarness.Dx11/bin/Release/net48/CreativeFixtureHarness.Dx11.dll') -Destination $harnessLocal
 }
@@ -252,7 +261,7 @@ Copy-Item -LiteralPath (Join-Path $pulsarSource 'Legacy/config.xml') -Destinatio
 <item><Key>WindowMode</Key><Value><Value xsi:type="xsd:string">0</Value></Value></item>
 </dictionary></Data></MyObjectBuilder_ConfigData>
 '@.Replace('">640<',"`">$Width<").Replace('">480<',"`">$Height<") | Set-Content -LiteralPath (Join-Path $gameData 'SpaceEngineers.cfg') -Encoding utf8
-if($Reflex -or $SeRtFlight) {
+if($Reflex -or $SeRtFlight -or $SeRtMoving) {
     $fixtureConfig=Join-Path $gameData 'SpaceEngineers.cfg'
     [xml]$fixtureXml=Get-Content -LiteralPath $fixtureConfig -Raw
     $entry=$fixtureXml.CreateElement('item');$key=$fixtureXml.CreateElement('Key');$key.InnerText='VerticalSync';$entry.AppendChild($key) | Out-Null
@@ -309,6 +318,7 @@ $environmentChanges = @{
     SE_VULKAN_SERT_FLIGHT=([int]$SeRtFlight.IsPresent).ToString()
     SE_VULKAN_SERT_FLIGHT_SETTINGS=$SeRtFlightSettings
     SE_VULKAN_SERT_DENOISERS=$SeRtDenoiserList
+    SE_VULKAN_SERT_MOVING=$SeRtMoving
     SE_VULKAN_SERT_FIXTURE=$(if($SeRtMotion){'motion'}elseif($SeRtWorld -and $SeRtCosts){'costs'}elseif($SeRtWorld -and $SeRtDenoisers){'denoisers'}elseif($SeRtWorld){'world'}else{([int]$SeRt.IsPresent).ToString()})
     SE_VULKAN_LIGHTING_DIAGNOSTICS=([int]$LightingDiagnostics.IsPresent).ToString()
     SE_VULKAN_GLASS_OVERLAP_FIXTURE=([int]$GlassOverlap.IsPresent).ToString()

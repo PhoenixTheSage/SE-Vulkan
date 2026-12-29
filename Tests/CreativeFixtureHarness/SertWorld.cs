@@ -127,10 +127,11 @@ public sealed partial class Plugin
         // The first view's frames, without SE-RT and once it draws.
         sertWatch.Beat(); sertWatch.Sample(!sertProfile || sertCosts || sertView >= 0 ? null : sertStage == 1 ? "native" : sertStage == 3 && seconds > sertNext - 8 ? "sert" : null); if (completed) sertWatch.Stop();
 #endif
-        if (seconds >= sertSampled) { sertSampled = seconds + 1; File.AppendAllText(Path.Combine(reports, "sert-world.txt"), "=== " + seconds.ToString("F1") + " stage " + sertStage + (sertSweep ? " body " + bodyStep + (sweepNoBody ? " absent" : "") : "") + " frames " + SertFrames() + "\n" + SertReport() + "\n\n"); }
+        if (seconds >= sertSampled) { sertSampled = seconds + 1; File.AppendAllText(Path.Combine(reports, "sert-world.txt"), "=== " + seconds.ToString("F1") + " stage " + sertStage + (sertSweep ? " body " + bodyStep + (sweepNoBody ? " absent" : "") : "") + " frames " + SertFrames() + "\n" + SertReport() + "\n" + SertCapture() + "\n\n"); }
         if (sertFlight) { StepSertFlight(seconds); return; }
         if (sertSun) { StepSertSun(seconds); return; }
         if (sertCosts) { MeasureSertPasses(seconds); return; }
+        if (sertMoving.Length != 0) { StepSertMoving(seconds); return; }
         if (sertDenoisers) { CompareSertDenoisers(seconds); return; }
         if (sweepStep >= 0)
         {
@@ -177,6 +178,14 @@ public sealed partial class Plugin
     bool sertDenoisers;
     // Denoiser names, or "Reference": a long average without a filter (SoftwareVulkan.Reference), what the others are judged by.
     static readonly string[] SertDenoiserNames = (Environment.GetEnvironmentVariable("SE_VULKAN_SERT_DENOISERS") is string chosen && chosen.Length > 0 ? chosen : "BuiltIn,Nrd,RayReconstruction").Split(',');
+    // What Anomaly's DX11 ray scene holds, and what it could not take in.
+    static string SertCapture()
+    {
+        var scene = AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetType("ClientPlugin.Shaders.Dx11RayScene", false)).FirstOrDefault(t => t != null); if (scene == null) return "";
+        object Get(string name) => scene.GetField(name, BindingFlags.Static | BindingFlags.NonPublic)?.GetValue(null);
+        int Count(string name) => Get(name) is { } set ? (int)set.GetType().GetProperty("Count").GetValue(set) : -1;
+        return "DX11 ray capture: " + scene.GetProperty("Status")?.GetValue(null) + "; " + Convert.ToInt64(Get("bytes") ?? 0L) / 1048576 + " MiB, meshes " + Count("Meshes") + ", refused or unreadable " + Count("Unreadable") + ", coming " + Count("Tickets") + ", full " + Get("full");
+    }
     static bool SertReference(string name) => name == "Reference";
     void SertDenoiser(string name)
     {
