@@ -40,6 +40,8 @@ public sealed class VulkanEnvironment : IDisposable
     private MyRenderFogSettings appliedFog;private MyRenderPlanetSettings appliedPlanet=DefaultPlanet;private float appliedTransition;private bool settingsChanged;
     // The Apply time and gameplay frame new atmospheres and clouds record (the renderer sets them before messages).
     public double ApplyTime;public long ApplyGameplayFrame;
+    // The game's render overrides (debug screen, Anomaly StockClouds): each skips its draws, as on DX11. Probes keep the air.
+    private bool appliedDrawAtmosphere=true,appliedDrawClouds=true,drawAtmosphere=true,drawClouds=true;
     public bool Process(MyRenderMessageBase message)
     {
         switch(message.MessageType)
@@ -59,6 +61,7 @@ public sealed class VulkanEnvironment : IDisposable
                 if(!applyClouds.Add(c.ID))throw new InvalidOperationException("Duplicate cloud ID.");
                 ops.Add(new Op{Kind=OpKind.CreateCloud,Id=c.ID,Cloud=new Cloud{Settings=c,Created=ApplyTime,Rotation=c.InitialRotation,GameplayFrame=ApplyGameplayFrame}});return true;
             case MyRenderMessageEnum.UpdateNewLoddingSettings:appliedTransition=((MyRenderMessageUpdateNewLoddingSettings)message).Settings.Global.MaxTransitionInSeconds;settingsChanged=true;return false;
+            case MyRenderMessageEnum.UpdateDebugOverrides:var overrides=((MyRenderMessageUpdateDebugOverrides)message).Overrides;appliedDrawAtmosphere=overrides.Atmosphere;appliedDrawClouds=overrides.Clouds;settingsChanged=true;return false;
             case MyRenderMessageEnum.UpdateFogSettings:appliedFog=((MyRenderMessageUpdateFogSettings)message).Settings;FogUpdates++;settingsChanged=true;return true;
             case MyRenderMessageEnum.UpdatePlanetSettings:appliedPlanet=((MyRenderMessageUpdatePlanetSettings)message).Settings;settingsChanged=true;return false;
             case MyRenderMessageEnum.RemoveRenderObject:
@@ -69,7 +72,7 @@ public sealed class VulkanEnvironment : IDisposable
     }
     public void Latch()
     {
-        if(settingsChanged){Fog=appliedFog;Planet=appliedPlanet;TransitionSeconds=appliedTransition;settingsChanged=false;}
+        if(settingsChanged){Fog=appliedFog;Planet=appliedPlanet;TransitionSeconds=appliedTransition;drawAtmosphere=appliedDrawAtmosphere;drawClouds=appliedDrawClouds;settingsChanged=false;}
         foreach(var op in ops)
         {
             switch(op.Kind)
@@ -113,7 +116,7 @@ public sealed class VulkanEnvironment : IDisposable
             Vector3 beta=new Vector3(5.8e-6f,1.35e-5f,3.31e-5f)/s.RayleighScattering;constants.Set("BetaRayleighScattering",beta.X,beta.Y,beta.Z);beta=new Vector3(2e-5f)/s.MieColorScattering;constants.Set("BetaMieScattering",beta.X,beta.Y,beta.Z);
             constants.Set("MieG",s.MieG);constants.Set("HeightScaleRayleighMie",8000*height,1200*s.MieHeight);constants.Set("PlanetScaleFactor",scale);constants.Set("AtmosphereScaleFactor",(a.AtmosphereRadius-a.PlanetRadius)/(a.PlanetRadius*.5f));
             constants.Set("Intensity",s.Intensity*Planet.AtmosphereIntensityMultiplier*Fade(a.Created,a.Removed,a.FadeIn));constants.Set("FogIntensity",s.FogIntensity);constants.Set("DesaturationFactor",0);constants.Set("FogMultiplier",0);NativeBackend.MatrixValues(viewProjection,matrixScratch);constants.Set("WorldViewProj",matrixScratch);
-            draws.Add(NativeEnvironmentDraw.Create(0,a.Id,constants.Bytes));
+            if(drawAtmosphere)draws.Add(NativeEnvironmentDraw.Create(0,a.Id,constants.Bytes));
             DrawClouds(a.Id,camera,viewProjection,draws);
         }
         // Stock unassociated clouds use the invalid atmosphere-ID sentinel.
@@ -121,6 +124,7 @@ public sealed class VulkanEnvironment : IDisposable
     }
     private void DrawClouds(uint atmosphere,Vector3D camera,MatrixD viewProjection,List<NativeEnvironmentDraw> draws)
     {
+        if(!drawClouds)return;
         var order=cloudOrder;order.Clear();foreach(var c in clouds.Values)if(c.Settings.AtmosphereID==atmosphere)order.Add((Math.Pow((c.Settings.CenterPoint-camera).Length()-c.Settings.Altitude,2),order.Count,c));
         order.Sort(static (x,y)=>{int c=y.Item1.CompareTo(x.Item1);return c!=0?c:x.Item2.CompareTo(y.Item2);});
         foreach(var (_,_,cloud) in order)

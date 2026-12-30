@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The game's render overrides for clouds and atmosphere work on Vulkan, so a plugin that draws its own clouds can hide the game's.
 - Planet clouds have the same thickness as on DX11. Their transparency was read without its color curve, so thin cloud and cloud edges were drawn too strongly: the night sky was up to twice as bright as on DX11, and day clouds were too large.
 - Fix two renderer faults: rock motion could be read from data the next frame was already replacing, and a texture that a plugin updated during a frame could reach the graphics card after the frame that uses it.
 - Fix the motion of asteroids and planet ground while the camera moves: it held the camera's turning and not its movement, on Vulkan only. DLSS, FSR, Ray Reconstruction and every other effect that uses last frame's picture smeared rock or dropped its history while walking or flying.

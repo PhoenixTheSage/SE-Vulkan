@@ -13,17 +13,17 @@ namespace CreativeFixtureHarness;
 
 /// <summary>
 /// Run-Isolated -Nebula, in the game's Star System world: Final Frontier's nebulae off and on, on either backend. The nearest
-/// nebula of each kind from outside, one from inside, one behind a planet's edge, and the sky over ground by day and night.
+/// nebula of each kind from outside, one from inside, one behind a planet's edge, one in front of a planet, and the sky over ground by day and night.
 /// Shares the planet shadow lane's loading and camera. nebula.txt describes each view.
 /// </summary>
 public sealed partial class Plugin
 {
     static readonly bool nebulaLane = Environment.GetEnvironmentVariable("SE_VULKAN_NEBULA") == "1";
     sealed class NebulaView { public string Name, Note; public Vector3D Eye, Target, Up; }
-    List<NebulaView> nebulaViews; int nebulaView = -1, nebulaShot; double nebulaNext, nebulaSince; bool nebulaSet;
+    List<NebulaView> nebulaViews; int nebulaView = -1, nebulaShot; bool nebulaShowClouds; double nebulaNext, nebulaSince; bool nebulaSet;
     // SE_VULKAN_NEBULA_BRIGHTNESS=0.3,3 adds a shot at each of those brightness settings.
     static readonly string[] NebulaLevels = (Environment.GetEnvironmentVariable("SE_VULKAN_NEBULA_BRIGHTNESS") ?? "").Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
-    static readonly string[] NebulaShots = new[] { "on", "on2", "turn" }.Concat(NebulaLevels.Select(l => "x" + l)).Concat(new[] { "off" }).ToArray();
+    static readonly string[] NebulaShots = new[] { "on", "on2", "turn" }.Concat(NebulaLevels.Select(l => "x" + l)).Concat(new[] { "off", "bare" }).ToArray();
 
     // SE_VULKAN_NEBULA_VIEWS=outside-Emission,inside keeps only those views.
     static readonly string[] NebulaOnly = (Environment.GetEnvironmentVariable("SE_VULKAN_NEBULA_VIEWS") ?? "").Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
@@ -69,6 +69,7 @@ public sealed partial class Plugin
         var near = list[0]; var middle = Get<Vector3D>(near, "Center"); var toward = Vector3D.Normalize(middle - home); var side = Vector3D.CalculatePerpendicularVector(toward);
         views.Add(new NebulaView { Name = "inside", Eye = middle + Get<Vector3D>(near, "Right") * Get<Vector3D>(near, "HalfExtents").X * .3, Target = middle, Up = Vector3D.Up, Note = "from inside the nearest" });
         views.Add(new NebulaView { Name = "planet", Eye = home - toward * radius * 2 + side * radius * 1.2, Target = middle, Up = side, Note = "the nearest behind EarthLike's edge" });
+        views.Add(new NebulaView { Name = "before-planet", Eye = home + toward * ((middle - home).Length() + Get<double>(near, "BoundingRadius") * .6), Target = home, Up = side, Note = "the nearest in front of EarthLike" });
         var sun = Vector3D.Normalize(MySector.DirectionToSunNormalized);
         foreach (bool day in new[] { true, false })
         {
@@ -101,6 +102,8 @@ public sealed partial class Plugin
             ShadowCamera(); }
         nebulaGpuOn = nebulaSet && seconds > nebulaNext - 3; NebulaGpu();
         if (seconds < nebulaNext || captureNames.Any(n => !File.Exists(Path.Combine(reports, n + ".png")))) return;
+        // The picture is on disk by now.
+        if (nebulaShowClouds) { nebulaShowClouds = false; Loaded("ClientPlugin.Shaders.StockClouds").GetMethod("Show").Invoke(null, new object[] { "nebula-lane" }); }
         if (nebulaRestart < 2)
         {
             // Each run makes its own world; one seed gives every run the same sky. Off drops what the first seed placed.
@@ -126,17 +129,20 @@ public sealed partial class Plugin
             Toggle(true); nebulaShot = 0; nebulaSet = false; nebulaSince = seconds; nebulaNext = seconds + (nebulaView == 0 ? 20 : 8); return;
         }
         string shot = NebulaShots[nebulaShot]; var view = nebulaViews[nebulaView];
+        // "bare" leaves out the game's clouds as well, through Anomaly's request for it; only the ground looks up at them.
+        if (shot == "bare" && !view.Name.StartsWith("ground", StringComparison.Ordinal)) { nebulaShot++; return; }
+        void GameClouds(string method) => Loaded("ClientPlugin.Shaders.StockClouds").GetMethod(method).Invoke(null, new object[] { "nebula-lane" });
         if (!nebulaSet)
         {
             // Shaders compile and shapes bake after arriving; then let the fade and the eye settle.
             if (shot == "on" && (!State().StartsWith("On", StringComparison.Ordinal) || State().Contains("being shaped") || State().Contains("not ready")))
             { if (seconds > nebulaSince + 240) throw new TimeoutException("Nebulae never became ready: " + State()); nebulaNext = seconds + 1; return; }
-            Toggle(shot != "off");
+            Toggle(shot != "off" && shot != "bare"); if (shot == "bare") GameClouds("Hide");
             frontier.GetType().GetProperty("NebulaBrightness").SetValue(frontier, shot[0] == 'x' ? float.Parse(shot.Substring(1), System.Globalization.CultureInfo.InvariantCulture) : 1f);
             lock (NebulaShots) { nebulaGpuSum = 0; nebulaGpuCount = 0; }
             nebulaSet = true; nebulaNext = seconds + (shot == "on2" ? .5 : 6); return;
         }
         File.AppendAllText(Path.Combine(reports, "nebula.txt"), view.Name + "-" + shot + ": " + view.Note + " | GPU frame " + (nebulaGpuSum / Math.Max(1, nebulaGpuCount)).ToString("F2") + " ms (" + nebulaGpuCount + ") | " + State() + "\n");
-        Capture(view.Name + "-" + shot); nebulaShot++; nebulaSet = false; nebulaNext = seconds + .5;
+        Capture(view.Name + "-" + shot); nebulaShot++; nebulaShowClouds = shot == "bare"; nebulaSet = false; nebulaNext = seconds + .5;
     }
 }
