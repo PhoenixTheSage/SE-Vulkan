@@ -24,11 +24,15 @@ public static class GuestBridge
     public static bool ReflexLifecycleReady() => current?.ReflexLifecycleReady == true;
     public static bool SetReflexLifecycle(System.Func<object, bool, ulong[]> begin, System.Action<bool, int> end, System.Func<int, bool> validate) => ReflexFrameHooks.Set(begin, end, validate);
     public static string ReflexLifecycleStatus() => ReflexFrameHooks.Status;
-    internal static void SetFrameInputs(VRageMath.Vector3D camera, VRageMath.Vector3 color, VRageMath.Vector3 direction, float diffuse, float ambient)
+    internal static void SetFrameInputs(VRageMath.Vector3D camera, VRageMath.Vector3 color, VRageMath.Vector3 direction, float diffuse, float ambient, double seconds = double.NaN)
     {
+        frameInputSeconds = seconds;
         frameInputs = new object[] { new double[] { camera.X, camera.Y, camera.Z },
             new float[] { color.X, color.Y, color.Z, diffuse, direction.X, direction.Y, direction.Z, ambient } };
     }
+    static double frameInputSeconds = double.NaN;
+    /// <summary>Draw time of the frame CaptureFrameInputs describes, in seconds. FrameSeconds can already be the next frame's.</summary>
+    public static double FrameInputSeconds() => frameInputSeconds;
     public static object[] CaptureFrameInputs() => frameInputs == null ? null : new object[] {
         ((double[])frameInputs[0]).Clone(), ((float[])frameInputs[1]).Clone() };
     public static bool SetFrameEnvironment(byte[] packet) => current != null && current.GuestFrameEnvironment(packet);

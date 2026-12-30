@@ -100,7 +100,7 @@ partial class Program
             }
             outputW=95;outputH=73;backend.Resize(95,73,0);backend.SetRenderFraction(.5f);Frame(true);Pixel(w,1,frameIndex%8,"b6 keeps renderer raster dimensions at odd output sizes");
             outputW=outputH=64;backend.Resize(64,64,0);backend.SetRenderFraction(1);
-            typeof(GuestBridge).GetMethod("SetFrameInputs",stat).Invoke(null,new object[]{Vector3D.Zero,new Vector3(2,3,4),new Vector3(0,0,-2),2.5f,.2f});
+            typeof(GuestBridge).GetMethod("SetFrameInputs",stat).Invoke(null,new object[]{Vector3D.Zero,new Vector3(2,3,4),new Vector3(0,0,-2),2.5f,.2f,double.NaN});
             Register("float4 __pixel_shader():SV_Target{return float4(AnomalySunColor.x,AnomalySunDiffuse,AnomalySunToward.z,1);}");Frame();Pixel(2,2.5f,1,"native b6 uses raw managed light color, diffuse and normalized toward-sun direction");
             frameInputs.SetValue(null,oldInputs);
             const string imageName="fixture.native.binding.image",dataName="fixture.native.binding.data";

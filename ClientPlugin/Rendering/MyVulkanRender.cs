@@ -639,7 +639,7 @@ public sealed partial class MyVulkanRender : IMyRender
             }
             JoinEffects();
             MatrixD reversedFrame=viewProjection;reversedFrame.M13=reversedFrame.M14-reversedFrame.M13;reversedFrame.M23=reversedFrame.M24-reversedFrame.M23;reversedFrame.M33=reversedFrame.M34-reversedFrame.M33;reversedFrame.M43=reversedFrame.M44-reversedFrame.M43;
-            launch.ViewProjection=reversedFrame;launch.Camera=camera;launch.Light=light;launch.HqTarget=renderConfiguration.User.HqTarget;
+            launch.ViewProjection=reversedFrame;launch.Camera=camera;launch.DrawSeconds=drawTime.Seconds;launch.Light=light;launch.HqTarget=renderConfiguration.User.HqTarget;
             launch.TextureQuality=renderConfiguration.User.TextureQuality;
             launch.AtmosphereShaderQuality=renderConfiguration.User.AtmosphereShaderQuality;
             launch.VoxelShaderQuality=renderConfiguration.User.VoxelShaderQuality;
@@ -710,7 +710,7 @@ public sealed partial class MyVulkanRender : IMyRender
         }
         FrameProfiler.Lap(FrameProfiler.Section.Queue);
         var light=launch.Light;
-        GuestBridge.SetFrameInputs(launch.Camera, light.SunColorRaw, light.SunLightDirection, light.SunDiffuseFactor, light.AmbientDiffuseFactor);
+        GuestBridge.SetFrameInputs(launch.Camera, light.SunColorRaw, light.SunLightDirection, light.SunDiffuseFactor, light.AmbientDiffuseFactor, launch.DrawSeconds);
         HoldGuestFrames();
         using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.FrameSlot))frameOpen = backend.BeginFrame(launch.ViewProjection, light.SunLightDirection, light.SunColorRaw * light.SunDiffuseFactor,
             new Vector3(0.06f * Math.Max(0.1f, light.AmbientDiffuseFactor)), new Color(3, 5, 12));
