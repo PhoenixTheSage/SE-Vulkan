@@ -116,6 +116,7 @@ public sealed partial class Plugin
 
     void ExercisePlanetShadow(double seconds)
     {
+        if (nebulaLane) { ExerciseNebula(seconds); return; }
         void Toggle(bool on) => frontier.GetType().GetProperty("PlanetShadowEnabled").SetValue(frontier, on);
         if (shadowView >= 0) ShadowCamera();
         if (seconds < shadowNext || captureNames.Any(n => !File.Exists(Path.Combine(reports, n + ".png")))) return;

@@ -24,6 +24,7 @@ param(
     [switch]$SeRtMotion,
     [string]$SeRtWorld,
     [switch]$PlanetShadow, # either backend, SeRt optional, in the game's own Star System world or SeRtWorld: Final Frontier's planet shadow off and on at a night peak, orbit and noon
+    [switch]$Nebula, # like PlanetShadow, same world and either backend: Final Frontier's nebulae off and on, from outside, inside, behind a planet and from its ground
     [switch]$SeRtProfile, # with SeRtWorld: CPU profile of the launch thread; can freeze the game
     [switch]$SeRtInside, # with SeRtWorld: look from the saved player position, in four directions
     [switch]$SeRtSurfaces, # with SeRtSweep: instead of moving, name the material behind every native pixel and every glowing one
@@ -82,6 +83,7 @@ if($MeshDecalOverlap -and !$MeshDecals){throw 'MeshDecalOverlap requires MeshDec
 if($GlassOverlap -and ($Transparency -or $AnomalyParity -or $LightingDiagnostics -or $Postprocessing -or $Asteroids -or $Planets)){throw 'GlassOverlap is an independent, quality-pinned scene; do not combine it with other camera/effect scenarios.'}
 if($MeshDecals -and ($GlassOverlap -or $Transparency -or $AnomalyParity -or $LightingDiagnostics -or $Postprocessing -or $Asteroids -or $Planets)){throw 'MeshDecals requires its independent pinned scene.'}
 if($SeRtMotion -and !$SeRt){throw 'SeRtMotion needs SeRt.'}
+if($Nebula){$PlanetShadow=$true} # the same private world, plugins and pinned graphics
 if($PlanetShadow -and !$SeRtWorld){$SeRtWorld=Join-Path (Split-Path -Parent $Bin64) 'Content/CustomWorlds/Star System'}
 if($SeRtWorld -and ((!$SeRt -and !$PlanetShadow) -or $SeRtMotion -or $LoadFixtureWorld)){throw 'SeRtWorld needs SeRt or PlanetShadow and runs on its own.'}
 if($PlanetShadow){$SeRtWith=@($SeRtWith)+'FinalFrontier' | Where-Object {$_} | Select-Object -Unique}
@@ -214,7 +216,7 @@ if($SeRt) {
     $sertId='<string>A32679E6-2B84-4E8F-B560-A84BC52F3286</string>'
 }
 if($SeRtWith) {
-    $companions=@{DLSS=@('SE-DLSS','SpaceEngineersDLSS');HdrRender=@('HdrRender','HdrOutput');FRS=@('SE-FRS','SpaceEngineersFRS');FrameGen=@('SE-FG','SpaceEngineersFrameGen','FrameGen.xml');Reflex=@('SE-Reflex','Reflex');SSGI=@('Prism.SSGI','Prism.SSGI','plugin.xml');Aurora=@('se-aurora','Aurora');FinalFrontier=@('FinalFrontier','FinalFrontier')}
+    $companions=@{DLSS=@('SE-DLSS','SpaceEngineersDLSS');HdrRender=@('HdrRender','HdrOutput');FRS=@('SE-FRS','SpaceEngineersFRS');FrameGen=@('SE-FG','SpaceEngineersFrameGen','FrameGen.xml');Reflex=@('SE-Reflex','Reflex');SSGI=@('Prism.SSGI','Prism.SSGI','plugin.xml');Aurora=@('se-aurora','Aurora');FinalFrontier=@('FinalFrontier','FinalFrontier');VolumetricClouds=@('VolumetricClouds','Clouds')}
     foreach($name in $SeRtWith) {
         if(!$companions.ContainsKey($name)){throw "Unknown SeRtWith plugin: $name"}
         $entry=$companions[$name];$root=Join-Path $siblings $entry[0];$xmlName=if($entry.Count -gt 2){$entry[2]}else{$entry[1]+'.xml'}
@@ -312,6 +314,8 @@ $environmentChanges = @{
     SE_VULKAN_SERT_INSIDE=([int]$SeRtInside.IsPresent).ToString()
     SE_VULKAN_SERT_SURFACES=([int]$SeRtSurfaces.IsPresent).ToString()
     SE_VULKAN_PLANET_SHADOW=([int]$PlanetShadow.IsPresent).ToString()
+    SE_VULKAN_NEBULA=([int]$Nebula.IsPresent).ToString()
+    SE_VULKAN_NEBULA_DX11=([int]($Backend -eq 'Dx11')).ToString()
     SE_VULKAN_SERT_SUN=([int]$SeRtSun.IsPresent).ToString()
     SE_VULKAN_SERT_SWEEP=([int]$SeRtSweep.IsPresent).ToString()
     SE_VULKAN_SERT_DEBUG_VIEWS=([int]$SeRtDebugViews.IsPresent).ToString()
