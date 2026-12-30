@@ -506,7 +506,7 @@ struct WorldState {ModelState models;
     // slot (0..127) while it lives; each world slot keeps its own set 3 (objects, the slots' arrays at binding 129 as
     // slot*3+role, their constants at binding 130) and constants copy, refreshed at prepare when the table changed.
     bool voxel_resident_requested{};uint64_t voxel_bindless_version=1;std::unordered_map<uint64_t,uint32_t> voxel_bindless_slots;std::array<uint64_t,128> voxel_bindless_ids{};uint32_t voxel_bindless_used=0;
-    VkDescriptorPool voxel_resident_pool{};VkDescriptorSet voxel_resident_sets[2]{};Buffer voxel_resident_constants[2],voxel_resident_streams[2],voxel_shadow_streams[2];bool voxel_shadow_requested{};uint64_t voxel_resident_versions[2]{};std::array<uint64_t,128> voxel_resident_stamps[2]{};uint64_t voxel_material_stamp{};
+    VkDescriptorPool voxel_resident_pool{};VkDescriptorSet voxel_resident_sets[2]{};Buffer voxel_resident_constants[2],voxel_resident_streams[2],voxel_shadow_streams[2],voxel_previous_objects[2];bool voxel_shadow_requested{};uint64_t voxel_resident_versions[2]{};std::array<uint64_t,128> voxel_resident_stamps[2]{};uint64_t voxel_material_stamp{};
     bool texture_validation_cache{};
     std::unordered_set<uint64_t> shadow_alpha_textures;
     VkDescriptorSetLayout material_layout{},light_layout{},spot_layout{}; VkPipelineLayout material_pipeline_layout{},light_pipeline_layout{},spot_pipeline_layout{};
@@ -2623,6 +2623,10 @@ struct Renderer {uint32_t recipe_generation=1;
         reflex_frame=reflex_output();reflex_deferred_primary=reflex_frame.parent!=0;
         if(!reflex_deferred_primary){VkCommandBufferBeginInfo begin{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO }; begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             check(vkBeginCommandBuffer(slot.command, &begin), "begin frame command"); frame_mark("frame begin");}
+        // With two build stages an allocation above, after end_uploads (a grown GPU-scene slot buffer), reopens the
+        // lazy batch. Left open, it would collect this recording's uploads and submit them after the frame that reads
+        // them, signalling a timeline value below the frame's (VUID-VkSubmitInfo2-semaphore-03882).
+        end_uploads();
         frame_meshes.clear(); frame_sprites.clear(); frame_lines[0].clear(); frame_lines[1].clear(); critical.open_recording(); recording=true; frame_owner=std::this_thread::get_id(); if(!build_stages)scene_owner.store(frame_owner,std::memory_order_relaxed); /* two build stages: the launch thread opens frames, stage A owns the scene */ guest.resources_open=true; guest.demand_valid=false; lap(7); return 0;
     }
     // Acquires the slot's swapchain image. begin_frame (can_resize) recreates the swapchain on

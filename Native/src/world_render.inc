@@ -431,9 +431,19 @@ void prepare_voxel_resident(WorldSlot& slot){
     // Resident draws read objects below min(2^28, maxStorageBufferRange) only (emit_voxels_into), so the binding is
     // clamped to the device range; the buffer itself grows past it with the frame.
     world_write_buffer(set,128,slot.objects,std::min(slot.objects.bytes,world_storage_range),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-    // Velocity twins read last frame's object block at the same offset; they only read it when the frame has motion
-    // history (matching draw signatures), so any valid buffer serves otherwise.
-    {auto& previous=world.slots[(slot_index+1)%world.slots.size()];Buffer& rows=previous.objects.handle&&previous.objects.bytes?previous.objects:slot.objects;world_write_buffer(set,131,rows,std::min(rows.bytes,world_storage_range),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);}
+    // Velocity twins read the matrix rows (bytes 48-95) of last frame's object block at the same offset, and only when
+    // the frame has motion history (matching draw signatures), so any valid buffer serves otherwise. The rows are copied
+    // into this slot: the other slot's next frame waits only for its own older frame, so it may rewrite or free its
+    // object buffer while this frame still reads it.
+    Buffer* rows=&slot.objects;
+    bool velocity=false;if(main)for(const auto& b:cur.voxel_resident_buckets)velocity|=b.count&&b.pipeline<world.pipelines.size()&&world.pipelines[b.pipeline].velocity;
+    if(velocity){const auto& previous=world.slots[(slot_index+1)%world.slots.size()].host_objects;constexpr uint64_t row_at=48,row_bytes=48;
+        uint64_t end=0;for(uint32_t i:cur.voxel_resident_draws){const uint64_t to=uint64_t(cur.draws[i].object_at)+row_at+row_bytes;if(to<=previous.size())end=std::max(end,to);}
+        if(end&&end<=world_storage_range){auto& copy=world.voxel_previous_objects[slot_index];world_buffer(copy,end,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            uint64_t last=UINT64_MAX;for(uint32_t i:cur.voxel_resident_draws){const uint64_t at=uint64_t(cur.draws[i].object_at)+row_at;if(at==last||at+row_bytes>previous.size())continue;last=at;
+                std::memcpy(static_cast<uint8_t*>(copy.mapped)+at,previous.data()+at,row_bytes);} // a cell's parts share one block
+            check(vmaFlushAllocation(allocator,copy.memory,0,end),"flush previous voxel rows");rows=&copy;}}
+    world_write_buffer(set,131,*rows,std::min(rows->bytes,world_storage_range),VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
     voxel_resident_frame=main;voxel_shadow_frame=shadows;
 }
 // Records the resident buckets: one indirect draw per bucket (split at maxDrawIndirectCount). Set 0 is any voxel draw's

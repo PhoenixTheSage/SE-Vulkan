@@ -37,7 +37,7 @@ partial class Program
         // velocity voxel owner (its velocity twin derives the part's currToPrev rows). pipe picks the cell's voxel
         // pipeline; companion adds a per-draw packet on pipeline 20 behind it (a velocity draw once the owner is in).
         bool residentCells=false;NativeBackend.WorldRecipe cellRecipe=null,cellRecipe21=null;
-        (byte[] G,float[] M) Frame(int step,bool pipelined=false,bool resident=false,uint pipe=20,bool companion=false){
+        (byte[] G,float[] M) Frame(int step,bool pipelined=false,bool resident=false,uint pipe=20,bool companion=false,int extra=0,bool read=true){
             Call("Backend.RenderHost","PrepareShaderGenerations");backend.BeginPacketCollection();post.Configure(backend,64,64,false,view:MatrixD.Identity,projection:projection);
             if(resident){
                 if(!residentCells){backend.SetVoxelLayout(0,VoxelObjectConstants.Describe(backend.WorldLayouts[20]));backend.SetVoxelLayout(1,VoxelObjectConstants.Describe(backend.WorldLayouts[21]));residentCells=true;}
@@ -46,10 +46,11 @@ partial class Program
                 ref var r=ref backend.AddVoxelRecord();VulkanVoxels.FillRecord(ref r,948200,MatrixD.CreateTranslation(.1*step,0,0),Vector3D.Zero,0,0,null,default);r.Flags=512u;r.Cascades=0xFF;r.Radius=-1;}
             else backend.AddWorldPacket(pipe,948104,948103,0,0,0,VulkanVoxelMaterials.Object(backend.WorldLayouts[pipe],MatrixD.CreateTranslation(.1*step,0,0),Vector3D.Zero,0,0,null,default),null,1,512u);
             if(companion)backend.AddWorldPacket(20,948104,948103,0,0,0,VulkanVoxelMaterials.Object(backend.WorldLayouts[20],MatrixD.CreateTranslation(-1.5,0,-2),Vector3D.Zero,0,0,null,default),null,1,512u);
+            for(int i=0;i<extra;++i)backend.AddWorldPacket(20,948105,948103,0,0,0,VulkanVoxelMaterials.Object(backend.WorldLayouts[20],MatrixD.CreateTranslation(-1.5,0,-2-i*.01),Vector3D.Zero,0,0,null,default),null,1,512u);
             backend.QueueWorld(WorldConstants.Frame(backend.WorldFrameLayout,MatrixD.Identity,projection,64,64,light,postprocess:post.Settings),NativeBackend.MatrixValues(projection),NativeBackend.MatrixValues(MatrixD.Invert(projection)));
             Check(backend.BeginFrame(projection,Vector3.Forward,Vector3.One,Vector3.Zero,Color.Black),"voxel owner frame step="+step+" pipelined="+pipelined);
             Call("Backend.GuestFrame","Capture");frame=(uint)Call("Backend.GuestFrame","U32",16);Call("Backend.SceneView","Set",64,64,0d,0d,0d,0f,0f,-1f);Call("Backend.GuestPassList","SubmitFrame",submit);
-            if(pipelined)backend.EndFrameAsync();else backend.EndFrame();return(backend.ReadbackGbufferColor(64,64),backend.ReadbackMotion(64,64));
+            if(pipelined)backend.EndFrameAsync();else backend.EndFrame();if(!read)return default;return(backend.ReadbackGbufferColor(64,64),backend.ReadbackMotion(64,64));
         }
         (byte[] G,float[] M) Run(bool pipelined=false,bool resident=false,uint pipe=20,bool companion=false){(byte[],float[]) last=default;for(int step=0;step<4;++step)last=Frame(step,pipelined&&step==3,resident,pipe,companion);return last;}
         bool Close(float[] a,float[] b)=>a.Length==b.Length&&a.Zip(b,(x,y)=>Math.Abs(x-y)<=1e-3f).All(v=>v);
@@ -94,6 +95,17 @@ partial class Program
                 ulong before=Runs();var restoredResident=Run(true,true);
                 Check(Runs()>=before+4&&restoredResident.G.SequenceEqual(stock.G)&&restoredResident.M.SequenceEqual(stock.M),$"bindless: after unregister the resident cell returns to the bindless main view ({Runs()-before} indirect draws)");
                 backend.RemoveVoxelCell(948200);
+            }
+            // Growing frames without readback, as in play: a velocity twin reads last frame's object rows, and the other
+            // frame slot then outgrows its object buffer after waiting only for its own older frame.
+            if(bindless){
+                // 200,000 triangles a packet keep the GPU busy past the next frame's preparation.
+                backend.BeginUploads();backend.UploadVoxelMesh(948105,new[]{V(-1,-1),V(1,-1,1),V(0,1,2)},Enumerable.Range(0,600000).Select(i=>(uint)(i%3)).ToArray());backend.EndUploads();
+                Register(magenta);Frame(0,false,true);ulong before=Runs();
+                foreach(int extra in new[]{20,20,20,40,40,40,80,80,80,160,160,160})Frame(1,true,true,extra:extra,read:false);
+                Frame(1);Check(Runs()>before,"bindless: velocity cells draw in the growing frames");
+                Check(backend.GetStats().ValidationErrors==0,"bindless: a growing object buffer stays alive for the frame still reading its rows: "+backend.GetStats().Detail);
+                backend.RemoveVoxelCell(948200);residentCells=false;Call("Backend.GuestPassList","UnregisterRoot",owner);
             }
             Run();Check(backend.GetPostprocessGeneration(4137).Retired==0,"voxel owner bundles retire after completed submissions");
             Check(backend.GetStats().ValidationEnabled!=0&&backend.GetStats().ValidationErrors==0,"voxel owners have zero core/synchronization errors");

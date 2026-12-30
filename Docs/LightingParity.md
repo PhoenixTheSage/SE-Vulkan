@@ -4809,3 +4809,27 @@ The old limit of 16 mostly hid it; the DX11 limit of 4 exposed it.
 equal distance (0 inside the bounds) the light that had a map keeps it.
 `LightSelectionTests` checks the ranking against the installed comparer and that
 a shuffled query order leaves the shadowed set unchanged.
+
+## 2026-12-29: resident voxel history buffer and late upload batches
+
+Two validation errors in live runs, both real renderer faults.
+
+`VUID-vkDestroyBuffer-buffer-00922` named `world_buffer` (usage 0x30, the
+per-slot object buffer). The resident voxel velocity twin read last frame's
+matrix rows straight from the other slot's object buffer (set 3 binding 131).
+That slot's next frame waits only for its own older frame, so it could rewrite
+or free the buffer while the GPU still read it: the same pattern as the
+previous-frame buffer lifetime fix above, added later with resident voxels.
+A rewrite gives wrong rock motion without any validation error.
+`prepare_voxel_resident` now copies those rows into a buffer of its own slot.
+`GuestDepthGpuTests --voxel-owners-only` grows the object buffer under GPU load
+without readback; it fails on the previous DLL and passes now. The October
+sighting predates this binding and stays unexplained by it.
+
+`VUID-VkSubmitInfo2-semaphore-03882` appeared with two build stages. After
+`begin_frame` closed the upload batch, a growing GPU-scene slot buffer
+(`latch_opaque_reference_slot`) reopened the on-demand batch. An upload during
+that recording, such as a pack updating its textures, joined the open batch,
+which was submitted at the next `begin_frame`: after the frame that read it, and
+with a lower timeline value. `begin_frame` now closes the batch again just before
+recording starts, so such uploads are submitted ahead of their frame.
