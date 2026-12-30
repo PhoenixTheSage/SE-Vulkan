@@ -10,7 +10,7 @@ struct GuestPipeline {
     uint32_t group_z{1}, contract{}, constant_bytes[8]{};
     VkFormat output_formats[5]{};
     uint32_t input_dims[48]{}, input_arrayed[48]{}, input_depth[48]{}, input_number[48]{}, output_dims[5]{};
-    bool bus{}, compute{}, geometry{};
+    bool bus{}, compute{}, geometry{}, particles{};
 };
 struct GuestImage {
     uint32_t specification{};
@@ -29,6 +29,7 @@ struct GuestPass {
     uint32_t mark{}, compose{}, width{}, height{}, uniform_bytes{}, flags{};
     uint64_t pipeline{}, storage{}; uint8_t uniforms[256]{}; uint64_t sampled[48]{};
     uint32_t depth{1}; bool extended{};
+    uint32_t vertices{}, instances{}; // a pack's particles; 0 vertices is the fullscreen triangle
     uint64_t outputs[5]{};
     std::vector<uint8_t> constants[8];
 };
@@ -254,6 +255,7 @@ uint64_t guest_create_pipeline(const void* vs, uint64_t vs_bytes, const char* vs
         stored.vertex = vertex; stored.pixel = pixel; stored.descriptors = descriptors; stored.compute = compute;
         stored.contract = contract;
         stored.geometry = !compute && std::strcmp(vs_entry, "geometry_vertex") == 0;
+        stored.particles = !compute && !contract && std::strcmp(vs_entry, "__vertex_shader") == 0;
         if (compute) {
             const auto* entry = spvReflectGetEntryPoint(&pr, ps_entry);
             if (!entry || !entry->local_size.x || !entry->local_size.y || !entry->local_size.z || (!contract && entry->local_size.z != 1))
@@ -318,6 +320,9 @@ uint64_t guest_create_pipeline(const void* vs, uint64_t vs_bytes, const char* vs
                 if (stored.geometry)
                     for (int format : { 2, 4 })
                         stored.draw[format][5] = world_graphics(vertex, vs_entry, pixel, ps_entry, layout, {}, {}, &formats[format], 1, false, false, false, false, 7);
+                // Particles blend among themselves as premultiplied color over what is there.
+                if (stored.particles)
+                    stored.draw[1][5] = world_graphics(vertex, vs_entry, pixel, ps_entry, layout, {}, {}, &formats[1], 1, false, false, false, false, 5);
                 stored.pipeline = stored.draw[1][0];
             }
         }
@@ -429,7 +434,7 @@ void guest_update_image(uint64_t id, const void* data, uint64_t bytes) {
     destroy_buffer(staging);
 }
 
-void guest_submit(const SevkGuestPass* passes, uint32_t count) {
+void guest_submit(const SevkGuestPass* passes, uint32_t count, uint32_t vertices = 0, uint32_t instances = 0) {
     if (count && !passes) throw std::runtime_error("null guest passes");
     if (count > 256) throw std::runtime_error("too many guest passes");
     for (uint32_t i = 0; i < count; ++i) {
@@ -449,6 +454,7 @@ void guest_submit(const SevkGuestPass* passes, uint32_t count) {
         pass.pipeline = passes[i].pipeline; pass.storage = passes[i].storage; pass.uniform_bytes = std::min(passes[i].uniform_bytes, 256u); pass.flags = passes[i].reserved;
         std::memcpy(pass.uniforms, passes[i].uniforms, pass.uniform_bytes);
         std::memcpy(pass.sampled, passes[i].sampled, sizeof(passes[i].sampled));
+        pass.vertices = vertices; pass.instances = instances;
         guest.passes.push_back(pass);
         guest.has_early_owned|=(pass.flags&4096u)!=0;
     }
@@ -1136,7 +1142,9 @@ bool guest_draw_bus(VkCommandBuffer cmd, const GuestPass& pass, GuestPipeline& p
     }
     bool depth = (pass.flags & 1) != 0, geometry = (pass.flags & 64) != 0;
     if (geometry && !pipeline.geometry) return false;
-    int mode = geometry ? 5 : depth ? 4 : pass.compose == 1 ? 2 : pass.compose == 2 ? 3 : (pass.compose == 0 || pass.compose == 6) ? 1 : 0;
+    const bool particles = pass.vertices != 0;
+    if (particles && (!pipeline.particles || geometry || depth || to_hdr)) return false;
+    int mode = geometry || particles ? 5 : depth ? 4 : pass.compose == 1 ? 2 : pass.compose == 2 ? 3 : (pass.compose == 0 || pass.compose == 6) ? 1 : 0;
     GuestImage* target = nullptr;
     PostImage* tracked = nullptr;
     VkImageView color = world.hdr.view; uint32_t tw = extent.width, th = extent.height; bool hdr_target = true;
@@ -1212,11 +1220,20 @@ bool guest_draw_bus(VkCommandBuffer cmd, const GuestPass& pass, GuestPipeline& p
             if (vertex_count > 6000000 || vertex_count % 3) throw std::runtime_error("invalid guest triangle count");
         }
     }
+    if (particles) {
+        // Everything sampled so far was made ready for pixel and compute shaders only.
+        VkMemoryBarrier2 ready{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+        ready.srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        ready.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        ready.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT; ready.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+        VkDependencyInfo info{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO }; info.memoryBarrierCount = 1; info.pMemoryBarriers = &ready;
+        vkCmdPipelineBarrier2(cmd, &info);
+    }
     vkCmdBeginRendering(cmd, &rendering);
     vkCmdSetViewport(cmd, 0, 1, &viewport); vkCmdSetScissor(cmd, 0, 1, &scissor);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout, 0, 1, &set, 0, nullptr);
-    vkCmdDraw(cmd, vertex_count, 1, 0, 0);
+    vkCmdDraw(cmd, particles ? pass.vertices : vertex_count, particles ? pass.instances : 1, 0, 0);
     vkCmdEndRendering(cmd);
     VkImageLayout outgoing = hdr_target && mark >= 4 ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : hdr_target ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     if (outgoing != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)

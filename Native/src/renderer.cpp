@@ -4007,6 +4007,11 @@ int32_t SEVK_CALL sevk_guest_update_image(void* ctx,uint64_t id,const void* data
 int32_t SEVK_CALL sevk_guest_submit(void* ctx,const SevkGuestPass* passes,uint32_t count){
     return call(ctx,[&](Renderer& r){r.guest_submit(passes,count);return 0;});
 }
+int32_t SEVK_CALL sevk_guest_submit_instanced(void* ctx,const SevkGuestPass* pass,uint32_t vertices,uint32_t instances){
+    return call(ctx,[&](Renderer& r){
+        if(!vertices || vertices%3 || vertices>3072 || instances>16000000u/vertices)throw std::runtime_error("invalid guest instance count");
+        if(instances)r.guest_submit(pass,1,vertices,instances);return 0;});
+}
 int32_t SEVK_CALL sevk_guest_create_pipeline2(void* ctx,const void* vs,uint64_t vs_bytes,const char* vs_entry,const void* ps,uint64_t ps_bytes,const char* ps_entry,uint32_t contract,uint64_t* pipeline){
     return call(ctx,[&](Renderer& r){if(!pipeline || contract<1 || contract>2)throw std::runtime_error("invalid extended guest pipeline");*pipeline=r.guest_create_pipeline(vs,vs_bytes,vs_entry,ps,ps_bytes,ps_entry,contract);return 0;});
 }

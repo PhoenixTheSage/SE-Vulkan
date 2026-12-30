@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Plugins can draw their own particles through Anomaly.
 - Plugins that draw through Anomaly can tell which game frame is being drawn, so moving things they add stay in place on moving ships.
 - The game's render overrides for clouds and atmosphere work on Vulkan, so a plugin that draws its own clouds can hide the game's.
 - Planet clouds have the same thickness as on DX11. Their transparency was read without its color curve, so thin cloud and cloud edges were drawn too strongly: the night sky was up to twice as bright as on DX11, and day clouds were too large.

@@ -177,6 +177,35 @@ public sealed partial class NativeBackend
         finally { if (pin.IsAllocated) pin.Free(); }
     }
 
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int GuestInstancedFn(IntPtr ctx, IntPtr pass, uint vertices, uint instances);
+    static GuestInstancedFn guestInstanced;
+    static bool guestInstancedProbed;
+    internal bool GuestDrawsInstances
+    {
+        get
+        {
+            if (!guestInstancedProbed)
+            {
+                try { guestInstanced = Marshal.GetDelegateForFunctionPointer<GuestInstancedFn>(GetSymbol("sevk_guest_submit_instanced")); }
+                catch (Exception e) when (e is EntryPointNotFoundException or ArgumentNullException) { }
+                guestInstancedProbed = true;
+            }
+
+            return guestInstanced != null;
+        }
+    }
+
+    internal bool GuestSubmitInstanced(int mark, int width, int height, ulong pipeline, ulong storage, byte[] uniforms, ulong[] sampled, int flags, int vertices, int instances)
+    {
+        if (context == IntPtr.Zero || !GuestDrawsInstances || vertices <= 0 || instances < 0) return false;
+        EnsureGuest();
+        // Compose 5: into the image, no merge.
+        var packet = GuestPacket(mark, 5, width, height, pipeline, storage, uniforms, sampled, flags);
+        var pin = GCHandle.Alloc(packet, GCHandleType.Pinned);
+        try { Check(guestInstanced(context, pin.AddrOfPinnedObject(), (uint)vertices, (uint)instances), context); return true; }
+        finally { if (pin.IsAllocated) pin.Free(); }
+    }
+
     internal void GuestReadback(ulong id, byte[] rgba)
     {
         if (context == IntPtr.Zero || rgba == null) return;

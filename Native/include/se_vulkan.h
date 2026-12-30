@@ -676,6 +676,9 @@ SEVK_API int32_t SEVK_CALL sevk_guest_create_pipeline(void* ctx, const void* vs,
 SEVK_API int32_t SEVK_CALL sevk_guest_create_image(void* ctx, uint64_t id, uint32_t width, uint32_t height, uint32_t depth, uint32_t format);
 SEVK_API int32_t SEVK_CALL sevk_guest_update_image(void* ctx, uint64_t id, const void* data, uint64_t bytes);
 SEVK_API int32_t SEVK_CALL sevk_guest_submit(void* ctx, const SevkGuestPass* passes, uint32_t count);
+// One pass whose pipeline came with a "__vertex_shader" entry: draws instances into the pass's own RGBA16F image, blended
+// among themselves as premultiplied color. vertices must be a multiple of 3.
+SEVK_API int32_t SEVK_CALL sevk_guest_submit_instanced(void* ctx, const SevkGuestPass* pass, uint32_t vertices, uint32_t instances);
 /* HDR sentinel readback requires a completed world frame and returns RGBA16F.
  * Feature bit16: renderable AfterUpscale output without vendor services,
  * output snapshot sampling for offscreen consumers, Upscale RGBA16F readback. */

@@ -137,6 +137,13 @@ public static class GuestBridge
 
     public static bool SubmitExtended(int mark, int compose, int width, int height, int depth, ulong pipeline, ulong[] outputs, byte[][] constants, ulong[] sampled, int flags = 0) =>
         current != null && current.GuestSubmit2(mark, compose, width, height, depth, pipeline, outputs, constants, sampled, flags);
+    /// <summary>
+    /// Draws instances of a pipeline whose vertex entry is "__vertex_shader" into the pass's own image, blended among themselves
+    /// as premultiplied color. Packs reach it through Anomaly. False without a native library that has it.
+    /// </summary>
+    public static bool SubmitInstanced(int mark, int width, int height, ulong pipeline, ulong storage, byte[] uniforms, ulong[] sampled, int flags, int vertices, int instances) =>
+        current != null && current.GuestSubmitInstanced(mark, width, height, pipeline, storage, uniforms, sampled, flags, vertices, instances);
+    public static bool DrawsInstances() => current != null && current.GuestDrawsInstances;
     public static bool SubmitExtendedBatch(object[][] passes)=>current!=null && current.GuestSubmitBatch2(passes);
 
     public static void CreateImage(ulong id, int width, int height, int depth, int format) =>
