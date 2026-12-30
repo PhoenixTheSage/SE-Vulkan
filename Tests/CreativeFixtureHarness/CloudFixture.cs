@@ -51,6 +51,8 @@ public sealed partial class Plugin
 
     void ExerciseClouds(double seconds)
     {
+        // The picture is taken some frames after it is asked for: hold the camera until it is there.
+        if (System.Linq.Enumerable.Any(captureNames, n => !File.Exists(Path.Combine(reports, n + ".png")))) { ShadowCamera(); return; }
         var earth = System.Linq.Enumerable.First(System.Linq.Enumerable.OfType<Sandbox.Game.Entities.MyPlanet>(Sandbox.Game.Entities.MyEntities.GetEntities()), p => p.StorageName.StartsWith("EarthLike-", StringComparison.OrdinalIgnoreCase));
         var home = earth.PositionComp.GetPosition(); double radius = earth.AverageRadius;
         var sun = Vector3D.Normalize(Sandbox.Game.World.MySector.DirectionToSunNormalized); var side = Vector3D.Normalize(Vector3D.Cross(sun, Vector3D.Up));
@@ -61,7 +63,7 @@ public sealed partial class Plugin
             shadowEye = earth.GetClosestSurfacePointGlobal(ref above) + up * 60; shadowTarget = shadowEye + Vector3D.CalculatePerpendicularVector(up) * 1000; shadowUp = up;
         }
         ShadowCamera();
-        if (seconds < cloudNext || System.Linq.Enumerable.Any(captureNames, n => !File.Exists(Path.Combine(reports, n + ".png")))) return;
+        if (seconds < cloudNext) return;
         var settings = CloudSettings(); var assembly = settings.GetType().Assembly;
         void Set(string name, object value) { var p = settings.GetType().GetProperty(name); p.SetValue(settings, p.PropertyType.IsEnum ? Enum.ToObject(p.PropertyType, value) : value); }
         void Master(bool on)
