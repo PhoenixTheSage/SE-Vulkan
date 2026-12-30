@@ -31,6 +31,17 @@ $image = [ClientPlugin.Rendering.Content.DdsImage]::Read($bc7.Stream)
 Assert-True ($image.Format -eq 8 -and $image.Srgb -and $image.Data.Length -eq 16) 'BC7 sRGB DDS decoding failed.'
 $bc7.Stream.Dispose()
 
+# Clouds: DX11 keeps 8-bit luminance masks linear and decodes the rest as sRGB.
+function Test-Luminance([uint32]$flags,[uint32]$fourCC,[uint32]$bits) {
+    [byte[]]$header=[byte[]]::new(148)
+    foreach($field in @(@(0,0x20534444),@(4,124),@(76,32),@(80,$flags),@(84,$fourCC),@(88,$bits))){[BitConverter]::GetBytes([uint32]$field[1]).CopyTo($header,$field[0])}
+    return [ClientPlugin.Rendering.Content.DdsImage]::IsLuminance([IO.MemoryStream]::new($header))
+}
+Assert-True (Test-Luminance 0x20000 0 8) '8-bit luminance was not recognized.'
+Assert-True (!(Test-Luminance 4 0x30315844 0)) 'BC7 was taken for luminance.'
+Assert-True (!(Test-Luminance 0x41 0 32)) 'RGBA was taken for luminance.'
+Assert-True (![ClientPlugin.Rendering.Content.DdsImage]::IsLuminance([IO.MemoryStream]::new([byte[]]::new(10)))) 'A truncated header was accepted.'
+
 foreach($variant in @(@('DXT2',3),@('DXT4',4))) {
     $four=[BitConverter]::ToUInt32([Text.Encoding]::ASCII.GetBytes($variant[0]),0)
     $legacy=New-Header 8 8 $four 2

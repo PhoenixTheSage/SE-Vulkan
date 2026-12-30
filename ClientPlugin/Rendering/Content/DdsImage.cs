@@ -89,6 +89,15 @@ namespace ClientPlugin.Rendering.Content
             return faces;
         }
 
+        /// <summary>True for 8-bit and 16-bit luminance files. DX11 loads them as R8 or R8G8, which have no sRGB form, so they
+        /// stay linear there; Read expands them to RGBA8, which has one.</summary>
+        public static bool IsLuminance(Stream stream)
+        {
+            var header = new byte[92];
+            for (int at = 0, read; at < header.Length; at += read) if ((read = stream.Read(header, at, header.Length - at)) <= 0) return false;
+            return BitConverter.ToUInt32(header, 0) == 0x20534444 && (BitConverter.ToUInt32(header, 80) & 0x20000) != 0 && BitConverter.ToUInt32(header, 88) <= 16;
+        }
+
         public static DdsImage Read(Stream stream, bool retainMips = false)
         {
             using (var reader = new BinaryReader(stream, System.Text.Encoding.UTF8, true))

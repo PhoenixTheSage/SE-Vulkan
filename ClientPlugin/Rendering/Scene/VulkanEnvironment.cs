@@ -134,7 +134,7 @@ public sealed class VulkanEnvironment : IDisposable
             var constants=new ReflectedConstantBuffer(backend.EnvironmentLayouts[2],"CloudsConstants",Block(backend.EnvironmentLayouts[2],"CloudsConstants"));NativeBackend.MatrixValues(world,matrixScratch);constants.Set("World",matrixScratch);NativeBackend.MatrixValues(viewProjection,matrixScratch);constants.Set("ViewProj",matrixScratch);constants.Set("Color",color.X,color.Y,color.Z,color.W);
             var model=scene.GetModel(s.Model);if(model==null)throw new FileNotFoundException("Cloud MWM could not be loaded.",s.Model);
             foreach(var part in model.Parts){string cm=part.ColorTexture,am=part.AlphaTexture;if(s.Textures?.Count>0){string path=s.Textures[0],ext=Path.GetExtension(path),stem=path.Substring(0,path.Length-ext.Length);cm=stem+"_cm"+ext;am=stem+"_alphamask"+ext;}
-                var draw=NativeEnvironmentDraw.Create(1,s.ID,constants.Bytes);draw.Mesh=part.Mesh;draw.Color=scene.TextureCache.GetTexture(cm,true);draw.Alpha=scene.TextureCache.GetTexture(am,false);draws.Add(draw);}
+                var draw=NativeEnvironmentDraw.Create(1,s.ID,constants.Bytes);draw.Mesh=part.Mesh;draw.Color=scene.TextureCache.GetTexture(cm,true);draw.Alpha=scene.TextureCache.GetCloudAlpha(am);draws.Add(draw);}
         }
     }
     readonly List<NativeEnvironmentDraw> drawList=new();readonly List<uint> expired=new();readonly float[] matrixScratch=new float[16];

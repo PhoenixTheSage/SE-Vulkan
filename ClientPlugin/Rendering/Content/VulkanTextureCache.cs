@@ -71,6 +71,20 @@ namespace ClientPlugin.Rendering.Content
         // Stock MakeSrgb applies to alpha-mask views too. Formats without an
         // sRGB counterpart (notably BC4) retain their linear native format.
         public ulong GetWorldAlpha(string path)=>GetTexture(path,true);
+        // Cloud shells blend by the mask's value, so it must be read as DX11 reads it: sRGB (Landsky's BC7), except for
+        // luminance files (EarthFarClouds), which stay linear. The file's header is read once per path.
+        public ulong GetCloudAlpha(string path)
+        {
+            if(string.IsNullOrWhiteSpace(path))return 0;var keys=Keys(path);
+            if(keys.Luminance==null)
+            {
+                bool luminance=false;
+                // A missing or unreadable file is reported by GetTexture below.
+                try{if(keys.Resolved.EndsWith(".dds",StringComparison.OrdinalIgnoreCase))using(var stream=MyFileSystem.OpenRead(keys.Resolved))luminance=stream!=null&&DdsImage.IsLuminance(stream);}catch(IOException){}
+                keys.Luminance=luminance?"yes":"no";
+            }
+            return GetTexture(path,keys.Luminance=="no");
+        }
         public int Count => entries.Count + generated.Count + cubes.Count * 6;
         public event Action<string, Exception> LoadFailed;
 
@@ -422,6 +436,7 @@ namespace ClientPlugin.Rendering.Content
         internal sealed class PathKeys
         {
             public readonly string Resolved, Gui, Srgb, Linear;
+            public volatile string Luminance; // null until GetCloudAlpha has read the file's header, then "yes" or "no"
             public PathKeys(string resolved) { Resolved = resolved; Gui = "g:" + resolved; Srgb = "s:" + resolved; Linear = "l:" + resolved; }
             public string For(bool srgb, bool gui) => gui ? Gui : srgb ? Srgb : Linear;
         }
