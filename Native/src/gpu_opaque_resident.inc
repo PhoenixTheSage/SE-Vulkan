@@ -316,7 +316,7 @@ bool gpu_scene_place_members(const std::vector<gpu_scene::ResidentActor>& change
     if(!removed.empty()){std::vector<uint32_t> ids;std::vector<SevkOpaqueActor> tombs;std::vector<SevkOpaqueAppearanceUpdate> empty;
         for(auto& [h,i]:removed){auto t=prospective[i];t.generation=resident.registry.reserve_generation();ids.push_back(i);tombs.push_back(t);empty.push_back({i,0,0,0});
             gpu_scene_rebind_root(i,gpu_scene::ResidentActor{});gpu_scene_rebind_source(i,nullptr);resident.upload.source.actors[i]={};resident.upload.actors[i]=t;resident.upload.handles[i]=0;resident.actor_indices.erase(h);}
-        update_opaque_reference_actors(ids.data(),tombs.data(),uint32_t(ids.size()),nullptr,0,true);update_opaque_reference_appearances(empty.data(),uint32_t(empty.size()),nullptr,0);resident.tombstoned+=removed.size();}
+        update_opaque_reference_actors(ids.data(),tombs.data(),uint32_t(ids.size()),nullptr,0,true,true);update_opaque_reference_appearances(empty.data(),uint32_t(empty.size()),nullptr,0);resident.tombstoned+=removed.size();}
     // Added actors take their slots here; the delta path that follows commits their inputs, objects and appearances.
     for(size_t k=0;k<added.size();k++){resident.actor_indices[added[k]->handle]=slots[k];resident.upload.handles[slots[k]]=added[k]->handle;}
     resident.free_slots.clear();for(auto& [family,list]:pool)resident.free_slots.insert(resident.free_slots.end(),list.begin(),list.end());

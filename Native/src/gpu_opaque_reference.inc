@@ -242,7 +242,7 @@ void init_opaque_reference(const SevkOpaqueReferenceConfig& c,bool shared_geomet
         auto current=std::move(opaque_reference);opaque_reference=std::move(previous);cleanup_opaque_reference();opaque_reference=std::move(current);opaque_stock.ready=false;
     }catch(...){cleanup_opaque_reference();opaque_reference=std::move(previous);throw;}
 }
-void update_opaque_reference_actors(const uint32_t* indices,const SevkOpaqueActor* actors,uint32_t count,const void* objects,uint32_t bytes,bool resident_rebind=false){
+void update_opaque_reference_actors(const uint32_t* indices,const SevkOpaqueActor* actors,uint32_t count,const void* objects,uint32_t bytes,bool resident_rebind=false,bool capacity_validated=false){
     GpuSceneCostScope cost(gpu_scene_costs,GpuSceneCosts::DeltaInputs);
     auto& s=opaque_reference;if(own_frame_open()||!s.initialized||count>s.actors.size()||(!indices&&count)||(!actors&&count)||(objects?uint64_t(count)*128!=bytes:bytes!=0))throw std::runtime_error("invalid opaque batched commit");
     std::vector<SevkOpaqueActor> next;if(gpu_resident_deltas)next.resize(count);else next=s.actors;std::unordered_set<uint32_t> unique;bool capacity_changed=false;
@@ -259,7 +259,8 @@ void update_opaque_reference_actors(const uint32_t* indices,const SevkOpaqueActo
     // Pose, visibility, appearance and source-count commits cannot increase
     // geometry-group/reference capacity. Only family/OLD membership changes
     // invalidate those topology-derived bounds; every input is still validated.
-    if(capacity_changed){if(gpu_resident_deltas){auto complete=s.actors;for(uint32_t i=0;i<count;i++)complete[indices[i]]=next[i];validate_opaque_reference_capacity(complete);}else validate_opaque_reference_capacity(next);}
+    // One step of a larger change whose final state was validated: the state in between may need more, but is never drawn.
+    if(capacity_changed&&!capacity_validated){if(gpu_resident_deltas){auto complete=s.actors;for(uint32_t i=0;i<count;i++)complete[indices[i]]=next[i];validate_opaque_reference_capacity(complete);}else validate_opaque_reference_capacity(next);}
     if(opaque_stock.ready&&capacity_changed)for(uint32_t i=0;i<count;i++){auto& actor=next[gpu_resident_deltas?i:indices[i]];auto& family=s.family_inputs[actor.family];for(uint32_t p=family.first_part;p<family.first_part+family.part_count;p++)if(bool(actor.flags&2)!=bool(opaque_stock.batches[s.part_inputs[p].reserved].input.old))throw std::runtime_error("opaque commit changes batch input contract");}
     // Validate the whole batch before mutation. No GPU wait or selector readback;
     // the owning slot applies actor/object bytes only after its existing fence.
