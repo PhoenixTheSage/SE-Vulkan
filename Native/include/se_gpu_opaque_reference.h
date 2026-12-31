@@ -108,6 +108,8 @@ SEVK_API int32_t SEVK_CALL sevk_readback_spot(void* ctx,uint32_t light,void* dat
 SEVK_API int32_t SEVK_CALL sevk_gpu_scene_supported(void* ctx,uint32_t* supported);
 
 SEVK_API int32_t SEVK_CALL sevk_gpu_scene_topology_counts(void* ctx,uint64_t* counts,uint32_t count);
+// Removed meshes kept because the published topology still lists them: count, bytes (count must be 2).
+SEVK_API int32_t SEVK_CALL sevk_gpu_scene_held_meshes(void* ctx,uint64_t* values,uint32_t count);
 SEVK_API int32_t SEVK_CALL sevk_gpu_scene_reference_sizing(void* ctx,uint64_t* values,uint32_t count);
 
 SEVK_API int32_t SEVK_CALL sevk_gpu_scene_compute_times(void* ctx,uint64_t* values,uint32_t count);

@@ -311,6 +311,10 @@ struct OpaqueStockState {
     struct Batch {SevkOpaqueStockBatch input;VkBuffer vertices{},indices{};};
     struct Geometry {uint64_t id,stamp;VkBuffer vertices,indices;VkDeviceSize vertex_offset,index_offset;};
     std::vector<Batch> batches;std::vector<Geometry> geometry;
+    std::unordered_set<uint64_t> geometry_ids; // the meshes `geometry` lists
+    // Removed meshes the published topology still lists, freed by the first publication that no longer does
+    // (release_held_meshes): in-place membership keeps a family's geometry after its last actor left.
+    std::unordered_map<uint64_t,uint64_t> held;uint64_t held_bytes{},held_floor{};
     uint64_t validated_geometry_stamp{},validated_mesh_revision{};
     bool geometry_validated{};
     bool ready{};
@@ -3102,6 +3106,20 @@ struct Renderer {uint32_t recipe_generation=1;
         fg_publish();tl_post(2);
         tail("tail generated and fg us");slot_index = (slot_index + 1) % slots.size(); return suspended ? 1 : 0;
     }
+    void retire_world_mesh(uint64_t id){auto it=world.meshes.find(id);if(it!=world.meshes.end()){retired.push_back({next_completion,{},it->second});world.meshes.erase(it);++world_mesh_revision;}}
+    // A mesh the published GPU scene still lists stays until a publication drops it: recording validates and binds the
+    // whole list. A model replaced by its owner (ForceReload) is released before the next Build removes its actor.
+    bool hold_listed_mesh(uint64_t id){
+        auto& s=opaque_stock;if(!s.ready||!s.geometry_ids.contains(id))return false;auto it=world.meshes.find(id);if(it==world.meshes.end())return false;
+        uint64_t bytes=it->second.vertices.bytes+uint64_t(it->second.index_count)*4;if(s.held.emplace(id,bytes).second)s.held_bytes+=bytes;return true;
+    }
+    // An id uploaded again is live again.
+    void unhold_mesh(uint64_t id){auto& s=opaque_stock;auto it=s.held.find(id);if(it!=s.held.end()){s.held_bytes-=it->second;s.held.erase(it);}}
+    void release_held_meshes(){
+        auto& s=opaque_stock;
+        for(auto it=s.held.begin();it!=s.held.end();)if(s.ready&&s.geometry_ids.contains(it->first))++it;else{retire_world_mesh(it->first);s.held_bytes-=it->second;it=s.held.erase(it);}
+        s.held_floor=s.held_bytes;
+    }
     void remove(uint32_t kind, uint64_t id) {
         if (recording) throw std::runtime_error("resource removal must precede begin_frame");
         if (!id || kind > 7) throw std::runtime_error("invalid resource kind/id");
@@ -3109,7 +3127,7 @@ struct Renderer {uint32_t recipe_generation=1;
         if (kind == 0) { {std::lock_guard s(stream_mutex);pending_streams.erase(id);} auto it = textures.find(id); if (it != textures.end()) { retired.push_back({ next_completion,it->second,{} }); textures.erase(it); ++texture_removals; recycle_cached_texture(id); } }
         else if(kind == 1) { auto it = meshes.find(id); if (it != meshes.end()) { retired.push_back({ next_completion,{},it->second }); meshes.erase(it); } }
         else if(kind==2) { auto it = stock.meshes.find(id); if (it != stock.meshes.end()) { retired.push_back({ next_completion,{},it->second }); stock.meshes.erase(it); } }
-        else if(kind==3) { auto it=world.meshes.find(id);if(it!=world.meshes.end()){retired.push_back({next_completion,{},it->second});world.meshes.erase(it);++world_mesh_revision;} }
+        else if(kind==3) { if(!hold_listed_mesh(id))retire_world_mesh(id); }
         else if(kind==5){auto it=world.arrays.find(id);if(it!=world.arrays.end()){Texture t{};t.image=it->second;retired.push_back({next_completion,t,{}});world.arrays.erase(it);recycle_cached_array(id);}}
         else if(kind==7){auto it=environment.luts.find(id);if(it!=environment.luts.end()){Texture t{};t.image=it->second.image;retired.push_back({next_completion,t,{}});environment.luts.erase(it);}}
         else if(kind==6){voxel_bindless_release(id);auto it=world.voxel_materials.find(id);if(it!=world.voxel_materials.end()){Mesh m{};m.vertices=it->second.constants;retired.push_back({next_completion,{},m});world.voxel_materials.erase(it);recycle_cached_voxel(id);}}

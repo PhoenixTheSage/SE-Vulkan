@@ -6,6 +6,7 @@
 - When drawing a frame fails, the game stops with the error in its log. Until now it could freeze without a word, because other threads waited for the failed frame.
   - Diagnostics: `SE_VULKAN_DEBUG_LAUNCH_FAIL=N` and `SE_VULKAN_DEBUG_RECORD_FAIL=N` make the Nth frame fail on purpose, in its launch or in its recording.
 - A model file that changed on disk is read again when the game asks for it (`CreateRenderEntity` with `forceReload`), as on DX11. Until now the first version stayed until the world closed.
+  - The old model stays in graphics memory until the GPU scene no longer lists it. Freeing it earlier could stop the renderer ("resident stock geometry generation disappeared") soon after a model was replaced. `SE_VULKAN_GPU_OPAQUE_HELD_MESH_MB` (default 256) sets how much may wait before the scene is rebuilt to free it.
 - Plugins that draw through Anomaly can tell which game frame is being drawn, so moving things they add stay in place on moving ships.
 - The game's render overrides for clouds and atmosphere work on Vulkan, so a plugin that draws its own clouds can hide the game's.
 - Planet clouds have the same thickness as on DX11. Their transparency was read without its color curve, so thin cloud and cloud edges were drawn too strongly: the night sky was up to twice as bright as on DX11, and day clouds were too large.

@@ -32,7 +32,7 @@ void publish_gpu_scene(uint32_t views,uint32_t references,uint32_t draws){
     if(resident.published&&opaque_reference.initialized){wait(next_completion);check(vmaInvalidateAllocation(allocator,opaque_reference.selectors.memory,0,opaque_reference.selectors.bytes),"capture completed selectors for topology replacement");auto states=static_cast<const SevkOpaqueSelector*>(opaque_reference.selectors.mapped);for(uint32_t i=0;i<resident.upload.handles.size();i++)if(resident.registry.contains(resident.upload.handles[i]))resident.registry.selector_handoff(resident.upload.handles[i],states[i]);}
     gpu_scene::Upload upload;{GpuSceneCostScope cost(gpu_scene_costs,GpuSceneCosts::Snapshot);// A retained family whose geometry was replaced since cannot be published without actors to re-register it.
         if(gpu_retain_families)resident.registry.prune_retained([&](const gpu_scene::Family& family){for(auto& model:family.levels)for(auto& part:model->parts){auto it=world.meshes.find(part.geometry.mesh);
-            if(it==world.meshes.end()||it->second.ray_stamp!=part.geometry.generation||(uint64_t)it->second.vertices.handle!=part.geometry.vertex_page||(uint64_t)it->second.indices.handle!=part.geometry.index_page)return false;}return true;});
+            if(it==world.meshes.end()||opaque_stock.held.contains(part.geometry.mesh)||it->second.ray_stamp!=part.geometry.generation||(uint64_t)it->second.vertices.handle!=part.geometry.vertex_page||(uint64_t)it->second.indices.handle!=part.geometry.index_page)return false;}return true;});
         upload=resident.registry.upload(gpu_retain_families);
         // Retained families never cost the publication its texture or part budget.
         if(resident.registry.retained()&&(upload.textures.size()>opaque_caps.texture_capacity||upload.parts.size()>UINT32_MAX/4)){resident.registry.drop_retained();upload=resident.registry.upload(false);}}if(upload.actors.empty())throw std::runtime_error("empty resident GPU publication");
@@ -228,7 +228,7 @@ bool gpu_scene_append_families(const std::vector<gpu_scene::ResidentActor>& chan
     r.gpu_part_inputs.insert(r.gpu_part_inputs.end(),derived.begin(),derived.end());r.part_count+=uint32_t(parts.size());
     for(auto& slot:r.slots)slot.pending_parts.emplace_back(first_part,uint32_t(parts.size()));
     r.batch_count+=uint32_t(new_batches.size());r.ranges.resize(r.batch_count,OpaqueReferenceState::Range{0,0});
-    stock.batches.insert(stock.batches.end(),new_batches.begin(),new_batches.end());stock.geometry.insert(stock.geometry.end(),geometry.begin(),geometry.end());stock.geometry_validated=false;
+    stock.batches.insert(stock.batches.end(),new_batches.begin(),new_batches.end());stock.geometry.insert(stock.geometry.end(),geometry.begin(),geometry.end());for(auto& g:geometry)stock.geometry_ids.insert(g.id);stock.geometry_validated=false;
     r.recording_families=gpu_opaque::recording_family_batches(r.part_inputs,uint32_t(r.family_inputs.size()));r.run_plan_valid=false;r.stock_main_order={};refresh_opaque_distance_fade();
     note_material_slots(r.material_ids,next_materials);r.material_ids=std::move(next_materials);r.materials_checked=UINT64_MAX;
     auto& upload=resident.upload;for(uint32_t k=0;k<added.size();k++){resident.family_indices.emplace(added[k],first_family+k);upload.source.families.push_back(added[k]);}
@@ -361,6 +361,12 @@ void queue_gpu_scene_frame(const SevkOpaqueFrame& frame,const SevkOpaqueView* vi
     // them now, before the scene needs more. Rare: capacity at least doubles the observed peak each time.
     if(opaque_reference_wants_growth()){publish_gpu_scene(opaque_reference.view_capacity,0,0);++opaque_reference_growths;
         std::fprintf(stderr,"GPU-scene references grew to %u of %llu worst case (peak %llu)\n",opaque_reference.reference_capacity,(unsigned long long)opaque_reference.reference_worst,(unsigned long long)opaque_reference_peak.load());std::fflush(stderr);}
+    // Meshes held for the published topology alone (hold_listed_mesh) wait for a publication that happens anyway; past
+    // this much, one is made to free them. SE_VULKAN_GPU_OPAQUE_HELD_MESH_MB sets the amount.
+    static const uint64_t held_limit=[]{const char* v=std::getenv("SE_VULKAN_GPU_OPAQUE_HELD_MESH_MB");return (v?std::strtoull(v,nullptr,10):256ull)<<20;}();
+    if(opaque_stock.held_bytes>opaque_stock.held_floor+held_limit){
+        // Optional work: a capacity refusal leaves the live publication as it was, so keep the meshes and go on.
+        try{publish_gpu_scene(opaque_reference.view_capacity,0,0);}catch(const gpu_opaque::CapacityError&){opaque_stock.held_floor=opaque_stock.held_bytes;}}
     // Rebinding and publication replace tables the in-flight recording reads (materials, parts, buffers): rare, so
     // they wait for it to end.
     // In-place membership changes only actor inputs and needs neither. A binding patch or a family/source/group

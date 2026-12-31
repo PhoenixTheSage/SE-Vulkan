@@ -165,6 +165,9 @@ public sealed partial class NativeBackend {
     GpuTopologyFn gpuReferenceSizing;
     /// <summary>Visible-based reference sizing: capacity, worst case, observed (1/0), peak and latest GPU totals, growths, floor.</summary>
     public ulong[] GetGpuReferenceSizing(){gpuReferenceSizing??=PassFunction<GpuTopologyFn>("sevk_gpu_scene_reference_sizing");var values=new ulong[7];Check(gpuReferenceSizing(context,values,7),context);return values;}
+    GpuTopologyFn gpuHeldMeshes;
+    /// <summary>Removed meshes kept because the published GPU scene still lists them: count, bytes.</summary>
+    public ulong[] GetGpuHeldMeshes(){gpuHeldMeshes??=PassFunction<GpuTopologyFn>("sevk_gpu_scene_held_meshes");var values=new ulong[2];Check(gpuHeldMeshes(context,values,2),context);return values;}
     public ulong[] GetGpuTopologyCounts(){gpuTopology??=PassFunction<GpuTopologyFn>("sevk_gpu_scene_topology_counts");var counts=new ulong[7];Check(gpuTopology(context,counts,7),context);return counts;}
     public void ClearGpuScene(){gpuClear??=PassFunction<NativeFunctions.ContextFn>("sevk_gpu_scene_clear");Check(gpuClear(context),context);}
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]delegate int GpuSelectorFn(IntPtr ctx,ulong actor,out NativeGpuOpaqueSelector selector);

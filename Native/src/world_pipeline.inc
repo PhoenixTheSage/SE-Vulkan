@@ -355,7 +355,7 @@ void upload_world_mesh(uint64_t id,const void* vertices,uint32_t vc,const uint32
             VkBufferCopy v{0,m.vertex_offset,vb},i{vb,m.index_offset,ib};vkCmdCopyBuffer(cmd,staging.handle,m.vertices.handle,1,&v);vkCmdCopyBuffer(cmd,staging.handle,m.indices.handle,1,&i);
             std::array<VkBufferMemoryBarrier2,2> barriers{};for(auto& b:barriers){b.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;b.srcStageMask=VK_PIPELINE_STAGE_2_TRANSFER_BIT;b.srcAccessMask=VK_ACCESS_2_TRANSFER_WRITE_BIT;b.dstStageMask=VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT;b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;b.size=VK_WHOLE_SIZE;}
             barriers[0].buffer=m.vertices.handle;barriers[0].offset=m.vertex_offset;barriers[0].size=vb;barriers[0].dstAccessMask=VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT;barriers[1].buffer=m.indices.handle;barriers[1].offset=m.index_offset;barriers[1].size=ib;barriers[1].dstAccessMask=VK_ACCESS_2_INDEX_READ_BIT;VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};d.bufferMemoryBarrierCount=2;d.pBufferMemoryBarriers=barriers.data();vkCmdPipelineBarrier2(cmd,&d);});
-        m.ray_stamp=++ray.geometry_stamp;destroy_buffer(staging);invalidate_world_recipes(3,id);auto old=world.meshes.find(id);if(old!=world.meshes.end()){saved_shadows=false;retired.push_back({next_completion,{},old->second});old->second=m;}else world.meshes.emplace(id,m);stats.uploaded_bytes+=vb+ib;
+        m.ray_stamp=++ray.geometry_stamp;destroy_buffer(staging);invalidate_world_recipes(3,id);unhold_mesh(id);auto old=world.meshes.find(id);if(old!=world.meshes.end()){saved_shadows=false;retired.push_back({next_completion,{},old->second});old->second=m;}else world.meshes.emplace(id,m);stats.uploaded_bytes+=vb+ib;
     }catch(...){destroy_buffer(staging);destroy_mesh(m);throw;}
 }
 void register_world_mesh_range(uint64_t id,uint64_t source,uint32_t first,uint32_t count){
@@ -364,7 +364,7 @@ void register_world_mesh_range(uint64_t id,uint64_t source,uint32_t first,uint32
     auto& parent=found->second;
     if(!parent.geometry_owner){auto allocation=std::make_shared<Mesh>(parent);parent.geometry_owner=std::move(allocation);}
     Mesh view=parent;view.index_offset+=uint64_t(first)*4;view.index_count=count;view.ray_stamp=++ray.geometry_stamp;
-    invalidate_world_recipes(3,id);auto old=world.meshes.find(id);
+    invalidate_world_recipes(3,id);unhold_mesh(id);auto old=world.meshes.find(id);
     if(old!=world.meshes.end()){retired.push_back({next_completion,{},old->second});old->second=std::move(view);}else world.meshes.emplace(id,std::move(view));
     saved_shadows=false;
 }
