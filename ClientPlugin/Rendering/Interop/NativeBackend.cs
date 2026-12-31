@@ -215,6 +215,17 @@ public sealed partial class NativeBackend : IDisposable
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int EndFrameAsyncFn(IntPtr context);
     private EndFrameAsyncFn endFrameAsync;
     public void EndFrameAsync(){endFrameAsync??=(EndFrameAsyncFn)Marshal.GetDelegateForFunctionPointer(GetSymbol("sevk_end_frame_async"),typeof(EndFrameAsyncFn));Check(endFrameAsync(context),context);}
+    // After a failed launch: drops the calling thread's open frame, so the threads waiting for it go on and the failure
+    // can be reported. Never throws; false with an older native library or when there was nothing to drop.
+    public bool AbandonFrame()
+    {
+        try
+        {
+            if (context == IntPtr.Zero) return false;
+            return ((ContextOnlyFn)Marshal.GetDelegateForFunctionPointer(GetSymbol("sevk_abandon_frame"), typeof(ContextOnlyFn)))(context) == 0;
+        }
+        catch (EntryPointNotFoundException) { return false; }
+    }
     public void RequestReadback() => Check(api.RequestReadback(context), context);
     public void RemoveResource(uint kind, ulong id){Check(api.RemoveResource(context, kind, id), context);DropWorldRecipes(kind,id);}
     public NativeStats GetStats()

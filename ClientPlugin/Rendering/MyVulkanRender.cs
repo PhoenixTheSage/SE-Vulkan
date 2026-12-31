@@ -395,7 +395,8 @@ public sealed partial class MyVulkanRender : IMyRender
         scene.TextureCache.BindLoaderThread();
         try{
             if(BuildStages){BuildStaged(frame);return;}
-            backend.BeginUploads();uploadsOpen=true;BuildFrame(frame);SubmitFrame(frame.DrawScene,false);}
+            try{backend.BeginUploads();uploadsOpen=true;BuildFrame(frame);SubmitFrame(frame.DrawScene,false);}
+            catch(Exception error){FrameThreadFailed("build",error);throw;}}
         finally{RendererCpuProfiler.EndWorker();FrameProfiler.Detach();}
     }
     // Build thread, two stages: stage A(N+1) here, then stage B(N+1) handed to the launch thread once B(N) is done.
@@ -404,7 +405,10 @@ public sealed partial class MyVulkanRender : IMyRender
     {
         bool nativeGate=StageGateEnabled&&lastLaunchCaptured&&frame.DrawScene&&backend.WorldReady&&scene.BuildCaptureEnabled;
         if(!nativeGate)using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.StageGate))WaitStageQueued();
-        var record=StageA(frame);DebugSpin(DebugSpinA);JoinLaunch();FetchWantedDiagnostics();
+        LaunchRecord record;
+        // Stage A often fails because stage B(N) did: report that error, which came first.
+        try{record=StageA(frame);}catch{JoinLaunch();throw;}
+        DebugSpin(DebugSpinA);JoinLaunch();FetchWantedDiagnostics();
         record.Launched=true;lastLaunchCaptured=record.Captured;lock(stageHandoff)launchedStages++;
         var laps=FrameProfiler.Current;FrameProfiler.Detach();
         var cpuSequence=RendererCpuProfiler.ReserveWorker();
@@ -416,8 +420,16 @@ public sealed partial class MyVulkanRender : IMyRender
         FrameProfiler.Adopt(laps);RendererCpuProfiler.BeginWorker(cpuSequence,build:false);
         // SubmitFrame (guest frame callback, recording) also reads the record's emission: stage A has moved on.
         // LaunchFrame reports the world queued right after QueueWorld; the report here only covers an earlier failure.
-        try{using(backend.BindEmission(record.Emission)){LaunchFrame(record);SubmitFrame(record.DrawScene,false);}}
+        try{using(backend.BindEmission(record.Emission)){LaunchFrame(record);DebugFailLaunch(record.WorldQueued);SubmitFrame(record.DrawScene,false);}}
+        catch(Exception error){FrameThreadFailed("launch",error);throw;}
         finally{try{ReportQueued(record);}finally{ReleaseGuestFrames();RendererCpuProfiler.EndWorker();FrameProfiler.Detach();}}
+    }
+    // A frame thread's error reaches the render thread only when that thread is joined, and the join can sit behind native
+    // calls that wait for the failed frame to close. Log it at once and drop the frame.
+    void FrameThreadFailed(string stage,Exception error)
+    {
+        sessionLog?.Fail("Frame "+stage+" failed: "+error.Message,error);
+        backend.AbandonFrame();
     }
     public void Draw(bool draw = true)
     {
@@ -528,6 +540,11 @@ public sealed partial class MyVulkanRender : IMyRender
     // critical path passes the delay straight into the frame time; one with slack absorbs it.
     static long SpinTicks(string name)=>long.TryParse(System.Environment.GetEnvironmentVariable(name),out long us)&&us>0?us*System.Diagnostics.Stopwatch.Frequency/1000000:0;
     static readonly long DebugSpinA=SpinTicks("SE_VULKAN_DEBUG_SPIN_A_US"),DebugSpinB=SpinTicks("SE_VULKAN_DEBUG_SPIN_B_US");
+    // Fault switches (diagnostic): SE_VULKAN_DEBUG_LAUNCH_FAIL=N throws in the Nth world frame's launch after its native
+    // frame opened. SE_VULKAN_DEBUG_RECORD_FAIL=N fails the Nth pipelined recording natively (renderer.cpp).
+    static readonly long DebugLaunchFail=long.TryParse(Environment.GetEnvironmentVariable("SE_VULKAN_DEBUG_LAUNCH_FAIL"),out long launchFail)?launchFail:0;
+    long debugLaunches;
+    void DebugFailLaunch(bool world){if(DebugLaunchFail>0&&world&&frameOpen&&++debugLaunches==DebugLaunchFail)throw new InvalidOperationException("SE_VULKAN_DEBUG_LAUNCH_FAIL: deliberate launch failure.");}
     static void DebugSpin(long ticks){if(ticks==0)return;long end=System.Diagnostics.Stopwatch.GetTimestamp()+ticks;while(System.Diagnostics.Stopwatch.GetTimestamp()<end){}}
     // Stage A ("scene"): through publication and the world constants; returns stage B's record.
     static readonly bool ProfileNativeStages=System.Environment.GetEnvironmentVariable("SE_VULKAN_CRITICAL_PROFILE")=="1";

@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Plugins can draw their own particles through Anomaly.
+- When drawing a frame fails, the game stops with the error in its log. Until now it could freeze without a word, because other threads waited for the failed frame.
+  - Diagnostics: `SE_VULKAN_DEBUG_LAUNCH_FAIL=N` and `SE_VULKAN_DEBUG_RECORD_FAIL=N` make the Nth frame fail on purpose, in its launch or in its recording.
 - A model file that changed on disk is read again when the game asks for it (`CreateRenderEntity` with `forceReload`), as on DX11. Until now the first version stayed until the world closed.
 - Plugins that draw through Anomaly can tell which game frame is being drawn, so moving things they add stay in place on moving ships.
 - The game's render overrides for clouds and atmosphere work on Vulkan, so a plugin that draws its own clouds can hide the game's.

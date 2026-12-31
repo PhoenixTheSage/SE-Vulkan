@@ -79,7 +79,74 @@ internal static class Program
             Check(returned && offOwner != null && offOwner.Message.Contains("precede begin_frame"), "ungated off-owner upload fails with its own thread's error");
             backend.EndFrame();
         }
+        DamagedTextures(backend, Check);
+        if (gate) AbandonedFrame(backend, Check);
         Console.WriteLine(checks + " managed/native checks passed on " + probe.DeviceName);
         return 0;
+    }
+    // A texture that another program is rewriting: cut short, locked or not readable. It loads as missing; nothing throws.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static void DamagedTextures(NativeBackend backend, Action<bool, string> check)
+    {
+        string folder = Path.Combine(Path.GetTempPath(), "SE-Vulkan-InteropTests", "Dds-" + Environment.ProcessId); Directory.CreateDirectory(folder);
+        VRage.FileSystem.MyFileSystem.Init(folder, folder);
+        var header = new byte[128];
+        foreach (var (at, value) in new[] { (0, 0x20534444u), (4, 124u), (8, 0x1007u), (12, 64u), (16, 64u), (28, 1u), (76, 32u), (80, 0x41u), (88, 32u), (92, 0xFFu), (96, 0xFF00u), (100, 0xFF0000u), (104, 0xFF000000u), (108, 0x1000u) })
+            BitConverter.GetBytes(value).CopyTo(header, at);
+        var whole = header.Concat(new byte[64 * 64 * 4]).ToArray();
+        int failures = 0; int name = 0;
+        // Each reader keeps its own result per path, so every case gets a new file.
+        string File_(byte[] bytes) { string path = Path.Combine(folder, "t" + name++ + ".dds"); File.WriteAllBytes(path, bytes); return path; }
+        using var cache = new ClientPlugin.Rendering.Content.VulkanTextureCache(backend);
+        cache.LoadFailed += (_, _) => failures++;
+        check(cache.GetTexture(File_(whole), true) != 0 && failures == 0, "whole DDS loads");
+        foreach (var (label, bytes) in new[] { ("empty", Array.Empty<byte>()), ("cut header", whole.Take(60).ToArray()), ("cut pixels", whole.Take(5000).ToArray()) })
+        {
+            failures = 0;
+            check(cache.GetTexture(File_(bytes), true) == 0 && cache.GetCloudAlpha(File_(bytes)) == 0 && cache.GetWorldCube(File_(bytes)) == 0
+                && cache.GetCubeTextures(File_(bytes)) == null && !cache.GetSize(File_(bytes.Take(12).ToArray()), out _, out _) && failures == 4, label + " DDS loads as missing");
+        }
+        failures = 0;
+        var locks = new List<FileStream>();
+        string Locked() { string path = File_(whole); locks.Add(new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)); return path; }
+        check(cache.GetTexture(Locked(), true) == 0 && cache.GetCloudAlpha(Locked()) == 0 && cache.GetWorldCube(Locked()) == 0 && cache.GetCubeTextures(Locked()) == null
+            && !cache.GetSize(Locked(), out _, out _) && failures == 4, "locked DDS loads as missing");
+        foreach (var held in locks) held.Dispose();
+        // Deleted while another program still has it open.
+        failures = 0; string pending = File_(whole);
+        using (new FileStream(pending, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        {
+            File.Delete(pending);
+            check(cache.GetCloudAlpha(pending) == 0 && failures == 1, "DDS being deleted loads as missing");
+        }
+        string denied = Path.Combine(folder, "folder.dds"); Directory.CreateDirectory(denied);
+        failures = 0; check(cache.GetCloudAlpha(denied) == 0 && failures == 1, "DDS without access loads as missing");
+        Directory.Delete(folder, true);
+    }
+    // The launch thread fails with its frame open while another thread waits for that frame. Last: no frame opens after it.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static void AbandonedFrame(NativeBackend backend, Action<bool, string> check)
+    {
+        using var opened = new ManualResetEventSlim(); using var fail = new ManualResetEventSlim();
+        bool abandoned = false; Exception waiterError = null;
+        var launch = new Thread(() =>
+        {
+            backend.BeginFrame(MatrixD.Identity, Vector3.Zero, Vector3.Zero, Vector3.One, Color.Black);
+            opened.Set(); fail.Wait(); abandoned = backend.AbandonFrame();
+        }) { IsBackground = true };
+        launch.Start(); opened.Wait();
+        var waiter = new Thread(() => { try { backend.UploadTexture(4, 1, 1, 0, new byte[] { 0, 255, 0, 255 }, false); } catch (Exception e) { waiterError = e; } }) { IsBackground = true };
+        waiter.Start();
+        check(!waiter.Join(300), "a thread waits for the open frame");
+        check(!backend.AbandonFrame() && !waiter.Join(100), "only the thread that opened the frame can abandon it");
+        fail.Set(); launch.Join();
+        check(abandoned && waiter.Join(5000) && waiterError == null, "abandoning the frame releases the waiting thread");
+        string refusal = null;
+        try { backend.BeginFrame(MatrixD.Identity, Vector3.Zero, Vector3.Zero, Vector3.One, Color.Black); } catch (InvalidOperationException e) { refusal = e.Message; }
+        check(refusal != null && refusal.Contains("earlier frame failed"), "no frame opens after an abandoned one");
+        backend.RemoveResource(0, 4);
+        check(backend.GetStats().ValidationErrors == 0, "abandoned frame leaves validation clean");
+        var dispose = new Thread(backend.Dispose) { IsBackground = true }; dispose.Start();
+        check(dispose.Join(20000), "dispose completes after an abandoned frame");
     }
 }

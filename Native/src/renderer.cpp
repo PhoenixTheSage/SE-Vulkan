@@ -705,6 +705,14 @@ struct Renderer {uint32_t recipe_generation=1;
     // Two build stages: `recording` stays set until the recording thread ends the command buffer, but once stage B's
     // end_frame_async hands the frame over, stage A runs as the single build thread did during a recording.
     bool frame_gated()const{return recording&&frame_owner!=std::thread::id{}&&frame_owner!=std::this_thread::get_id()&&!tl_recording_thread&&!(build_stages&&(record_pending||record_running));}
+    // A frame that failed while open (its launch threw, or its recording failed). Nobody will close it, so the threads
+    // waiting for that must go on: they, or the join of the failed thread, then report the error. Holds api_mutex.
+    // No later frame opens: this one's acquired image and command buffer were never submitted.
+    std::string frame_fault;
+    void drop_failed_frame(const std::string& why){
+        if(frame_fault.empty())frame_fault=why;
+        recording=false;frame_owner={};opaque_reference.latch_unbegun=false;opaque_reference.next_ready=false;
+    }
     template<class Ready> void wait_record(std::unique_lock<std::mutex>& lock,Ready ready){
         if(!async_submit_enabled){record_cv.wait(lock,ready);return;}
         // The FIFO never takes api_mutex. Check periodically as well as on its
@@ -1427,11 +1435,16 @@ struct Renderer {uint32_t recipe_generation=1;
             if(static const long long spin=[]{const char* v=std::getenv("SE_VULKAN_DEBUG_SPIN_RECORD_US");return v?std::atoll(v):0ll;}();spin>0){auto until=std::chrono::steady_clock::now()+std::chrono::microseconds(spin);while(std::chrono::steady_clock::now()<until){}}
             std::unique_lock lock(api_mutex);record_pending=false;record_running=true;launch_lap_us[1]+=tl_since(entered);
             tl_recording_thread=true;sevk_jobs::tl_pacing_stage=true;record_lock=&lock;if(early_release)world.recording_submission=int32_t(world.active_submission);
-            try{end_frame();tl_post(3);++pipelined_frames;if(checked&&(shadow_image_mask&((1u<<shadow_count)-1))!=predicted)++pipelined_mask_mismatches;}
-            catch(const std::exception& e){record_error=e.what();record_failed=true;}catch(...){record_error="unknown native Vulkan error";record_failed=true;}
+            bool failed=false;
+            try{
+                // Fault switch (diagnostic): SE_VULKAN_DEBUG_RECORD_FAIL=N fails the Nth pipelined recording with its frame open.
+                if(static const long long fail=[]{const char* v=std::getenv("SE_VULKAN_DEBUG_RECORD_FAIL");return v?std::atoll(v):0ll;}();fail>0&&(long long)pipelined_frames+1==fail)throw std::runtime_error("SE_VULKAN_DEBUG_RECORD_FAIL: deliberate recording failure");
+                end_frame();tl_post(3);++pipelined_frames;if(checked&&(shadow_image_mask&((1u<<shadow_count)-1))!=predicted)++pipelined_mask_mismatches;}
+            catch(const std::exception& e){record_error=e.what();record_failed=failed=true;}catch(...){record_error="unknown native Vulkan error";record_failed=failed=true;}
             // std::mutex is not fair: the next frame's back-to-back scene calls could keep winning api_mutex while the
             // finished recording waits for it. Scene calls see relock_wanted and yield (call_scene) until it is in.
             if(!lock.owns_lock()){auto relock=std::chrono::steady_clock::now();relock_wanted.store(true,std::memory_order_release);lock.lock();relock_wanted.store(false,std::memory_order_release);launch_lap_us[4]+=tl_since(relock);}
+            if(failed&&recording)drop_failed_frame(record_error);
             auto cleanup=std::chrono::steady_clock::now();record_lock=nullptr;world.recording_submission=-1;tl_recording_thread=false;rec_view.valid=false;retire_recording_view();record_released.store(false,std::memory_order_release);
             report_cells_emit();record_count("off-lap view cleanup us",std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-cleanup).count());
             {std::lock_guard s(snapshot_mutex);snapshot.work=work;}
@@ -2562,6 +2575,7 @@ struct Renderer {uint32_t recipe_generation=1;
     int begin_frame(const SevkFrameInfo& frame) {
         gap_mark("gap begin_frame start us");if(tl_waited_frame)gap_mark("gap waited frame begin_frame us");struct GapEnd{Renderer* r;~GapEnd(){r->gap_mark("gap begin_frame end us");}} gap_end{this};
         auto lap_at=std::chrono::steady_clock::now();auto lap=[&](int i){auto now=std::chrono::steady_clock::now();begin_lap_us[i]+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(now-lap_at).count());lap_at=now;};
+        if(!frame_fault.empty())throw std::runtime_error("an earlier frame failed: "+frame_fault);
         submitted_frame=frame;jitter_begin_frame();
         guest.depth_ready=0;++guest.catalog_epoch;
         if(!deferred_acquire)join_present();
@@ -3566,6 +3580,14 @@ int32_t SEVK_CALL sevk_replay_build_capture(void* ctx){
 // Census phase of the calling thread (Plan 3 milestone 3); no lock, no wait.
 int32_t SEVK_CALL sevk_set_census_phase(void*,uint32_t phase){Renderer::tl_census_phase=phase;return 0;}
 int32_t SEVK_CALL sevk_end_frame_async(void* context) { return call(context, [&](Renderer& r) { return r.end_frame_async(); }); }
+// Not call(): it must neither wait for a recording nor replay deferred calls, and must keep the thread's last error.
+int32_t SEVK_CALL sevk_abandon_frame(void* context) {
+    if(!context){global_error="null Vulkan context";return -1;}auto* r=static_cast<Renderer*>(context);
+    {std::lock_guard lock(r->api_mutex);
+        // Another thread's open frame is not this caller's to drop. One handed to the recording worker is closed there.
+        if(r->recording&&(r->frame_owner!=std::this_thread::get_id()||r->record_pending||r->record_running))return 1;
+        r->drop_failed_frame("its launch was abandoned");}
+    r->record_cv.notify_all();return 0;}
 int32_t SEVK_CALL sevk_remove_resource(void* context, uint32_t kind, uint64_t id) { return call(context, [&](Renderer& r) { r.remove(kind,id); return 0; }); }
 int32_t SEVK_CALL sevk_get_stats(void* context, SevkStats* stats) {
     auto copy=[&](Renderer& r) {

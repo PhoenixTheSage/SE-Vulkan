@@ -172,6 +172,9 @@ SEVK_API int32_t SEVK_CALL sevk_end_frame(void* context);
 /* Starts end_frame on a native worker. Later calls wait for it and replay
  * whitelisted void calls (queued with copied arguments) in issue order. */
 SEVK_API int32_t SEVK_CALL sevk_end_frame_async(void* context);
+/* The calling thread's frame launch failed: drops its open frame, if any, without submitting it, and releases the
+   threads that wait for it. Terminal for frames: a later begin_frame fails; other calls and sevk_destroy still work. */
+SEVK_API int32_t SEVK_CALL sevk_abandon_frame(void* context);
 SEVK_API int32_t SEVK_CALL sevk_remove_resource(void* context, uint32_t kind, uint64_t id); /* 0 texture,1 mesh,2 stock GBuffer mesh */
 SEVK_API int32_t SEVK_CALL sevk_get_stats(void* context, SevkStats* stats);
 SEVK_API int32_t SEVK_CALL sevk_request_readback(void* context);
