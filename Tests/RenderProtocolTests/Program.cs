@@ -70,6 +70,45 @@ Check(history.Sample(1 + tick, tick * 2, out blended) == secondPose && !blended,
 Check(history.Sample(1 + tick * 2, 0, out blended) == secondPose && !blended, "poses settle when the next tick carries no update");
 Check(!history.Push(firstPose, 1 + tick * 2, false), "camera cut bypasses interpolation");
 Check(!history.Push(secondPose, 2, true), "long gaps restart interpolation history");
+MyRenderMessageSetCameraViewMatrix Camera(bool smooth = true) => new()
+{
+    ViewMatrix = MatrixD.Identity, ProjectionMatrix = Matrix.Identity, ProjectionFarMatrix = Matrix.Identity,
+    CameraPosition = new Vector3D(1e8, 2, 3), FOV = 1, FOVForSkybox = 1, NearPlane = .05f, FarPlane = 20000, Smooth = smooth
+};
+foreach (double bad in new[] { double.NaN, double.PositiveInfinity, double.NegativeInfinity })
+{
+    for (int i = 0; i < 16; ++i)
+    {
+        var world = MatrixD.Identity; world[i / 4, i % 4] = bad;
+        var local = Matrix.Identity; local[i / 4, i % 4] = (float)bad;
+        if (RenderInputGuard.Finite(world) || RenderInputGuard.Finite(local)) throw new Exception("matrix element " + i + " with " + bad + " passes");
+    }
+    Check(true, "every matrix element with " + bad + " is refused");
+    var guard = new CameraInputGuard();
+    Check(guard.Accept(Camera(), out bool smooth) && smooth && !guard.Holding, "valid camera is accepted and stays smooth");
+    var camera = Camera(); camera.CameraPosition.Y = bad;
+    Check(!guard.Accept(camera, out _) && guard.Holding && !guard.Accept(camera, out _), "camera position " + bad + " is refused, also when the frame is drawn again");
+    Check(guard.Accept(Camera(), out smooth) && !smooth && !guard.Holding, "first valid camera after it is a cut");
+    Check(guard.Accept(Camera(), out smooth) && smooth, "second valid camera is smooth again");
+    camera = Camera(); camera.ViewMatrix.M42 = bad;
+    Check(!guard.Accept(camera, out _), "view matrix with " + bad + " is refused");
+    camera = Camera(); camera.ProjectionMatrix.M11 = (float)bad;
+    Check(!guard.Accept(camera, out _), "projection with " + bad + " is refused");
+    camera = Camera(); camera.FOV = (float)bad;
+    Check(!guard.Accept(camera, out _), "field of view " + bad + " is refused");
+}
+var held = new RenderPoseHistory();
+held.Push(firstPose, 1, true); held.Push(secondPose, 1 + tick, true);
+Check(!held.Push(firstPose, 1 + tick * 3, false) && held.Push(secondPose, 1 + tick * 4, true), "interpolation resumes one tick after a held camera");
+Check(RenderInputGuard.Finite(MatrixD.CreateTranslation(1e300, -1e300, 0)), "large finite values pass");
+var update = new MyRenderObjectUpdateData { HasWorldMatrix = true, WorldMatrix = MatrixD.CreateScale(double.NaN), HasLocalMatrix = true, LocalMatrix = Matrix.Identity, HasLocalAABB = true, LocalAABB = new BoundingBox(-Vector3.One, Vector3.One) };
+Check(RenderInputGuard.Clean(update) && !update.HasWorldMatrix && !update.HasLocalMatrix && update.HasLocalAABB, "nonfinite world matrix is removed and valid bounds stay");
+update = new MyRenderObjectUpdateData { HasLocalMatrix = true, LocalMatrix = Matrix.CreateScale(float.NaN) };
+Check(RenderInputGuard.Clean(update) && !update.HasLocalMatrix, "nonfinite local matrix is removed");
+update = new MyRenderObjectUpdateData { HasWorldMatrix = true, WorldMatrix = firstPose, HasLocalAABB = true, LocalAABB = new BoundingBox(new Vector3(float.NaN), Vector3.One) };
+Check(RenderInputGuard.Clean(update) && update.HasWorldMatrix && !update.HasLocalAABB, "nonfinite bounds are removed and a valid matrix stays");
+update = new MyRenderObjectUpdateData { HasWorldMatrix = true, WorldMatrix = firstPose };
+Check(!RenderInputGuard.Clean(update) && update.HasWorldMatrix, "valid update is untouched");
 Console.WriteLine(checks + " production render-protocol, animation and pose checks passed.");
 
 sealed class Tracked : MyRenderMessageBase

@@ -3,10 +3,12 @@
 ## Unreleased
 
 - Plugins can draw their own particles through Anomaly.
+- A model file that changed on disk is read again when the game asks for it (`CreateRenderEntity` with `forceReload`), as on DX11. Until now the first version stayed until the world closed.
 - Plugins that draw through Anomaly can tell which game frame is being drawn, so moving things they add stay in place on moving ships.
 - The game's render overrides for clouds and atmosphere work on Vulkan, so a plugin that draws its own clouds can hide the game's.
 - Planet clouds have the same thickness as on DX11. Their transparency was read without its color curve, so thin cloud and cloud edges were drawn too strongly: the night sky was up to twice as bright as on DX11, and day clouds were too large.
 - Fix a rare stop of the renderer ("opaque commit exceeds immutable batch capacity") when objects vanished and new kinds of objects appeared in the same frame, for example on arriving somewhere else at speed.
+- Fix a renderer stop ("invalid resident pose bounds" or "non-finite environment constant") on leaving a survival pod or switching to third person in it. The game sends a camera that is not a number for one frame there; the last valid camera and object places are now kept for that frame.
 - Fix two renderer faults: rock motion could be read from data the next frame was already replacing, and a texture that a plugin updated during a frame could reach the graphics card after the frame that uses it.
 - Fix the motion of asteroids and planet ground while the camera moves: it held the camera's turning and not its movement, on Vulkan only. DLSS, FSR, Ray Reconstruction and every other effect that uses last frame's picture smeared rock or dropped its history while walking or flying.
 - Save thumbnails, blueprint pictures and enlarged screenshots work on Vulkan; the renderer refused all three. Thumbnails and blueprint pictures leave out the HUD and are written as JPEG when the game asks for it. A 2x, 4x or 8x screenshot draws the world at that size, without DLSS or FSR and, as on DX11, without the HUD; the game stands almost still for a moment while it settles. If the size does not fit in graphics memory, the largest that fits is saved.

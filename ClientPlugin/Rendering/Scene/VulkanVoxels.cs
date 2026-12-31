@@ -143,7 +143,7 @@ public sealed partial class VulkanVoxels : IDisposable
                 uint id=((MyRenderMessageRemoveRenderObject)message).ID;if(!applyActors.Remove(id))return false;ops.Add(new Op{Kind=OpKind.Remove,Id=id});return true;
             case MyRenderMessageEnum.UpdateRenderObject:
                 var update=(MyRenderMessageUpdateRenderObject)message;if(!applyActors.Contains(update.ID))return false;
-                try{if(update.Data.HasWorldMatrix)ops.Add(new Op{Kind=OpKind.Matrix,Id=update.ID,Matrix=update.Data.WorldMatrix});}finally{update.Data.Clean();}return true;
+                try{RenderInputGuard.Clean(update.Data);if(update.Data.HasWorldMatrix)ops.Add(new Op{Kind=OpKind.Matrix,Id=update.ID,Matrix=update.Data.WorldMatrix});}finally{update.Data.Clean();}return true;
             case MyRenderMessageEnum.UpdateRenderEntity:
                 var appearance=(MyRenderMessageUpdateRenderEntity)message;if(!applyActors.Contains(appearance.ID))return false;if(appearance.Dithering.HasValue)ops.Add(new Op{Kind=OpKind.Dither,Id=appearance.ID,Dither=appearance.Dithering.Value});return true;
         }

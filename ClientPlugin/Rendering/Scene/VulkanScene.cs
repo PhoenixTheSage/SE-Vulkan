@@ -320,6 +320,7 @@ namespace ClientPlugin.Rendering.Scene
                     var create = (MyRenderMessageCreateRenderEntity)message;
                     var entity = Create(create.ID, create.DebugName, create.WorldMatrix, create.Flags);
                     if(OldResources.Initialized&&create.ForceReload&&(create.Flags&RenderFlags.ForceOldPipeline)!=0)OldResources.Remove(create.Model);
+                    if(create.ForceReload&&create.Model!=null)models.Forget(create.Model,model=>{foreach(var user in actors.Values)if(user.A.Model==model)return true;return false;});
                     SetModel(entity, models.Get(create.Model, create.Rescale));
                     return true;
                 case MyRenderMessageEnum.CreateRenderCharacter:
@@ -349,7 +350,7 @@ namespace ClientPlugin.Rendering.Scene
                     // a clean packet for its next owner, including missing actors.
                     try
                     {
-                        if (update.Data.HasWorldMatrix) update.Data.HasLocalMatrix = false;
+                        RenderInputGuard.Clean(update.Data);
                         ActorData updated;
                         if (actors.TryGetValue(update.ID, out updated)){CaptureMotion(update);if(update.Data.HasLocalAABB){updated.ModelBoundsOwned=false;if(!updated.Actor.HasLocalAabb || updated.Actor.LocalAabb!=update.Data.LocalAABB)MarkGeometry(updated);}updated.Actor.SetTransforms(update.Data);}
                     }
@@ -385,7 +386,7 @@ namespace ClientPlugin.Rendering.Scene
                     if (actors.TryGetValue(parenting.ID, out child) && actors.TryGetValue(parenting.CullObjectID, out parent))
                     {
                         ForgetMotion(parenting.ID);
-                        SetActorParent(parent.Actor, child.Actor, parenting.ChildToParent);
+                        SetActorParent(parent.Actor, child.Actor, parenting.ChildToParent is { } link && !RenderInputGuard.Finite(link) ? null : parenting.ChildToParent);
                     }
                     return true;
                 case MyRenderMessageEnum.UpdateRenderComponent:

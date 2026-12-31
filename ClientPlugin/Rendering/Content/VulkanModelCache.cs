@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using ClientPlugin.Diagnostics;
 using ClientPlugin.Rendering.Interop;
@@ -260,6 +261,42 @@ namespace ClientPlugin.Rendering.Content
             return new ParsedModel { Model = model, Tangents = tangents, Bitangents = bitangents, Normals = normals };
         }
 
+        // DX11's MyMeshes.RemoveMesh for CreateRenderEntity with ForceReload: the next Get reads the file again. DX11
+        // keeps LODs inside the mesh, so they go too. A model that is still in use only leaves the cache; its native
+        // meshes stay until Clear (DX11 frees them under the actor).
+        private readonly List<VulkanModel> abandoned = new List<VulkanModel>();
+        public void Forget(string path, Func<VulkanModel, bool> inUse)
+        {
+            lock (gate)
+            {
+                foreach (string rootKey in MatchingKeys(path))
+                {
+                    var root = models[rootKey]; models.Remove(rootKey);
+                    if (root == null) continue;
+                    var dropped = new List<VulkanModel> { root };
+                    string rootPath = VulkanTextureCache.ResolvePath(root.Name);
+                    foreach (var descriptor in root.LodDescriptors)
+                    {
+                        string lod = descriptor.GetModelAbsoluteFilePath(rootPath);
+                        if (string.IsNullOrWhiteSpace(lod)) continue;
+                        string key = lod + "@" + root.Scale.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+                        if (prefetched.TryRemove(key, out var pending)) pending.ContinueWith(t => t.Result.Dispose(), System.Threading.Tasks.TaskContinuationOptions.OnlyOnRanToCompletion);
+                        // Another model may name the same LOD file.
+                        if (models.TryGetValue(key, out var loaded) && !models.Values.Any(other => other?.LodModels != null && Array.IndexOf(other.LodModels, loaded) >= 0)) { if (loaded != null) dropped.Add(loaded); models.Remove(key); }
+                    }
+                    if (inUse(root)) abandoned.AddRange(dropped);
+                    else if (DeferReleases) pendingReleases.AddRange(dropped);
+                    else foreach (var model in dropped) Release(model);
+                }
+            }
+        }
+        private List<string> MatchingKeys(string path)
+        {
+            string prefix = path + "@"; var keys = new List<string>();
+            foreach (string key in models.Keys) if (key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && key.IndexOf('@', prefix.Length) < 0) keys.Add(key);
+            return keys;
+        }
+
         public VulkanModel PutRuntime(string name, MyModelData data) { lock (gate) return PutRuntimeLocked(name, data); }
         private VulkanModel PutRuntimeLocked(string name, MyModelData data)
         {
@@ -497,7 +534,7 @@ namespace ClientPlugin.Rendering.Content
             model.ExpandedVertexBytes=model.UploadedVertexBytes=model.IndexBytes=model.SkinVertexBytes=model.SkinIndexBytes=0;
         }
 
-        public void Clear() { lock (gate) { foreach (var pending in prefetched.Values) pending.ContinueWith(t => t.Result.Dispose(), System.Threading.Tasks.TaskContinuationOptions.OnlyOnRanToCompletion); prefetched.Clear(); FlushReleases(); foreach (var model in models.Values) Release(model); models.Clear(); } }
+        public void Clear() { lock (gate) { foreach (var pending in prefetched.Values) pending.ContinueWith(t => t.Result.Dispose(), System.Threading.Tasks.TaskContinuationOptions.OnlyOnRanToCompletion); prefetched.Clear(); FlushReleases(); foreach (var model in models.Values) Release(model); models.Clear(); foreach (var model in abandoned) Release(model); abandoned.Clear(); } }
         // Frame split (milestone 6): a runtime model replaced during Apply may still be drawn by the frame Build is
         // assembling, so its native meshes are released at the hand-off, once that Build has joined.
         public bool DeferReleases;

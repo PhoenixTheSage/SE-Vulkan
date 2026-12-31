@@ -53,6 +53,8 @@ public sealed partial class MyVulkanRender : IMyRender
     private MyRenderSettings renderConfiguration=MyRenderSettings.Default;
     private readonly VulkanFrameRate frameRate = new();
     private RenderPoseHistory cameraHistory;
+    private CameraInputGuard cameraGuard;
+    private bool cameraRefusalLogged;
     private bool interpolate, cameraBlended;
     private long interpolatedCameraFrames;
     private MatrixD latestCameraView;
@@ -464,6 +466,7 @@ public sealed partial class MyVulkanRender : IMyRender
         scene.TextureCache.BindOwnerThread(); scene.TextureCache.DrainPendingLoads(); media?.Poll();
         environment.ApplyTime=CurrentDrawTime.Seconds; environment.ApplyGameplayFrame=gameplayFrame;
         using(RendererCpuProfiler.Measure(RendererCpuProfiler.Phase.Messages))ProcessMessages(draw);
+        if (!haveCamera && cameraGuard.Holding) drawScene = false; // no valid camera yet to draw the world from
         double elapsed = CurrentDrawTime.Seconds - updateArrival;
         scene.SampleMotion(interpolate && draw && drawScene, lastUpdateTime, elapsed);
         if (haveCamera)
@@ -911,6 +914,14 @@ public sealed partial class MyVulkanRender : IMyRender
     private void Process(MyRenderMessageBase message)
     {
         annotation = (int)message.MessageType;
+        bool cameraContinuous = false;
+        if (message.MessageType == MyRenderMessageEnum.SetCameraViewMatrix &&
+            !cameraGuard.Accept((MyRenderMessageSetCameraViewMatrix)message, out cameraContinuous))
+        {
+            if (!cameraRefusalLogged) { cameraRefusalLogged = true; sessionLog?.Write("The game sent a camera that is not a number; the last valid camera stays in use. Further cases are not logged."); }
+            VulkanDiagnostics.Message(message.MessageType, MessageDisposition.Handler);
+            return;
+        }
         // Split: these touch Build state directly (clears, device and render settings), or replace and unload native
         // textures (generated textures, texture unloads) that Build's frame and its upload batch may use; every
         // handler sees them joined. All are rare (load, unload, settings), so the join costs no steady-state overlap.
@@ -944,7 +955,7 @@ public sealed partial class MyVulkanRender : IMyRender
             case MyRenderMessageEnum.DrawScene: drawScene = true; break;
             case MyRenderMessageEnum.SetCameraViewMatrix:
                 var cam = (MyRenderMessageSetCameraViewMatrix)message;
-                haveCamera = true; voxelFar = cam.FarPlane; cameraSmooth = cam.Smooth;
+                haveCamera = true; voxelFar = cam.FarPlane; cameraSmooth = cameraContinuous;
                 cameraCullProjection = cam.ProjectionMatrix; cameraFarProjection = cam.ProjectionFarMatrix;
                 cameraProjection=cam.FOV>0?ReverseDepth(Matrix.CreatePerspectiveFovRhInfiniteComplementary(cam.FOV,BackBufferResolution.X/(float)BackBufferResolution.Y,cam.NearPlane)):cam.ProjectionMatrix;cameraProjection.M31=cam.ProjectionOffsetX;cameraProjection.M32=cam.ProjectionOffsetY;
                 latestCameraView = cam.ViewMatrix;
@@ -954,7 +965,7 @@ public sealed partial class MyVulkanRender : IMyRender
                 {
                     var pose = cameraWorld;
                     pose.Translation = latestCameraPosition;
-                    cameraHistory.Push(pose, messageTime, cam.Smooth);
+                    cameraHistory.Push(pose, messageTime, cameraContinuous);
                 }
                 cameraBlended = false;
                 break;
@@ -1012,7 +1023,7 @@ public sealed partial class MyVulkanRender : IMyRender
                 foreach (string file in ((MyRenderMessageUnloadTextures)message).Files) scene.TextureCache.Unload(file); break;
             case MyRenderMessageEnum.UnloadData:
                 lastViewClip=0;sessionLog?.UnloadSession();textureMultipliers=MyTextureDebugMultipliers.Defaults;
-                decals?.Clear();particleCameraReset=true;haveCamera=false;cameraBlended=false;cameraHistory=default;lastUpdateTime=0;particles?.Clear();environment?.Clear(); voxels?.BindOwnerThread(); voxels?.Clear(); scene.Clear(); sprites.Clear(); generated.Clear(); break;
+                decals?.Clear();particleCameraReset=true;haveCamera=false;cameraGuard=default;cameraBlended=false;cameraHistory=default;lastUpdateTime=0;particles?.Clear();environment?.Clear(); voxels?.BindOwnerThread(); voxels?.Clear(); scene.Clear(); sprites.Clear(); generated.Clear(); break;
             case MyRenderMessageEnum.DebugDrawLine3D: debugLines.Add((MyRenderMessageDebugDrawLine3D)message); break;
             case MyRenderMessageEnum.DebugClearPersistentMessages: debugLines.ClearPersistent(); break;
             case MyRenderMessageEnum.SetFrameTimeStep: animationClock.StepOverride = ((MyRenderMessageSetFrameTimeStep)message).TimeStepInSeconds; break;
