@@ -143,6 +143,19 @@ public static class GuestBridge
     /// </summary>
     public static bool SubmitInstanced(int mark, int width, int height, ulong pipeline, ulong storage, byte[] uniforms, ulong[] sampled, int flags, int vertices, int instances) =>
         current != null && current.GuestSubmitInstanced(mark, width, height, pipeline, storage, uniforms, sampled, flags, vertices, instances);
+    /// <summary>
+    /// Draws instances into the GBuffer, depth and motion, after the game's solid objects and before light. The pixel shader writes
+    /// SV_Target0 to 3. False without a native library that has it.
+    /// </summary>
+    public static bool SubmitGeometry(ulong pipeline, byte[] uniforms, ulong[] sampled, int vertices, int instances) =>
+        current != null && current.GuestSubmitGeometry(pipeline, uniforms, sampled, vertices, instances);
+    /// <summary>
+    /// Runs compute threads before those draws. They write a lasting buffer (image format 9, width in bytes) through u0.
+    /// </summary>
+    public static bool SubmitSimulation(ulong pipeline, byte[] uniforms, ulong[] sampled, ulong state, int threads) =>
+        current != null && current.GuestSubmitSimulation(pipeline, uniforms, sampled, state, threads);
+    public static bool Simulates() => current != null && current.GuestSimulates;
+    public static bool DrawsGeometry() => current != null && current.GuestDrawsGeometry;
     public static bool DrawsInstances() => current != null && current.GuestDrawsInstances;
     public static bool SubmitExtendedBatch(object[][] passes)=>current!=null && current.GuestSubmitBatch2(passes);
 

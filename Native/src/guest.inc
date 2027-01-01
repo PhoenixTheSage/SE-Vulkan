@@ -10,7 +10,7 @@ struct GuestPipeline {
     uint32_t group_z{1}, contract{}, constant_bytes[8]{};
     VkFormat output_formats[5]{};
     uint32_t input_dims[48]{}, input_arrayed[48]{}, input_depth[48]{}, input_number[48]{}, output_dims[5]{};
-    bool bus{}, compute{}, geometry{}, particles{};
+    bool bus{}, compute{}, geometry{}, particles{}, solid{}, simulation{};
 };
 struct GuestImage {
     uint32_t specification{};
@@ -19,6 +19,7 @@ struct GuestImage {
     std::vector<uint8_t> pending;
     uint64_t revision{}, uploaded[3]{}, produced_epoch{};
     bool is_buffer{};
+    bool state{}, cleared{}; Buffer gpu{}; // kind 9: one lasting buffer that compute writes, zero at first
     VkImageAspectFlags aspect{VK_IMAGE_ASPECT_COLOR_BIT};
     VkFormat format{VK_FORMAT_R8G8B8A8_UNORM}; VkImageLayout layout{VK_IMAGE_LAYOUT_UNDEFINED};
 };
@@ -30,6 +31,8 @@ struct GuestPass {
     uint64_t pipeline{}, storage{}; uint8_t uniforms[256]{}; uint64_t sampled[48]{};
     uint32_t depth{1}; bool extended{};
     uint32_t vertices{}, instances{}; // a pack's particles; 0 vertices is the fullscreen triangle
+    bool solid{}; // drawn into the GBuffer and depth, see guest_draw_solids
+    bool simulation{}; // computes the next state of a lasting buffer before those, see guest_simulate
     uint64_t outputs[5]{};
     std::vector<uint8_t> constants[8];
 };
@@ -50,7 +53,7 @@ struct GuestState {
     uint64_t demand_epoch{};
     uint32_t demand_frame{UINT32_MAX}, demand_products{};
     bool demand_valid{};
-    bool resources_open{},has_early_owned{},has_global_clear{};
+    bool resources_open{},has_early_owned{},has_global_clear{},has_solid{},has_simulation{};
     uint32_t depth_count{},depth_ready{};
     bool depth_configured{};
     uint64_t depth_images[3]{};
@@ -91,7 +94,7 @@ void guest_destroy_pipeline(GuestPipeline& pipeline) {
     if (pipeline.pixel) vkDestroyShaderModule(device, pipeline.pixel, nullptr);
 }
 void guest_destroy_image(GuestImage& image) {
-    if (image.is_buffer) { for (auto& buffer : image.storage) destroy_buffer(buffer); }
+    if (image.is_buffer) { for (auto& buffer : image.storage) destroy_buffer(buffer); destroy_buffer(image.gpu); }
     else destroy_image(image.image);
 }
 void guest_collect(uint64_t complete) {
@@ -144,7 +147,7 @@ void cleanup_guest() {
         if (item.second.vertex) vkDestroyShaderModule(device, item.second.vertex, nullptr);
         if (item.second.pixel) vkDestroyShaderModule(device, item.second.pixel, nullptr);
     }
-    for (auto& item : guest.images) { if (item.second.is_buffer) { for (auto& buffer : item.second.storage) destroy_buffer(buffer); } else destroy_image(item.second.image); }
+    for (auto& item : guest.images) guest_destroy_image(item.second);
     for (auto pool : guest.pools) if (pool) vkDestroyDescriptorPool(device, pool, nullptr);
     for (auto& bump : guest.bumps) if (bump.buffer.handle) destroy_buffer(bump.buffer);
     for (auto sampler : guest.samplers) if (sampler) vkDestroySampler(device, sampler, nullptr);
@@ -218,6 +221,7 @@ bool guest_binding_allowed(const SpvReflectDescriptorBinding& binding, bool comp
     }
     if (type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) return binding.binding >= 128 && binding.binding <= 141;
     if (type == VK_DESCRIPTOR_TYPE_SAMPLER) return binding.binding >= 256 && binding.binding <= 258;
+    if (compute && type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && binding.binding == 384) return stored.simulation = true;
     if (type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) return binding.binding == 128 || binding.binding == 129 || (binding.binding >= 135 && binding.binding <= 141);
     return compute && type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && binding.binding == 384;
 }
@@ -256,6 +260,13 @@ uint64_t guest_create_pipeline(const void* vs, uint64_t vs_bytes, const char* vs
         stored.contract = contract;
         stored.geometry = !compute && std::strcmp(vs_entry, "geometry_vertex") == 0;
         stored.particles = !compute && !contract && std::strcmp(vs_entry, "__vertex_shader") == 0;
+        // A pixel shader that writes the three GBuffer targets and motion is the pack's own solid geometry.
+        if (stored.particles) {
+            uint32_t written = 0;
+            for (uint32_t i = 0; i < pr.output_variable_count; ++i) { auto& o = *pr.output_variables[i]; if (!(o.decoration_flags & SPV_REFLECT_DECORATION_BUILT_IN) && o.location < 32) written |= 1u << o.location; }
+            if (written == 15u) { stored.solid = true; stored.particles = false; }
+            else if (written & ~1u) throw std::runtime_error("a pack's geometry writes SV_Target0 to 3, its particles only SV_Target0");
+        }
         if (compute) {
             const auto* entry = spvReflectGetEntryPoint(&pr, ps_entry);
             if (!entry || !entry->local_size.x || !entry->local_size.y || !entry->local_size.z || (!contract && entry->local_size.z != 1))
@@ -309,6 +320,13 @@ uint64_t guest_create_pipeline(const void* vs, uint64_t vs_bytes, const char* vs
             } else if (contract == 2) {
                 VkFormat formats[]{VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT};
                 stored.pipeline = world_graphics(vertex, vs_entry, pixel, ps_entry, layout, {}, {}, formats, 2, false);
+            } else if (stored.solid) {
+                // With and without the motion target.
+                VkFormat formats[]{ stock_formats[0], stock_formats[1], stock_formats[2], VK_FORMAT_R16G16_SFLOAT };
+                stored.draw[0][0] = world_graphics(vertex, vs_entry, pixel, ps_entry, layout, {}, {}, formats, 4, true);
+                formats[3] = VK_FORMAT_UNDEFINED;
+                stored.draw[0][1] = world_graphics(vertex, vs_entry, pixel, ps_entry, layout, {}, {}, formats, 4, true);
+                stored.pipeline = stored.draw[0][0];
             } else {
                 VkFormat formats[]{ VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_FORMAT_R16_SFLOAT };
                 for (int format = 0; format < 7; ++format)
@@ -346,12 +364,12 @@ uint64_t guest_create_pipeline(const void* vs, uint64_t vs_bytes, const char* vs
 void guest_create_image(uint64_t id, uint32_t width, uint32_t height, uint32_t depth, uint32_t format) {
     if (!id || (recording && !guest.resources_open)) throw std::runtime_error("invalid guest image phase");
     uint32_t kind = format & 0xffffu, mips = std::max(1u, format >> 16);
-    if (kind > 8 || (kind == 7 && (depth > 1 || mips != 1))) throw std::runtime_error("guest image format is outside the bus");
+    if (kind > 9 || (kind == 7 && (depth > 1 || mips != 1)) || (kind == 9 && (height > 1 || depth > 1 || mips != 1))) throw std::runtime_error("guest image format is outside the bus");
     width = std::max(1u, width); height = std::max(1u, height); depth = std::max(1u, depth);
     auto found = guest.images.find(id);
     if (found != guest.images.end()) {
         const auto& old=found->second;
-        if(old.width==(kind==4?std::max(16u,width):width) && old.height==height &&
+        if(old.width==(kind==4||kind==9?std::max(16u,width):width) && old.height==height &&
             (kind==5?old.layers:old.depth)==depth && old.specification==format)return;
     }
     GuestImage image{};
@@ -362,6 +380,12 @@ void guest_create_image(uint64_t id, uint32_t width, uint32_t height, uint32_t d
         try { for (auto& buffer : image.storage) buffer = make_buffer(image.width, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true); }
         catch (...) { for (auto& buffer : image.storage) destroy_buffer(buffer); throw; }
         image.pending.resize(image.width); image.revision = 1;
+        if(found!=guest.images.end()){guest.retired_images.emplace_back(next_completion+(recording?1:0),std::move(found->second));guest.images.erase(found);}
+        guest.images.emplace(id, std::move(image)); return;
+    }
+    if (kind == 9) {
+        image.is_buffer = image.state = true; image.width = std::max(16u, width); image.bpp = 1; image.layers = 1;
+        image.gpu = make_buffer(image.width, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false, false, true);
         if(found!=guest.images.end()){guest.retired_images.emplace_back(next_completion+(recording?1:0),std::move(found->second));guest.images.erase(found);}
         guest.images.emplace(id, std::move(image)); return;
     }
@@ -397,6 +421,7 @@ void guest_update_image(uint64_t id, const void* data, uint64_t bytes) {
     auto found = guest.images.find(id);
     if (found == guest.images.end() || !data) throw std::runtime_error("guest image update missing");
     auto& image = found->second;
+    if (image.state) throw std::runtime_error("a lasting guest buffer is written by compute only");
     if (image.is_buffer) {
         if (bytes > image.width) throw std::runtime_error("guest buffer update short");
         // Copy now, upload only into the fence-protected frame slot at replay.
@@ -434,7 +459,7 @@ void guest_update_image(uint64_t id, const void* data, uint64_t bytes) {
     destroy_buffer(staging);
 }
 
-void guest_submit(const SevkGuestPass* passes, uint32_t count, uint32_t vertices = 0, uint32_t instances = 0) {
+void guest_submit(const SevkGuestPass* passes, uint32_t count, uint32_t vertices = 0, uint32_t instances = 0, bool solid = false, bool simulation = false) {
     if (count && !passes) throw std::runtime_error("null guest passes");
     if (count > 256) throw std::runtime_error("too many guest passes");
     for (uint32_t i = 0; i < count; ++i) {
@@ -454,7 +479,8 @@ void guest_submit(const SevkGuestPass* passes, uint32_t count, uint32_t vertices
         pass.pipeline = passes[i].pipeline; pass.storage = passes[i].storage; pass.uniform_bytes = std::min(passes[i].uniform_bytes, 256u); pass.flags = passes[i].reserved;
         std::memcpy(pass.uniforms, passes[i].uniforms, pass.uniform_bytes);
         std::memcpy(pass.sampled, passes[i].sampled, sizeof(passes[i].sampled));
-        pass.vertices = vertices; pass.instances = instances;
+        pass.vertices = vertices; pass.instances = instances; pass.solid = solid; pass.simulation = simulation;
+        guest.has_solid |= solid; guest.has_simulation |= simulation;
         guest.passes.push_back(pass);
         guest.has_early_owned|=(pass.flags&4096u)!=0;
     }
@@ -961,7 +987,7 @@ void guest_validate_extended(const GuestPass& pass, const GuestPipeline& pipelin
 }
 
 bool guest_draw_bus(VkCommandBuffer cmd, const GuestPass& pass, GuestPipeline& pipeline, uint32_t mark) {
-    if (pass.extended != (pipeline.contract != 0)) return false;
+    if (pass.extended != (pipeline.contract != 0) || pass.simulation != pipeline.simulation) return false;
     std::vector<GuestImage*> compute_outputs;
     for (const auto& binding : pipeline.bindings) if (binding.second == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
         uint64_t id = pass.extended ? pass.outputs[binding.first - 384] : pass.storage;
@@ -1064,7 +1090,8 @@ bool guest_draw_bus(VkCommandBuffer cmd, const GuestPass& pass, GuestPipeline& p
             images.push_back({ nullptr, view, layout });
         } else if (binding.second == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
             uint32_t slot = binding.first >= 128 ? binding.first - 128 : 0;
-            uint64_t id = slot < 48 ? pass.sampled[slot] : 0;
+            const bool written = binding.first == 384;
+            uint64_t id = written ? pass.storage : slot < 48 ? pass.sampled[slot] : 0;
             // The fullscreen contract exposes the same 48-byte point-light
             // records and tiled lists used by stock deferred lighting. Borrow
             // this frame slot's read-only buffers; the world owns retirement.
@@ -1084,6 +1111,11 @@ bool guest_draw_bus(VkCommandBuffer cmd, const GuestPass& pass, GuestPipeline& p
                 planned.push_back(planned_write);continue;
             }
             auto& source = image->second;
+            if (written != (source.state && pass.simulation && id == pass.storage) || (source.state && !source.cleared)) return false;
+            if (source.state) {
+                planned_write.buffer = int(buffers.size()); buffers.push_back({ source.gpu.handle, 0, source.gpu.bytes });
+                planned.push_back(planned_write); continue;
+            }
             auto& buffer = source.storage[pool];
             if (source.uploaded[pool] != source.revision) {
                 std::memcpy(buffer.mapped, source.pending.data(), source.width);
@@ -1138,6 +1170,15 @@ bool guest_draw_bus(VkCommandBuffer cmd, const GuestPass& pass, GuestPipeline& p
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, sampled_stages, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, image->mips);
             image->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;image->produced_epoch=guest.catalog_epoch;
         }
+        return true;
+    }
+    if (pass.solid != pipeline.solid) return false;
+    if (pass.solid) {
+        // guest_draw_solids has begun rendering.
+        world_viewport(cmd, extent.width, extent.height);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.draw[0][mark]);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout, 0, 1, &set, 0, nullptr);
+        vkCmdDraw(cmd, pass.vertices, pass.instances, 0, 0);
         return true;
     }
     bool depth = (pass.flags & 1) != 0, geometry = (pass.flags & 64) != 0;
@@ -1353,6 +1394,73 @@ void guest_probe_celestial(VkCommandBuffer cmd, uint32_t face, VkImageView color
         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 }
+// Packs' own simulations, right before their solid geometry reads the outcome. Every pass writes one lasting buffer, which keeps
+// its contents from frame to frame and starts as zeros.
+void guest_simulate(VkCommandBuffer cmd) {
+    if (!guest.has_simulation) return;
+    auto ready = [&](VkPipelineStageFlags2 from, VkAccessFlags2 wrote, VkPipelineStageFlags2 to, VkAccessFlags2 access) {
+        VkMemoryBarrier2 memory{ VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+        memory.srcStageMask = from; memory.srcAccessMask = wrote; memory.dstStageMask = to; memory.dstAccessMask = access;
+        VkDependencyInfo info{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO }; info.memoryBarrierCount = 1; info.pMemoryBarriers = &memory;
+        vkCmdPipelineBarrier2(cmd, &info);
+    };
+    const auto compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, transfer = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    const auto readers = compute | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    const auto both = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    // The last frame may still be reading what this one writes.
+    ready(readers, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, compute | transfer, both | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    bool filled = false;
+    for (auto& item : guest.images) if (item.second.state && !item.second.cleared) {
+        vkCmdFillBuffer(cmd, item.second.gpu.handle, 0, VK_WHOLE_SIZE, 0);
+        item.second.cleared = filled = true;
+    }
+    if (filled) ready(transfer, VK_ACCESS_2_TRANSFER_WRITE_BIT, readers, both);
+    for (const auto& pass : guest.passes) {
+        if (!pass.simulation) continue;
+        auto pipeline = guest.pipelines.find(pass.pipeline);
+        if (pipeline == guest.pipelines.end() || !pipeline->second.bus) continue;
+        if (guest_draw_bus(cmd, pass, pipeline->second, 1)) { ++pipeline->second.executions; pipeline->second.last_frame = guest.frame.frame_index; pipeline->second.last_completion = next_completion + 1; }
+        ready(compute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, readers, both);
+    }
+}
+// Solid geometry of packs, after the game's own and before anything reads the GBuffer. The targets are attachments here, except
+// motion, which the object pass has just handed over for sampling.
+void guest_draw_solids(VkCommandBuffer cmd) {
+    if (!guest.has_solid || !world.gbuffer[3].view) return;
+    guest_refresh_frame();
+    const bool motion = world.motion.view && world.motion_sampled && world.motion_w == extent.width && world.motion_h == extent.height;
+    const auto colors = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    const auto color_access = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    const auto depths = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+    const auto depth_access = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    for (uint32_t i = 0; i < 3; ++i)
+        barrier(cmd, world.gbuffer[i].handle, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, colors, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, colors, color_access);
+    barrier(cmd, world.gbuffer[3].handle, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT, depths, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, depths, depth_access);
+    if (motion)
+        barrier(cmd, world.motion.handle, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, colors | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, colors, color_access);
+    VkRenderingAttachmentInfo targets[4]{}, depth{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+    for (uint32_t i = 0; i < 4; ++i) {
+        targets[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        targets[i].imageView = i < 3 ? world.gbuffer[i].view : motion ? world.motion.view : VK_NULL_HANDLE;
+        targets[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        targets[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; targets[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    }
+    depth.imageView = world.gbuffer[3].view; depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+    depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo rendering{ VK_STRUCTURE_TYPE_RENDERING_INFO };
+    rendering.renderArea = { { 0, 0 }, extent }; rendering.layerCount = 1;
+    rendering.colorAttachmentCount = 4; rendering.pColorAttachments = targets; rendering.pDepthAttachment = &depth;
+    vkCmdBeginRendering(cmd, &rendering);
+    for (const auto& pass : guest.passes) {
+        if (!pass.solid) continue;
+        auto pipeline = guest.pipelines.find(pass.pipeline);
+        if (pipeline == guest.pipelines.end() || !pipeline->second.bus) continue;
+        if (guest_draw_bus(cmd, pass, pipeline->second, motion ? 0u : 1u)) { ++pipeline->second.executions; pipeline->second.last_frame = guest.frame.frame_index; pipeline->second.last_completion = next_completion + 1; }
+    }
+    vkCmdEndRendering(cmd);
+    if (motion)
+        barrier(cmd, world.motion.handle, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, colors, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+}
 void guest_replay(VkCommandBuffer cmd, uint32_t mark) {
     if(mark==0&&!guest.has_global_clear)return;
     ++guest.replay_count;
@@ -1362,6 +1470,7 @@ void guest_replay(VkCommandBuffer cmd, uint32_t mark) {
         uint32_t selected=pass.extended && (pass.flags&1024u)?0u:pass.extended && (pass.flags&2048u)?2u:1u;
         if(selected!=phase)continue;
         const bool early=(pass.flags&4096u)!=0;
+        if(pass.solid||pass.simulation)continue; // guest_draw_solids and guest_simulate
         if(pass.flags&512u)continue; // probe-face celestial variants draw only on probe faces
         // Mark 8 is the HDR display grade at the tone position: Display-policy AfterUpscale programs (flag 16384)
         // draw as mark 5 into the FP16 tone image. They never run at mark 6: without an HDR tenant the stock
@@ -1439,6 +1548,14 @@ void guest_readback(uint64_t id, void* rgba, uint64_t bytes) {
         borrowed.width=display_state.upscale_w;borrowed.height=display_state.upscale_h;borrowed.bpp=8;
         borrowed.format=VK_FORMAT_R16G16B16A16_SFLOAT;borrowed.layout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;selected=&borrowed;
     }else {auto found=guest.images.find(id);if(found!=guest.images.end())selected=&found->second;}
+    if(selected && rgba && selected->state){
+        if(recording || !selected->cleared || bytes<selected->width)throw std::runtime_error("guest buffer readback needs a completed simulation and room for all of it");
+        Buffer copy=make_buffer(selected->width,VK_BUFFER_USAGE_TRANSFER_DST_BIT,true,true);
+        try{immediate([&](VkCommandBuffer cmd){VkBufferCopy region{0,0,selected->width};vkCmdCopyBuffer(cmd,selected->gpu.handle,copy.handle,1,&region);});
+            check(vmaInvalidateAllocation(allocator,copy.memory,0,selected->width),"invalidate guest buffer readback");std::memcpy(rgba,copy.mapped,selected->width);}
+        catch(...){destroy_buffer(copy);throw;}
+        destroy_buffer(copy);return;
+    }
     if(!selected || !rgba || selected->is_buffer)throw std::runtime_error("guest readback missing");
     auto& image=*selected;
     uint64_t expect = uint64_t(image.width) * image.height * image.depth * image.layers * image.bpp;

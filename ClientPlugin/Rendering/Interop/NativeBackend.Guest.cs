@@ -206,6 +206,61 @@ public sealed partial class NativeBackend
         finally { if (pin.IsAllocated) pin.Free(); }
     }
 
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int GuestSimulationFn(IntPtr ctx, IntPtr pass);
+    static GuestSimulationFn guestSimulation;
+    static bool guestSimulationProbed;
+    internal bool GuestSimulates
+    {
+        get
+        {
+            if (!guestSimulationProbed)
+            {
+                try { guestSimulation = Marshal.GetDelegateForFunctionPointer<GuestSimulationFn>(GetSymbol("sevk_guest_submit_simulation")); }
+                catch (Exception e) when (e is EntryPointNotFoundException or ArgumentNullException) { }
+                guestSimulationProbed = true;
+            }
+
+            return guestSimulation != null;
+        }
+    }
+
+    internal bool GuestSubmitSimulation(ulong pipeline, byte[] uniforms, ulong[] sampled, ulong state, int threads)
+    {
+        if (context == IntPtr.Zero || !GuestSimulates || threads <= 0) return false;
+        EnsureGuest();
+        var packet = GuestPacket(1, 5, threads, 1, pipeline, state, uniforms, sampled, 0);
+        var pin = GCHandle.Alloc(packet, GCHandleType.Pinned);
+        try { Check(guestSimulation(context, pin.AddrOfPinnedObject()), context); return true; }
+        finally { if (pin.IsAllocated) pin.Free(); }
+    }
+
+    static GuestInstancedFn guestGeometry;
+    static bool guestGeometryProbed;
+    internal bool GuestDrawsGeometry
+    {
+        get
+        {
+            if (!guestGeometryProbed)
+            {
+                try { guestGeometry = Marshal.GetDelegateForFunctionPointer<GuestInstancedFn>(GetSymbol("sevk_guest_submit_geometry")); }
+                catch (Exception e) when (e is EntryPointNotFoundException or ArgumentNullException) { }
+                guestGeometryProbed = true;
+            }
+
+            return guestGeometry != null;
+        }
+    }
+
+    internal bool GuestSubmitGeometry(ulong pipeline, byte[] uniforms, ulong[] sampled, int vertices, int instances)
+    {
+        if (context == IntPtr.Zero || !GuestDrawsGeometry || vertices <= 0 || instances < 0) return false;
+        EnsureGuest();
+        var packet = GuestPacket(1, 5, 0, 0, pipeline, 0, uniforms, sampled, 0);
+        var pin = GCHandle.Alloc(packet, GCHandleType.Pinned);
+        try { Check(guestGeometry(context, pin.AddrOfPinnedObject(), (uint)vertices, (uint)instances), context); return true; }
+        finally { if (pin.IsAllocated) pin.Free(); }
+    }
+
     internal void GuestReadback(ulong id, byte[] rgba)
     {
         if (context == IntPtr.Zero || rgba == null) return;

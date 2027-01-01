@@ -39,7 +39,7 @@ bool reflect_catalog_resource(PostStage& stage,const SpvReflectDescriptorBinding
 }
 GuestImage* stage_catalog_image(uint64_t id,bool fresh){
     auto found=guest.images.find(id);
-    if(found==guest.images.end()||(!found->second.is_buffer&&found->second.layout!=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)||
+    if(found==guest.images.end()||found->second.state||(!found->second.is_buffer&&found->second.layout!=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)||
         (fresh&&found->second.produced_epoch!=guest.catalog_epoch))return nullptr;
     return &found->second;
 }

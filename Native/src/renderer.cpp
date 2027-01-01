@@ -2992,7 +2992,7 @@ struct Renderer {uint32_t recipe_generation=1;
         if(world.current().queued&&timing_pool){vkCmdWriteTimestamp2(slot.command,VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,timing_pool,slot_index*2+1);timing_valid[slot_index]=true;}
         frame_mark("frame end");auto tail_at=std::chrono::steady_clock::now();auto tail=[&](const char* name){auto now=std::chrono::steady_clock::now();record_count(name,std::chrono::duration<double,std::micro>(now-tail_at).count());tail_at=now;};if(profile_label_open){vkCmdEndDebugUtilsLabelEXT(slot.command);profile_label_open=false;}
         check(vkEndCommandBuffer(slot.command), "end frame command");reflex_record.close(); recording = false; frame_owner = {};
-        guest.passes.clear();guest.has_early_owned=guest.has_global_clear=false;tenant_end_frame(); // Frame packets never replay implicitly in a later frame.
+        guest.passes.clear();guest.has_early_owned=guest.has_global_clear=guest.has_solid=guest.has_simulation=false;tenant_end_frame(); // Frame packets never replay implicitly in a later frame.
         performance.finish_us=perf_take();
         VkCommandBufferSubmitInfo command{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO }; command.commandBuffer = slot.command;
         VkSemaphoreSubmitInfo acquired{ VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO }; acquired.semaphore = slot.acquired; acquired.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -4033,7 +4033,7 @@ int32_t SEVK_CALL sevk_far_sun(void* ctx,const float* matrix,uint32_t resolution
 uint32_t SEVK_CALL sevk_guest_depth_ready(void* ctx){
     uint32_t ready=0;call(ctx,[&](Renderer& r){ready=r.guest.depth_ready;return 0;});return ready;
 }
-int32_t SEVK_CALL sevk_guest_reset(void* ctx){return call(ctx,[](Renderer& r){r.guest.passes.clear();r.guest.demand_valid=false;r.guest.has_early_owned=r.guest.has_global_clear=false;r.clear_stage_bindings();++r.guest.catalog_epoch;return 0;});}
+int32_t SEVK_CALL sevk_guest_reset(void* ctx){return call(ctx,[](Renderer& r){r.guest.passes.clear();r.guest.demand_valid=false;r.guest.has_early_owned=r.guest.has_global_clear=r.guest.has_solid=r.guest.has_simulation=false;r.clear_stage_bindings();++r.guest.catalog_epoch;return 0;});}
 uint32_t SEVK_CALL sevk_guest_catalog_mask(void* ctx){uint32_t mask=0;call(ctx,[&](Renderer& r){VkImageView v{};VkImage i{};uint32_t w{},h{};for(uint32_t b=0;b<3;b++)if(r.guest_catalog_view(0xFFFF00000000000Aull+b,v,i,w,h))mask|=1u<<b;return 0;});return mask;}
 int32_t SEVK_CALL sevk_guest_create_pipeline(void* ctx,const void* vs,uint64_t vs_bytes,const char* vs_entry,const void* ps,uint64_t ps_bytes,const char* ps_entry,uint64_t* pipeline){
     return call(ctx,[&](Renderer& r){if(!pipeline)throw std::runtime_error("null guest pipeline");*pipeline=r.guest_create_pipeline(vs,vs_bytes,vs_entry,ps,ps_bytes,ps_entry);return 0;});
@@ -4052,6 +4052,19 @@ int32_t SEVK_CALL sevk_guest_submit_instanced(void* ctx,const SevkGuestPass* pas
         if(!vertices || vertices%3 || vertices>3072 || instances>16000000u/vertices)throw std::runtime_error("invalid guest instance count");
         if(instances)r.guest_submit(pass,1,vertices,instances);return 0;});
 }
+int32_t SEVK_CALL sevk_guest_submit_geometry(void* ctx,const SevkGuestPass* pass,uint32_t vertices,uint32_t instances){
+    return call(ctx,[&](Renderer& r){
+        if(!vertices || vertices%3 || vertices>3072 || instances>16000000u/vertices)throw std::runtime_error("invalid guest instance count");
+        if(instances)r.guest_submit(pass,1,vertices,instances,true);return 0;});
+}
+int32_t SEVK_CALL sevk_guest_submit_simulation(void* ctx,const SevkGuestPass* pass){
+    return call(ctx,[&](Renderer& r){
+        if(!pass || pass->height!=1 || !pass->width)throw std::runtime_error("a guest simulation has one row of threads");
+        auto pipeline=r.guest.pipelines.find(pass->pipeline);auto state=r.guest.images.find(pass->storage);
+        if(pipeline==r.guest.pipelines.end() || !pipeline->second.simulation || state==r.guest.images.end() || !state->second.state)throw std::runtime_error("a guest simulation writes one lasting buffer");
+        if((uint64_t(pass->width)+pipeline->second.group_x-1)/pipeline->second.group_x>65535)throw std::runtime_error("too many guest simulation threads");
+        r.guest_submit(pass,1,0,0,false,true);return 0;});
+}
 int32_t SEVK_CALL sevk_guest_create_pipeline2(void* ctx,const void* vs,uint64_t vs_bytes,const char* vs_entry,const void* ps,uint64_t ps_bytes,const char* ps_entry,uint32_t contract,uint64_t* pipeline){
     return call(ctx,[&](Renderer& r){if(!pipeline || contract<1 || contract>2)throw std::runtime_error("invalid extended guest pipeline");*pipeline=r.guest_create_pipeline(vs,vs_bytes,vs_entry,ps,ps_bytes,ps_entry,contract);return 0;});
 }
@@ -4062,7 +4075,7 @@ int32_t SEVK_CALL sevk_guest_readback(void* ctx,uint64_t id,void* rgba,uint64_t 
     return call(ctx,[&](Renderer& r){r.guest_readback(id,rgba,bytes);return 0;});
 }
 int32_t SEVK_CALL sevk_guest_replay_now(void* ctx,uint32_t mark){
-    return call(ctx,[&](Renderer& r){if(r.recording || mark<1 || mark>6)throw std::runtime_error("guest replay unavailable");r.immediate([&](VkCommandBuffer cmd){if(r.guest.has_global_clear)r.guest_replay(cmd,0);r.guest_replay(cmd,mark);});return 0;});
+    return call(ctx,[&](Renderer& r){if(r.recording || mark<1 || mark>6)throw std::runtime_error("guest replay unavailable");r.immediate([&](VkCommandBuffer cmd){if(r.guest.has_global_clear)r.guest_replay(cmd,0);if(mark==1)r.guest_simulate(cmd);r.guest_replay(cmd,mark);});return 0;});
 }
 uint64_t SEVK_CALL sevk_guest_replay_count(void* ctx){uint64_t count=0;call(ctx,[&](Renderer& r){count=r.guest.replay_count;return 0;});return count;}
 int32_t SEVK_CALL sevk_get_guest_frame(void* ctx, SevkGuestFrame* frame){if(!frame || frame->size < sizeof(SevkGuestFrame) || frame->abi_version != SEVK_ABI_VERSION)return -1;return call(ctx,[&](Renderer& r){r.guest_refresh_frame();*frame=r.guest.frame;frame->size=sizeof(SevkGuestFrame);frame->abi_version=SEVK_ABI_VERSION;return 0;});}

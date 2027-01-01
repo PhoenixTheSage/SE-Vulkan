@@ -682,6 +682,13 @@ SEVK_API int32_t SEVK_CALL sevk_guest_submit(void* ctx, const SevkGuestPass* pas
 // One pass whose pipeline came with a "__vertex_shader" entry: draws instances into the pass's own RGBA16F image, blended
 // among themselves as premultiplied color. vertices must be a multiple of 3.
 SEVK_API int32_t SEVK_CALL sevk_guest_submit_instanced(void* ctx, const SevkGuestPass* pass, uint32_t vertices, uint32_t instances);
+// The same for a pixel shader that writes SV_Target0 to 3: solid geometry in the GBuffer, with motion and a depth test, drawn
+// after the game's own and before light. storage is not used; mark must be 1.
+SEVK_API int32_t SEVK_CALL sevk_guest_submit_geometry(void* ctx, const SevkGuestPass* pass, uint32_t vertices, uint32_t instances);
+// Compute right before those, for what they draw: width threads (height 1) write storage, a lasting buffer, through u0. Such a
+// buffer is image kind 9 (width bytes): one copy in video memory, zero at first, kept until it is retired or made again with
+// another size. Any later geometry pass may sample it; updates from the CPU are refused, sevk_guest_readback returns it whole.
+SEVK_API int32_t SEVK_CALL sevk_guest_submit_simulation(void* ctx, const SevkGuestPass* pass);
 /* HDR sentinel readback requires a completed world frame and returns RGBA16F.
  * Feature bit16: renderable AfterUpscale output without vendor services,
  * output snapshot sampling for offscreen consumers, Upscale RGBA16F readback. */

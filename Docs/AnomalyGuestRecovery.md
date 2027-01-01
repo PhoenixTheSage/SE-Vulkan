@@ -151,3 +151,7 @@ passes355 checks with synchronization validation and zero errors. This includes
 real provider include capture and owned-stage synchronous/pipelined replacement
 with an outstanding submission, target preservation, rollback and restoration.
 Loaded-world/vendor/performance acceptance remains open.
+
+The Geometry slot (2027-01-01) adds `sevk_guest_submit_geometry` and `GuestBridge.SubmitGeometry` / `DrawsGeometry`. Instances with the guest's own vertex and pixel shader draw into the G-buffer, depth and motion, right after the game's solid objects and before light. A guest pipeline whose pixel shader writes targets 0 to 3 is built for this. The draws are left out of replayed frames, camera pictures and shadow maps. There is no feature bit: managed code probes the export, so an older native library answers `DrawsGeometry` with false.
+
+The Simulate slot (2027-01-01) adds `sevk_guest_submit_simulation` and `GuestBridge.SubmitSimulation` / `Simulates`. An image created with format 9 is a storage buffer that stays on the GPU (width in bytes) and keeps its contents between frames; it is filled with zeros before its first use. A compute pipeline of the classic contract writes it at u0 and runs once per frame before the pack geometry, which can read it. A simulation is never replayed, or it would run twice. Anomaly's `GuestRuntime --gpu --portable-gpu` checks it over several frames.
