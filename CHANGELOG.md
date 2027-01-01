@@ -1,6 +1,6 @@
 # SE-Vulkan changelog
 
-## Unreleased
+## 1.14.0 — 2027-01-01
 
 - Plugins can draw their own particles through Anomaly.
 - When drawing a frame fails, the game stops with the error in its log. Until now it could freeze without a word, because other threads waited for the failed frame.
